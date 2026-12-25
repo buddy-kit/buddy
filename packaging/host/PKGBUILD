@@ -1,0 +1,16 @@
+pkgname=dk2b-platform
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Buddy game companion platform and plugin manager'
+arch=('x86_64')
+url='https://github.com/buddy-kit/buddy'
+license=('custom:unspecified')
+depends=('gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxkbcommon' 'wayland')
+conflicts=('dk2b-buddy')
+source=('buddy' 'buddy.desktop' 'buddy.svg')
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+package() {
+  install -Dm755 "$srcdir/buddy" "$pkgdir/usr/bin/buddy"
+  install -Dm644 "$srcdir/buddy.desktop" "$pkgdir/usr/share/applications/io.dk2b.Buddy.desktop"
+  install -Dm644 "$srcdir/buddy.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.dk2b.Buddy.svg"
+}

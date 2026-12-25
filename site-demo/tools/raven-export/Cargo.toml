@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+[package]
+name = "buddy-raven-demo-export"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+ravenswatch-buddy = { path = "../../../../mod-ravenswatch", features = ["report-index"] }
+serde_json = "1"
+tempfile = "3"

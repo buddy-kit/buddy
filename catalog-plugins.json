@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "plugins": [
+    {"id": "dota2", "repo": "mod-dota"},
+    {"id": "ravenswatch", "repo": "mod-ravenswatch"}
+  ]
+}

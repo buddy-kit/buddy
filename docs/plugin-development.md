@@ -1,0 +1,19 @@
+# Add a game to Buddy
+
+Bring a permitted data source (for example a public game-state feed, replay parser or an authorized mod), decide which information helps the player, and implement the game-specific UI. AI coding agents can use this contract and the two real integrations as examples; they still need to validate the game's data format, platform limitations and tests.
+
+## Minimal integration
+
+1. Put the game in its own repository in `buddy-kit`. Keep a sibling checkout named `Buddy`; use a pinned platform release for builds.
+2. Define `plugin.json` with `id`, `name`, `version`, `api: 1`, `description`, `author`, `homepage` and `entrypoints` mapping the four supported target triples to relative executable paths. The plugin version follows its own Cargo package version.
+3. Provide a stand-alone executable. `--buddy-plugin-info` must print one JSON object `{ "id": "example", "version": "0.1.0", "api": 1 }` and exit with no side effects. Regular invocation retains the native interface and game overlay. Optionally implement `--buddy-plugin-ui` using `buddy-plugin-api::serve` (experimental in this migration). Own your game-specific analytics, theme, game history, overlay and storage. Use shared library crates for protocol/storage/widgets/AI as appropriate.
+4. Provide `scripts/build-plugin.py --target <rust-target> --stage <directory>`. It must compile against the pinned SDK and stage executable, native resources and required notices; it may do additional checks and packaging. Copy the thin caller from `mod-dota` or `mod-ravenswatch`. Other jobs are free to run before or after it.
+5. Run native CI, verify the plugin report/UI and actual supported overlay backend, then publish an immutable matching `v<VERSION>` tag. The common workflow builds and validates artifacts; once approved, add the repository/id to Buddy's `catalog-plugins.json` to make the package visible. The client only attempts compatible packages.
+
+## API scope
+
+The package discovery and install contract (API 1) and experimental local paint protocol are already executable. A Rust native trait object is not a plugin ABI. Process isolation allows independently compiled game UI and analytics to evolve safely. Native window lifecycle, overlay routing, host-owned connection and AI RPC, and independent report viewer adapters will be formalized before the new hosted client is treated as production-ready. Plugin authors should avoid assuming those methods are remotely available until specified. Existing linked reference implementations remain in the compatibility build.
+
+## Official publishing
+
+See [Plugin Releases](Plugin-Releases.md) for the ZIP layout, native platform matrix, exact release/SDK tag rules, catalog generation, optional immediate Pages refresh and backup. The GitHub catalog is generated from verified immutable releases; user-defined external catalogs are not part of the current official trust model.

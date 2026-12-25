@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101513">
+  <meta name="description" content="Explore independently maintained game integrations for Buddy.">
+  <title>Buddy — plugin catalog</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="topbar wrap"><a class="brand" href="index.html" aria-label="Buddy home"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>buddy<span class="branddot">.</span></a><nav aria-label="Main navigation"><a href="index.html#platform">Platform</a><a href="catalog.html" aria-current="page">Games</a><a data-source hidden>Source ↗</a></nav><a class="button top-cta" data-download href="index.html">Get Buddy <span aria-hidden="true">↓</span></a></header>
+  <main class="catalog-page wrap" id="catalog-page">
+    <div class="catalog-hero"><div><p class="eyebrow"><span class="signal"></span> Buddy ecosystem</p><h1>Plugin <span class="accent">catalog.</span></h1><p class="lede">Independently built. Versioned for Buddy. Choose your games.</p></div><a class="button secondary" href="index.json" type="application/json">JSON index <span aria-hidden="true">↗</span></a></div>
+    <section class="catalog-controls" aria-label="Filter plugins"><div class="search"><label class="sr-only" for="search">Search plugins</label><span aria-hidden="true">⌕</span><input type="search" id="search" placeholder="Search games, versions, authors…" autocomplete="off"></div><div class="control"><label for="platform-filter">Platform</label><select id="platform-filter"><option value="">All platforms</option><option value="x86_64-pc-windows-msvc">Windows · x64</option><option value="x86_64-unknown-linux-gnu">Linux · x64</option><option value="aarch64-apple-darwin">macOS · Apple Silicon</option><option value="x86_64-apple-darwin">macOS · Intel</option></select></div><label class="check"><input type="checkbox" id="pre-filter"><span>Include prereleases</span></label></section>
+    <div class="catalog-meta"><span id="catalog-status" role="status" aria-live="polite">Loading plugin catalog…</span><button class="text-button" id="reload" type="button">↻ Refresh</button></div>
+    <div id="catalog-list" class="catalog-list"></div>
+    <noscript><div class="empty">JavaScript is required to browse the live catalog. The <a href="index.json">JSON index</a> is available directly.</div></noscript>
+    <div class="catalog-notice"><span class="node-icon">i</span><div><b>How to install</b><p>Open Buddy’s plugin manager to install a package compatible with your platform and Buddy API. Stable releases are shown by default; enable prereleases for RC builds. Every package is published from its own game repository and carries a SHA-256 checksum.</p></div></div>
+  </main>
+  <footer class="footer wrap"><a class="brand" href="index.html"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>buddy<span class="branddot">.</span></a><span>Native. Modular. Connected.</span><nav><a href="index.html">Home</a><a data-source hidden>GitHub ↗</a></nav></footer>
+</body>
+</html>

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Buddy
+Comment=Game companion platform
+Exec=buddy
+Icon=io.dk2b.Buddy
+Terminal=false
+Categories=Game;Utility;

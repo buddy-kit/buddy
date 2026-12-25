@@ -1,0 +1,124 @@
+name: Publish Report Server to GHCR
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dota_ref:
+        description: Compatible Dota release tag or SHA (optional override)
+        required: false
+        type: string
+      ravenswatch_ref:
+        description: Compatible Ravenswatch release tag or SHA (optional override)
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: report-server-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  refs:
+    runs-on: ubuntu-24.04
+    outputs:
+      ready: ${{ steps.pins.outputs.ready }}
+      dota: ${{ steps.pins.outputs.dota }}
+      raven: ${{ steps.pins.outputs.raven }}
+    steps:
+      - name: Resolve the selected plugin source pins
+        id: pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          DOTA_REF: ${{ inputs.dota_ref || vars.BUDDY_REPORT_DOTA_REF || 'v0.1.2-rc2' }}
+          RAVEN_REF: ${{ inputs.ravenswatch_ref || vars.BUDDY_REPORT_RAVENSWATCH_REF || 'v0.4.1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Exact tags or full SHAs only. Resolve each to a pinned commit so
+          # the build cannot race branch/tag changes after validation.
+          good_ref() { [[ "$1" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?|[0-9a-f]{40})$ ]]; }
+          good_ref "$DOTA_REF" && good_ref "$RAVEN_REF"
+          ready=true
+          dota=$(gh api "repos/$OWNER/mod-dota/commits/$DOTA_REF" --jq .sha) || ready=false
+          raven=$(gh api "repos/$OWNER/mod-ravenswatch/commits/$RAVEN_REF" --jq .sha) || ready=false
+          if [[ "$ready" != true ]]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Report Server awaits both pinned plugin releases. Push both plugin tags, then run this workflow manually on the Buddy release tag or main.'
+            echo '### Report Server deferred until both pinned game revisions exist' >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+          else
+            [[ "$dota" =~ ^[0-9a-f]{40}$ && "$raven" =~ ^[0-9a-f]{40}$ ]]
+            { echo 'ready=true'; echo "dota=$dota"; echo "raven=$raven"; } >> "$GITHUB_OUTPUT"
+          fi
+  publish:
+    if: needs.refs.outputs.ready == 'true'
+    needs: refs
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Buddy
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mod-dota
+          ref: ${{ needs.refs.outputs.dota }}
+          path: mod-dota
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mod-ravenswatch
+          ref: ${{ needs.refs.outputs.raven }}
+          path: mod-ravenswatch
+          persist-credentials: false
+      - name: Calculate immutable image tags
+        id: meta
+        shell: bash
+        env:
+          DOTA_SHA: ${{ needs.refs.outputs.dota }}
+          RAVEN_SHA: ${{ needs.refs.outputs.raven }}
+        run: |
+          set -euo pipefail
+          owner=$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/$owner/report-server"
+          {
+            echo 'tags<<EOF'
+            echo "$image:sha-${GITHUB_SHA:0:12}-${DOTA_SHA:0:8}-${RAVEN_SHA:0:8}"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "$image:$GITHUB_REF_NAME"; fi
+            if [[ "$GITHUB_REF" == refs/heads/main ]]; then echo "$image:latest"; fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build native receiver and WASM viewer, publish to GHCR
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./Buddy
+          file: ./Buddy/rust/reports-server/Dockerfile
+          build-contexts: |
+            dota=./mod-dota
+            ravenswatch=./mod-ravenswatch
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.buddy-kit.dota.revision=${{ needs.refs.outputs.dota }}
+            io.buddy-kit.ravenswatch.revision=${{ needs.refs.outputs.raven }}
+          cache-from: type=gha,scope=report-server
+          cache-to: type=gha,scope=report-server,mode=max
+      - name: Record published digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          echo "Report Server pushed to GHCR: $DIGEST" >> "$GITHUB_STEP_SUMMARY"

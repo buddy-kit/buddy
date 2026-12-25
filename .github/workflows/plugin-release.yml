@@ -1,0 +1,236 @@
+name: Build and release a Buddy plugin
+
+on:
+  workflow_call:
+    inputs:
+      buddy_ref:
+        description: Immutable Buddy SDK release tag (vX.Y.Z) or full commit SHA
+        required: true
+        type: string
+      plugin_id:
+        description: ID in plugin.json
+        required: true
+        type: string
+      plugin_dir:
+        description: Caller checkout folder (the plugin repository name)
+        required: true
+        type: string
+      metadata_path:
+        type: string
+        default: plugin.json
+      build_script:
+        type: string
+        default: scripts/build-plugin.py
+      publish:
+        description: Publish only when this job is triggered by its exact v<VERSION> tag
+        type: boolean
+        default: false
+    secrets:
+      buddy_read_token:
+        description: Optional repository-scoped read token for a private Buddy SDK
+        required: false
+      catalog_token:
+        description: Optional token scoped to Buddy Actions write for immediate catalog refresh
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      BUDDY_REF: ${{ inputs.buddy_ref }}
+      PLUGIN_DIR: ${{ inputs.plugin_dir }}
+      PLUGIN_ID: ${{ inputs.plugin_id }}
+      METADATA: ${{ inputs.metadata_path }}
+      BUILD_SCRIPT: ${{ inputs.build_script }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate caller and SDK selectors
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import PurePosixPath
+          e = os.environ
+          assert re.fullmatch(r"(?:[a-fA-F0-9]{40}|v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)", e["BUDDY_REF"]), "buddy_ref must be a release tag or full SHA"
+          assert re.fullmatch(r"[A-Za-z0-9_-]+", e["PLUGIN_DIR"])
+          assert e["PLUGIN_DIR"].lower() == e["GITHUB_REPOSITORY"].split("/", 1)[1].lower()
+          assert e["PLUGIN_DIR"].lower() != "buddy", "plugin must be in a separate repository"
+          assert re.fullmatch(r"[a-z][a-z0-9-]{0,62}", e["PLUGIN_ID"])
+          for key in ("METADATA", "BUILD_SCRIPT"):
+              value = e[key]
+              assert value and "\\" not in value and ":" not in value and not PurePosixPath(value).is_absolute() and ".." not in PurePosixPath(value).parts
+          PY
+      - uses: actions/checkout@v4
+        with:
+          path: ${{ inputs.plugin_dir }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/buddy
+          ref: ${{ inputs.buddy_ref }}
+          path: Buddy
+          token: ${{ secrets.buddy_read_token || github.token }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Verify native compiler target
+        shell: bash
+        run: |
+          python -c 'import os,subprocess; assert "host: "+os.environ["TARGET"] in subprocess.check_output(["rustc","-vV"], text=True).splitlines(), "incorrect native Rust host target"'
+      - name: Native Linux dependencies (egui, key input and Vulkan)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake clang libssl-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libudev-dev libxdo-dev libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libasound2-dev libxcb-xfixes0-dev
+      - name: Build, probe, and bundle plugin
+        shell: bash
+        working-directory: ${{ inputs.plugin_dir }}
+        run: |
+          python ../Buddy/scripts/plugin_release.py build --plugin-id "$PLUGIN_ID" --target "$TARGET" --metadata "$METADATA" --build-script "$BUILD_SCRIPT" --output ../dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      PLUGIN_ID: ${{ inputs.plugin_id }}
+    concurrency:
+      group: buddy-plugin-release-${{ github.repository }}-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/buddy
+          ref: ${{ inputs.buddy_ref }}
+          path: Buddy
+          token: ${{ secrets.buddy_read_token || github.token }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plugin-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all native archives and generate release manifest
+        run: |
+          python Buddy/scripts/plugin_release.py collect --plugin-id "$PLUGIN_ID" --assets dist --repository "$GH_REPO" --tag "$TAG" --output dist/plugin-release.json
+      - name: Publish the exact tag atomically through a draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Refuse to mutate a published release. A failed draft upload can be retried.
+          if existing=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
+            if [[ "$existing" != true ]]; then
+              echo "Tag $TAG already owns a published release; create a new tag instead." >&2
+              exit 1
+            fi
+          else
+            prerelease=()
+            if python -c 'import json,sys; v=json.load(open("dist/plugin-release.json", encoding="utf-8"))["version"]; sys.exit(0 if "-" in v.split("+", 1)[0] else 1)'; then
+              prerelease=(--prerelease)
+            fi
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes "${prerelease[@]}"
+          fi
+          gh release upload "$TAG" dist/*.zip dist/plugin-release.json --clobber
+          gh release edit "$TAG" --draft=false
+      - name: Request immediate Pages catalog refresh
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.catalog_token }}
+          CATALOG_REPO: ${{ github.repository_owner }}/buddy
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            printf '### Catalog refresh\n\nNo optional dispatch token configured; the scheduled Buddy Pages job will refresh the index.\n' >> "$GITHUB_STEP_SUMMARY"
+          elif gh workflow run pages.yml --repo "$CATALOG_REPO" --ref main; then
+            printf '### Catalog refresh requested\n\nBuddy Pages workflow dispatched after publication.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::warning::Immediate catalog refresh could not be dispatched. The periodic Pages job remains available.'
+            printf '### Immediate catalog refresh failed\n\nThe GitHub release succeeded; periodic/manual refresh remains available. Check the scoped Buddy Actions token.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  backup-openartifact:
+    # The GitHub release and the backup are siblings; a registry outage cannot
+    # block release publication or the client catalog. Only a tagged release can
+    # exchange a repo-scoped OIDC token. The result remains visible in Actions.
+    if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: buddy-plugin-backup-${{ github.repository }}-${{ github.ref_name }}
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      PLUGIN_ID: ${{ inputs.plugin_id }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/buddy
+          ref: ${{ inputs.buddy_ref }}
+          path: Buddy
+          token: ${{ secrets.buddy_read_token || github.token }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plugin-*
+          merge-multiple: true
+          path: dist
+      - name: Reproduce the exact release manifest
+        run: python Buddy/scripts/plugin_release.py collect --plugin-id "$PLUGIN_ID" --assets dist --repository "$GH_REPO" --tag "$TAG" --output dist/plugin-release.json
+      - name: Mirror verified assets to OpenArtifact backup
+        env:
+          GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: python Buddy/scripts/publish_openartifact.py --repository "$GH_REPO" --tag "$TAG" --dist-dir dist
+      - name: Report backup status separately
+        if: always()
+        shell: bash
+        env:
+          BACKUP_STATUS: ${{ job.status }}
+        run: |
+          if [[ "$BACKUP_STATUS" != success ]]; then
+            echo '::warning::OpenArtifact backup failed. GitHub release publication is independent; inspect the backup job and rerun it after correcting the registry policy or outage.'
+            printf '### OpenArtifact backup: needs attention\n\nGitHub Releases remain the installation source. Rerun the backup job independently after fixing the reported error.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### OpenArtifact backup: verified\n\nAll release assets copied and verified independently.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi

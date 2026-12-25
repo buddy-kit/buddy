@@ -1,0 +1,13 @@
+/target/
+**/target/
+*.log
+.env
+.env.*
+!*.example
+/dist/
+
+__pycache__/
+*.pyc
+/public/
+
+/site/demo/
