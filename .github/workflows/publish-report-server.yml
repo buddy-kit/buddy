@@ -1,7 +1,7 @@
 name: Publish Report Server to GHCR
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*']
   workflow_dispatch:
     inputs:
       dota_ref:
@@ -19,13 +19,14 @@ concurrency:
   cancel-in-progress: false
 jobs:
   refs:
+    name: Resolve
     runs-on: ubuntu-24.04
     outputs:
       ready: ${{ steps.pins.outputs.ready }}
       dota: ${{ steps.pins.outputs.dota }}
       raven: ${{ steps.pins.outputs.raven }}
     steps:
-      - name: Resolve the selected plugin source pins
+      - name: Resolve versions
         id: pins
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,6 +53,7 @@ jobs:
             { echo 'ready=true'; echo "dota=$dota"; echo "raven=$raven"; } >> "$GITHUB_OUTPUT"
           fi
   publish:
+    name: Build image
     if: needs.refs.outputs.ready == 'true'
     needs: refs
     runs-on: ubuntu-24.04
@@ -75,7 +77,7 @@ jobs:
           ref: ${{ needs.refs.outputs.raven }}
           path: mod-ravenswatch
           persist-credentials: false
-      - name: Calculate immutable image tags
+      - name: Image tags
         id: meta
         shell: bash
         env:
@@ -98,7 +100,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: docker/setup-buildx-action@v3
-      - name: Build native receiver and WASM viewer, publish to GHCR
+      - name: Build & push image
         id: image
         uses: docker/build-push-action@v6
         with:
@@ -116,7 +118,7 @@ jobs:
             io.buddy-kit.ravenswatch.revision=${{ needs.refs.outputs.raven }}
           cache-from: type=gha,scope=report-server
           cache-to: type=gha,scope=report-server,mode=max
-      - name: Record published digest
+      - name: Image digest
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |

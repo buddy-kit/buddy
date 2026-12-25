@@ -4,6 +4,9 @@ WORKDIR /Buddy
 ARG BUDDY_REPORT_GAMES=dota2,ravenswatch
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 COPY Cargo.lock Cargo.toml ./
+COPY rust/reports-web/Cargo.lock rust/reports-web/Cargo.lock
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-bindgen-cli --locked --version "$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("rust/reports-web/Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')"
 COPY rust/ rust/
 # Compatibility build: the report adapters are still statically compiled from
 # explicit plugin source contexts. The independent desktop host is not.
@@ -12,8 +15,6 @@ COPY --from=ravenswatch Cargo.toml /mod-ravenswatch/Cargo.toml
 COPY --from=ravenswatch src/ /mod-ravenswatch/src/
 COPY --from=ravenswatch data/ /mod-ravenswatch/data/
 COPY --from=ravenswatch packaging/ /mod-ravenswatch/packaging/
-RUN rustup target add wasm32-unknown-unknown \
-    && cargo install wasm-bindgen-cli --locked --version "$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("rust/reports-web/Cargo.lock","rb"))["package"] if p["name"]=="wasm-bindgen"))')"
 RUN python3 rust/reports-web/build.py --games "$BUDDY_REPORT_GAMES" \
     && cargo build --manifest-path rust/reports-server/Cargo.toml --locked --release --no-default-features --features "$BUDDY_REPORT_GAMES"
 

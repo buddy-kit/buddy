@@ -26,7 +26,7 @@ permissions:
   id-token: write
 jobs:
   plugin:
-    uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v0.1.0
+    uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-1
     with:
       buddy_ref: v0.1.0
       plugin_id: dota2
@@ -177,3 +177,7 @@ layout were checked at 390×844; the real WASM renderer stalled in a mobile-emul
 SwiftShader iframe, so native mobile rendering remains unverified. The full-screen
 viewer link is always available when the demo has been built. Actual phone hardware
 should be tested separately.
+
+### CI performance and tooling versions
+
+Native releases use one release-profile build/test per target, with Rust dependency caches by runner and target. GitHub cache scope isolates tags: use the existing manual release workflow on `main` to prewarm caches if needed; no automatic commit builds. Tagged runs can reuse a default-branch cache or retry their own cache. The plugin workflow version (`v-ci-N`) is independent of the SDK pin (`buddy_ref`); only numeric `vX.Y.Z` tags build Buddy packages. Pages reuses complete WASM output when the relevant Rust/demo sources are unchanged.

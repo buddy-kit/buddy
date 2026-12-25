@@ -1,57 +1,76 @@
 name: Build Buddy platform
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: windows-2022, target: x86_64-pc-windows-msvc}
-          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
-          - {runner: macos-15, target: aarch64-apple-darwin}
-          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {label: "Windows x64", runner: windows-2022, target: x86_64-pc-windows-msvc}
+          - {label: "Linux x64", runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {label: "macOS ARM64", runner: macos-15, target: aarch64-apple-darwin}
+          - {label: "macOS Intel", runner: macos-15-intel, target: x86_64-apple-darwin}
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with: {targets: '${{ matrix.target }}'}
-      - if: runner.os == 'Linux'
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> target"
+          shared-key: platform-${{ matrix.target }}
+          cache-on-failure: true
+      - name: Linux deps
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev pkg-config
-      - if: runner.os == 'Windows'
+      - name: Windows installer
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           if (!(Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -and !(Get-Command ISCC -ErrorAction SilentlyContinue)) { choco install innosetup --yes --no-progress }
-      - name: Test SDK and platform
-        run: cargo test --locked -p buddy -p buddy-plugin-api
-      - name: Build platform binary
+      - name: Catalog URL
+        shell: bash
+        run: echo "BUDDY_CATALOG_URL=https://$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]').github.io/buddy/index.json" >> "$GITHUB_ENV"
+      - name: Test release
+        run: cargo test --locked --release --target "$TARGET" -p buddy -p buddy-plugin-api
+        shell: bash
+      - name: Build binary
         shell: bash
         run: |
-          owner=$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          export BUDDY_CATALOG_URL="https://$owner.github.io/buddy/index.json"
           cargo build --locked --release -p buddy --target "$TARGET"
-      - name: Native package and portable archive
+      - name: Package
         shell: bash
         run: |
           bin="target/$TARGET/release/buddy"
           if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
           python scripts/pack_buddy.py --target "$TARGET" --binary "$bin" --out dist
-      - uses: actions/upload-artifact@v4
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
         with:
           name: platform-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v-ci-')
     needs: build
     runs-on: ubuntu-24.04
     permissions: {contents: write}
@@ -62,16 +81,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
+      - name: Download packages
+        uses: actions/download-artifact@v4
         with: {pattern: 'platform-*', merge-multiple: true, path: dist}
-      - name: Verify release version and checksum assets
+      - name: Verify archives
         run: |
           python - <<'PY2'
           import os, tomllib
           assert os.environ['TAG']=='v'+tomllib.load(open('app/Cargo.toml','rb'))['package']['version']
           PY2
           cd dist; test ! -e SHA256SUMS; export LC_ALL=C; sha256sum * > SHA256SUMS; sha256sum --check SHA256SUMS
-      - name: Publish GitHub release
+      - name: Publish release
         run: |
           set -euo pipefail
           if existing=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
@@ -84,9 +104,10 @@ jobs:
           gh release edit "$TAG" --draft=false
 
   backup-openartifact:
+    name: Backup
     # Mirror the identical tagged build output in parallel with GitHub Releases.
     # Backup failures are visible and rerunnable without blocking publication.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref_name, 'v-ci-')
     needs: build
     runs-on: ubuntu-24.04
     continue-on-error: true
@@ -102,22 +123,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - uses: actions/download-artifact@v4
+      - name: Download packages
+        uses: actions/download-artifact@v4
         with: {pattern: 'platform-*', merge-multiple: true, path: dist}
-      - name: Verify release version and reproduce exact checksum assets
+      - name: Verify archives
         run: |
           python - <<'PY2'
           import os, tomllib
           assert os.environ['TAG']=='v'+tomllib.load(open('app/Cargo.toml','rb'))['package']['version']
           PY2
           cd dist; test ! -e SHA256SUMS; export LC_ALL=C; sha256sum * > SHA256SUMS; sha256sum --check SHA256SUMS
-      - name: Mirror verified assets to OpenArtifact backup
+      - name: Backup artifacts
         env:
           GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
         run: python scripts/publish_openartifact.py --repository "$GH_REPO" --tag "$TAG" --dist-dir dist
-      - name: Report backup status separately
+      - name: Backup status
         if: always()
         shell: bash
         env:

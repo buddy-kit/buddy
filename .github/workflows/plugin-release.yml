@@ -38,17 +38,22 @@ permissions:
 
 jobs:
   build:
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: windows-2022
+            label: "Windows x64"
             target: x86_64-pc-windows-msvc
           - runner: ubuntu-24.04
+            label: "Linux x64"
             target: x86_64-unknown-linux-gnu
           - runner: macos-15
+            label: "macOS ARM64"
             target: aarch64-apple-darwin
           - runner: macos-15-intel
+            label: "macOS Intel"
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     env:
@@ -58,11 +63,14 @@ jobs:
       METADATA: ${{ inputs.metadata_path }}
       BUILD_SCRIPT: ${{ inputs.build_script }}
       TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Validate caller and SDK selectors
+      - name: Validate inputs
         shell: bash
         run: |
           python - <<'PY'
@@ -90,30 +98,41 @@ jobs:
           path: Buddy
           token: ${{ secrets.buddy_read_token || github.token }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Verify native compiler target
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "${{ inputs.plugin_dir }} -> target"
+          shared-key: plugin-${{ matrix.target }}
+          cache-on-failure: true
+      - name: Check target
         shell: bash
         run: |
           python -c 'import os,subprocess; assert "host: "+os.environ["TARGET"] in subprocess.check_output(["rustc","-vV"], text=True).splitlines(), "incorrect native Rust host target"'
-      - name: Native Linux dependencies (egui, key input and Vulkan)
+      - name: Linux deps
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake clang libssl-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libudev-dev libxdo-dev libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libasound2-dev libxcb-xfixes0-dev
-      - name: Build, probe, and bundle plugin
+      - name: Build & package
         shell: bash
         working-directory: ${{ inputs.plugin_dir }}
         run: |
           python ../Buddy/scripts/plugin_release.py build --plugin-id "$PLUGIN_ID" --target "$TARGET" --metadata "$METADATA" --build-script "$BUILD_SCRIPT" --output ../dist
-      - uses: actions/upload-artifact@v4
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
         with:
           name: plugin-${{ matrix.target }}
           path: dist/*.zip
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   publish:
+    name: Publish
     if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
@@ -128,7 +147,8 @@ jobs:
       group: buddy-plugin-release-${{ github.repository }}-${{ github.ref_name }}
       cancel-in-progress: false
     steps:
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/checkout@v4
@@ -138,15 +158,16 @@ jobs:
           path: Buddy
           token: ${{ secrets.buddy_read_token || github.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - name: Download packages
+        uses: actions/download-artifact@v4
         with:
           pattern: plugin-*
           merge-multiple: true
           path: dist
-      - name: Verify all native archives and generate release manifest
+      - name: Verify archives
         run: |
           python Buddy/scripts/plugin_release.py collect --plugin-id "$PLUGIN_ID" --assets dist --repository "$GH_REPO" --tag "$TAG" --output dist/plugin-release.json
-      - name: Publish the exact tag atomically through a draft release
+      - name: Publish release
         shell: bash
         run: |
           set -euo pipefail
@@ -165,7 +186,7 @@ jobs:
           fi
           gh release upload "$TAG" dist/*.zip dist/plugin-release.json --clobber
           gh release edit "$TAG" --draft=false
-      - name: Request immediate Pages catalog refresh
+      - name: Refresh catalog
         continue-on-error: true
         shell: bash
         env:
@@ -183,6 +204,7 @@ jobs:
           fi
 
   backup-openartifact:
+    name: Backup
     # The GitHub release and the backup are siblings; a registry outage cannot
     # block release publication or the client catalog. Only a tagged release can
     # exchange a repo-scoped OIDC token. The result remains visible in Actions.
@@ -201,7 +223,8 @@ jobs:
       TAG: ${{ github.ref_name }}
       PLUGIN_ID: ${{ inputs.plugin_id }}
     steps:
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/checkout@v4
@@ -211,18 +234,19 @@ jobs:
           path: Buddy
           token: ${{ secrets.buddy_read_token || github.token }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - name: Download packages
+        uses: actions/download-artifact@v4
         with:
           pattern: plugin-*
           merge-multiple: true
           path: dist
-      - name: Reproduce the exact release manifest
+      - name: Verify archives
         run: python Buddy/scripts/plugin_release.py collect --plugin-id "$PLUGIN_ID" --assets dist --repository "$GH_REPO" --tag "$TAG" --output dist/plugin-release.json
-      - name: Mirror verified assets to OpenArtifact backup
+      - name: Backup artifacts
         env:
           GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
         run: python Buddy/scripts/publish_openartifact.py --repository "$GH_REPO" --tag "$TAG" --dist-dir dist
-      - name: Report backup status separately
+      - name: Backup status
         if: always()
         shell: bash
         env:
