@@ -44,10 +44,11 @@ try {
     await cdp('Page.navigate',{url:`${base}/?game=${game}`});
     let original;
     for(let i=0;i<200;i++){
-      const status=await evaluate(`(()=>{const c=document.getElementById('demo');return {ready:document.getElementById('startup')?.hidden,game:c?.dataset.game,clock:c?.dataset.clock}})()`);
+      const status=await evaluate(`(()=>{const c=document.getElementById('demo');return {ready:document.getElementById('startup')?.hidden,game:c?.dataset.game,clock:c?.dataset.clock,kda:c?.dataset.kda,overlay:c?.dataset.overlayClock}})()`);
       if(status?.ready&&status.game===game&&Number.isFinite(Number(status.clock))){original=Number(status.clock);break;}await delay(100);
     }
     assert(Number.isFinite(original),`The ${game} original renderer did not become interactive: ${errors}`);
+    if(game==='dota2') assert.equal(await evaluate(`document.getElementById('demo').dataset.kda`),'12/6/20');
     await delay(250);
     const shot=await cdp('Page.captureScreenshot',{format:'png'});await writeFile(path.join(root,`${game}-smoke.png`),Buffer.from(shot.data,'base64'));
     // Real canvas interactions: target the visible upper review timeline.
@@ -60,6 +61,7 @@ try {
       if(Number.isFinite(after)&&Math.abs(after-original)>0.5)break;
     }
     assert(Number.isFinite(after)&&Math.abs(after-original)>0.5,`${game} timeline did not respond to pointer input`);
+    await delay(350);assert.equal(Number(await evaluate(`document.getElementById('demo').dataset.overlayClock`)),after,'HUD must seek with replay');
     console.log(`${game} renders and seeks ${original} → ${after}`);
   }
   assert.deepEqual(external,[],'Public demo attempted an external request');

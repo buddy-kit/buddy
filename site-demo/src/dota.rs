@@ -20,6 +20,8 @@ use dota_review::{
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Ui};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+mod assets { include!(concat!(env!("OUT_DIR"), "/assets.rs")); }
 
 const END: f64 = 1920.;
 const HEROES: [&str; 10] = [
@@ -385,6 +387,17 @@ fn recommendations() -> RecommendationHistory {
         omitted: 0,
     }
 }
+fn recorded_examples() -> RecommendationHistory {
+    let entries = [
+        (420., "save_allies", "glimmer_cape", "Protect a targeted ally or safely channel Death Ward."),
+        (840., "mobility", "force_staff", "Reposition allies away from Axe or Pudge."),
+        (1260., "protect_channel", "black_king_bar", "Reduce interruption risk while channeling."),
+    ].into_iter().enumerate().map(|(i,(clock,intent,item,reason))| RecommendationRevision {
+        id:i as i64, packet_id:i as i64, clock:Some(clock), intent:intent.into(),
+        purchases: vec![PurchaseOption { item:item.into(), reason:reason.into(), ..Default::default() }],
+    }).collect();
+    RecommendationHistory { entries, omitted:0 }
+}
 fn vision() -> VisionActions {
     let mut players = BTreeMap::new();
     let mut wards = Vec::new();
@@ -521,7 +534,10 @@ impl Icons for DemoIcons {
                 .or_insert_with(|| {
                     ctx.load_texture(
                         format!("dota-demo-{id}"),
-                        icon_image(kind, name),
+                        assets::icon(kind, name.trim_start_matches("item_").trim_start_matches("npc_dota_hero_"))
+                            .and_then(|b| image::load_from_memory(b).ok())
+                            .map(|im| { let rgba=im.thumbnail(128,96).to_rgba8(); ColorImage::from_rgba_unmultiplied([rgba.width() as usize,rgba.height() as usize],rgba.as_raw()) })
+                            .unwrap_or_else(|| icon_image(kind, name)),
                         TextureOptions::LINEAR,
                     )
                 })
@@ -544,8 +560,8 @@ impl Catalog for DemoCatalog {
     ) -> bool {
         let title = dota_review::hero_title(name.trim_start_matches("item_"));
         let hint = status
-            .map(|(s, _)| format!("{title}\n{s}\nIllustrative {kind} art"))
-            .unwrap_or_else(|| format!("{title}\nIllustrative demo art"));
+            .map(|(s, _)| format!("{title}\n{s}"))
+            .unwrap_or_else(|| format!("{title} ({kind})"));
         response.clone().on_hover_text(hint);
         true
     }
@@ -621,6 +637,7 @@ pub struct DotaDemo {
     recorded_frames: Option<Vec<RecordedFrame>>,
     bounds: [f64; 2],
     local_hero: String,
+    map_metadata: Option<(Value, String)>,
     result: String,
     clock: f64,
     playing: bool,
@@ -884,6 +901,7 @@ impl DotaDemo {
             recorded_frames: None,
             bounds: [0., END],
             local_hero: HEROES[0].into(),
+            map_metadata: None,
             result: "Win".into(),
             clock: 1458.,
             playing: false,
@@ -907,7 +925,9 @@ impl DotaDemo {
 impl DotaDemo {
     fn recorded() -> Option<Self> {
         // This is a prefiltered, public-demo fixture, not a raw report or archive.
-        let mut j: Value = serde_json::from_str(include_str!("../fixtures/dota.json")).ok()?;
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(&include_bytes!("../fixtures/dota.json.gz")[..]).take(8*1024*1024).read_to_end(&mut bytes).ok()?;
+        let mut j: Value = serde_json::from_slice(&bytes).ok()?;
         if j["version"].as_u64()? != 1 {
             return None;
         }
@@ -918,6 +938,7 @@ impl DotaDemo {
         let focus = j["focus"].as_u64()? as usize;
         let heroes: [Option<String>; 10] = serde_json::from_value(j["heroes"].take()).ok()?;
         let local_hero = heroes.get(focus)?.as_ref()?.clone();
+        let map_metadata=Some((j["game_version"].clone(),j["map_name"].as_str()?.to_owned()));
         let result = j["result"].as_str()?.to_owned();
         let kills: Vec<HeroKill> = serde_json::from_value(j["kills"].take()).ok()?;
         let tracks: Tracks = serde_json::from_value(j["tracks"].take()).ok()?;
@@ -973,11 +994,12 @@ impl DotaDemo {
                 }
             }
         }
-        let clock = (bounds[1] - 27.).max(bounds[0]);
+        let clock = bounds[1];
         Some(Self {
             recorded_frames: Some(recorded_frames),
             bounds,
             local_hero,
+            map_metadata,
             result,
             clock,
             playing: false,
@@ -990,7 +1012,7 @@ impl DotaDemo {
             timeline,
             activity,
             graphs,
-            recs: RecommendationHistory::default(),
+            recs: recorded_examples(),
             stats,
             tracks,
             icons: Default::default(),
@@ -1000,6 +1022,7 @@ impl DotaDemo {
     pub fn is_anonymized(&self) -> bool {
         self.recorded_frames.is_some()
     }
+    pub fn kda(&self) -> String { dota_review::hud::kda(&self.displayed_raw()) }
     pub fn clock(&self) -> f64 {
         self.clock
     }
@@ -1008,10 +1031,29 @@ impl DotaDemo {
             let i = frames
                 .partition_point(|f| f.clock <= self.clock)
                 .saturating_sub(1);
-            frames[i].state.clone()
+            let mut raw = frames[i].state.clone();
+            if let Some((version,name))=&self.map_metadata { raw["dk2b_game_version"]=version.clone(); raw["map"]["name"]=name.clone().into(); }
+            raw
         } else {
             raw(&self.combat.kills, self.clock)
         }
+    }
+    pub fn overlay(&mut self, ui: &mut Ui) {
+        let raw = self.displayed_raw();
+        let hud = &DemoCatalog;
+        use dota_review::hud;
+        ui.label(egui::RichText::new("LIVE HUD PREVIEW").small().strong().color(dota_review::theme::MINT));
+        ui.label(egui::RichText::new(dota_review::clock_label(self.clock)).monospace().small());
+        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(35, 29, 29, 205)).corner_radius(6.).inner_margin(6.).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                hud::portrait(ui, &mut self.icons, hud, &self.local_hero, egui::vec2(48.,32.),1., &raw);
+                ui.vertical(|ui| { ui.strong(hud::hero_name(&self.local_hero,hud,dota_review::i18n::lang(ui))); ui.monospace(hud::kda(&raw)); });
+            });
+            hud::bars(ui, &raw, 1., 12.);
+            ui.horizontal(|ui| { ui.label(format!("Gold {}", hud::num(&raw,"/player/gold"))); ui.label(format!("Lv {}", hud::num(&raw,"/hero/level"))); });
+            hud::archive_slots(ui, &raw, &mut self.icons, hud, 1., false);
+        });
+
     }
     pub fn draw(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
@@ -1032,7 +1074,7 @@ impl DotaDemo {
             ui.heading("Dota 2 · Match review");
             if self.is_anonymized() {
                 ui.label(egui::RichText::new("Anonymized real match").color(dota_review::theme::GOLD))
-                    .on_hover_text("Real sampled replay metrics; identity removed. Map and icons are illustrative. No chat or AI history.");
+                    .on_hover_text("Real sampled replay metrics; identities removed. Three explicitly labeled example suggestions, not recorded AI advice.");
             } else {
                 ui.label(egui::RichText::new("Illustrative replay").color(dota_review::theme::GOLD))
                     .on_hover_text("Synthetic data and schematic map. No real match or account is used.");
@@ -1085,10 +1127,9 @@ impl DotaDemo {
         let mut raw = self.displayed_raw();
         replay_tracks::apply_recent(&mut raw, &self.tracks, Some(self.clock));
         let tex = self.terrain.get_or_insert_with(|| {
-            ui.ctx()
-                .load_texture("Illustrative Dota map", terrain(), TextureOptions::LINEAR)
+            ui.ctx().load_texture("Dota terrain", assets::terrain().and_then(|b| dota_review::review_map::decode(b).ok()).unwrap_or_else(terrain), TextureOptions::LINEAR)
         });
-        let background = MapBackground {
+        let background = assets::terrain().filter(|b| dota_review::review_map::hash_matches(b)).and_then(|_| dota_review::review_map::background(tex.id(), &raw)).unwrap_or_else(|| MapBackground {
             texture: tex.id(),
             min_x: -9000.,
             max_x: 9000.,
@@ -1096,7 +1137,7 @@ impl DotaDemo {
             max_y: 9000.,
             label: "Illustrative terrain / schematic map".into(),
             approximate: false,
-        };
+        });
         let mut chosen = None;
         if tab == Tab::Overview {
             let data = Overview {
@@ -1175,6 +1216,10 @@ mod tests {
         let raw = d.displayed_raw();
         assert_eq!(raw["hero"]["name"], "npc_dota_hero_witch_doctor");
         assert!(raw["items"].is_object());
-        assert!(d.recs.entries.is_empty());
+        assert_eq!(d.recs.entries.len(), 3);
+        assert_eq!(dota_review::hud::kda(&raw), "12/6/20");
+        assert_eq!(raw["map"]["radiant_score"], 48);
+        assert_eq!(raw["map"]["dire_score"], 37);
+        assert_eq!(dota_review::review_map::verified_build(&raw), Some("7052"));
     }
 }

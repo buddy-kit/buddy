@@ -46,7 +46,7 @@ jobs:
           if (!(Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -and !(Get-Command ISCC -ErrorAction SilentlyContinue)) { choco install innosetup --yes --no-progress }
       - name: Catalog URL
         shell: bash
-        run: echo "BUDDY_CATALOG_URL=https://$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]').github.io/buddy/index.json" >> "$GITHUB_ENV"
+        run: echo "BUDDY_CATALOG_URL=https://$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]').github.io/index.json" >> "$GITHUB_ENV"
       - name: Test release
         run: cargo test --locked --release --target "$TARGET" -p buddy -p buddy-plugin-api
         shell: bash

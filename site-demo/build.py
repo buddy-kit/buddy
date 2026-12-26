@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from assets import prepare
 
 ROOT = Path(__file__).resolve().parent
 
@@ -21,8 +22,10 @@ def main():
     actual = subprocess.check_output([args.wasm_bindgen, "--version"], text=True).strip()
     if actual != f"wasm-bindgen {version}":
         raise SystemExit(f"Requires wasm-bindgen-cli {version}; found {actual}")
+    assets = prepare(ROOT / "target/demo-assets", args.offline)
+    env = dict(os.environ, BUDDY_DEMO_ASSETS=str(assets.resolve()))
     common = ["--locked"] + (["--offline"] if args.offline else [])
-    subprocess.run(["cargo", "build", "--manifest-path", str(ROOT/"Cargo.toml"), "--release", "--target", "wasm32-unknown-unknown", *common], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--manifest-path", str(ROOT/"Cargo.toml"), "--release", "--target", "wasm32-unknown-unknown", *common], cwd=ROOT, env=env, check=True)
     target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT/"target")))
     if not target.is_absolute():
         target = ROOT / target

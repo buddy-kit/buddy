@@ -250,6 +250,8 @@ dependencies = [
  "dota-review",
  "eframe",
  "egui",
+ "flate2",
+ "image",
  "ravenswatch-buddy",
  "serde_json",
  "wasm-bindgen",

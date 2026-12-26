@@ -1,25 +1,22 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101513">
-  <meta name="description" content="Explore independently maintained game integrations for Buddy.">
-  <title>Buddy — plugin catalog</title>
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="stylesheet" href="styles.css">
-  <script defer src="app.js"></script>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#121815">
+  <meta name="description" content="Browse real Buddy game plugins and releases."><title>Buddy — Supported Games</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg"><link rel="stylesheet" href="styles.css"><script defer src="app.js"></script>
 </head>
 <body>
-  <header class="topbar wrap"><a class="brand" href="index.html" aria-label="Buddy home"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>buddy<span class="branddot">.</span></a><nav aria-label="Main navigation"><a href="index.html#platform">Platform</a><a href="catalog.html" aria-current="page">Games</a><a data-source hidden>Source ↗</a></nav><a class="button top-cta" data-download href="index.html">Get Buddy <span aria-hidden="true">↓</span></a></header>
+  <a class="skip-link" href="#catalog-page">Skip to catalog</a>
+  <header class="topbar wrap"><a class="brand" href="index.html" aria-label="Buddy home"><img src="favicon.svg" alt="" width="34" height="34">buddy<span>.</span></a><nav aria-label="Main navigation"><a href="index.html#platform">Platform</a><a href="catalog.html" aria-current="page">Supported Games</a><a href="index.html#build">For developers</a><a data-source href="https://github.com/buddy-kit/buddy">GitHub</a></nav><a class="button primary header-download" href="index.html#install">Download <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg></a></header>
   <main class="catalog-page wrap" id="catalog-page">
-    <div class="catalog-hero"><div><p class="eyebrow"><span class="signal"></span> Buddy ecosystem</p><h1>Plugin <span class="accent">catalog.</span></h1><p class="lede">Independently built. Versioned for Buddy. Choose your games.</p></div><a class="button secondary" href="index.json" type="application/json">JSON index <span aria-hidden="true">↗</span></a></div>
-    <section class="catalog-controls" aria-label="Filter plugins"><div class="search"><label class="sr-only" for="search">Search plugins</label><span aria-hidden="true">⌕</span><input type="search" id="search" placeholder="Search games, versions, authors…" autocomplete="off"></div><div class="control"><label for="platform-filter">Platform</label><select id="platform-filter"><option value="">All platforms</option><option value="x86_64-pc-windows-msvc">Windows · x64</option><option value="x86_64-unknown-linux-gnu">Linux · x64</option><option value="aarch64-apple-darwin">macOS · Apple Silicon</option><option value="x86_64-apple-darwin">macOS · Intel</option></select></div><label class="check"><input type="checkbox" id="pre-filter"><span>Include prereleases</span></label></section>
-    <div class="catalog-meta"><span id="catalog-status" role="status" aria-live="polite">Loading plugin catalog…</span><button class="text-button" id="reload" type="button">↻ Refresh</button></div>
+    <div class="catalog-hero"><div><h1>Supported <em>games.</em></h1><p>Choose your game. Keep the same Buddy.</p></div><a class="text-link" href="index.json" type="application/json">JSON index <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a></div>
+    <section class="catalog-controls" aria-label="Filter plugins"><div class="search"><label class="sr-only" for="search">Search games</label><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg><input type="search" id="search" placeholder="Search games, versions, authors" autocomplete="off"></div><div class="control"><label class="sr-only" for="platform-filter">Platform</label><select id="platform-filter"><option value="">All platforms</option><option value="x86_64-pc-windows-msvc">Windows x64</option><option value="x86_64-unknown-linux-gnu">Linux x64</option><option value="aarch64-apple-darwin">macOS Apple Silicon</option><option value="x86_64-apple-darwin">macOS Intel</option></select></div><label class="check"><input type="checkbox" id="pre-filter" checked><span>Include prereleases</span></label></section>
+    <div class="catalog-meta"><span id="catalog-status" role="status" aria-live="polite">Loading plugin catalog.</span><button class="text-link" id="reload" type="button">Refresh</button></div>
     <div id="catalog-list" class="catalog-list"></div>
     <noscript><div class="empty">JavaScript is required to browse the live catalog. The <a href="index.json">JSON index</a> is available directly.</div></noscript>
-    <div class="catalog-notice"><span class="node-icon">i</span><div><b>How to install</b><p>Open Buddy’s plugin manager to install a package compatible with your platform and Buddy API. Stable releases are shown by default; enable prereleases for RC builds. Every package is published from its own game repository and carries a SHA-256 checksum.</p></div></div>
+    <div class="catalog-notice"><div><b>Install from Buddy</b><p>Use the plugin manager to install a release compatible with your operating system and Buddy API. Enable prereleases in Buddy to install Dota 2 RC. Packages include SHA-256 checksums.</p></div><a class="button secondary" href="index.html#install">Get Buddy</a></div>
+    <div class="catalog-build"><h2>Missing your game?</h2><a class="text-link" data-developer-docs href="https://github.com/buddy-kit/buddy/blob/main/docs/Plugin-Releases.md">Build a plugin <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
   </main>
-  <footer class="footer wrap"><a class="brand" href="index.html"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>buddy<span class="branddot">.</span></a><span>Native. Modular. Connected.</span><nav><a href="index.html">Home</a><a data-source hidden>GitHub ↗</a></nav></footer>
+  <footer class="footer wrap"><a class="brand" href="index.html"><img src="favicon.svg" alt="" width="28" height="28">buddy<span>.</span></a><span>Made for people who play.</span><nav aria-label="Footer"><a href="index.html">Home</a><a data-source href="https://github.com/buddy-kit/buddy">GitHub</a></nav></footer>
 </body>
 </html>

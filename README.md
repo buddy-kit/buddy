@@ -26,7 +26,7 @@ cargo check --manifest-path rust/reports-server/Cargo.toml --locked
 cargo check --manifest-path rust/reports-web/Cargo.toml --target wasm32-unknown-unknown --locked
 ```
 
-In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/buddy/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
+In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; enable them to see Dota release candidates. Existing v0.1.0 installs retain the legacy `/buddy/index.json` endpoint. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
 
 ## Release bootstrap
 
@@ -37,7 +37,7 @@ The Report Server workflow publishes `ghcr.io/buddy-kit/report-server` (native r
 ## Next compatibility milestones
 
 1. Finish native overlay surface commands and input/viewport lifecycle across process boundary; use shared `overlay-wire` where applicable.
-2. Move remaining General/network/report/AI access ownership from the legacy combined host to an explicit host↔plugin RPC, preserving existing authentication and per-game UI; retain legacy until both games pass real interactive tests.
+2. Move remaining General/network/report/AI access ownership from the legacy combined host to an explicit hostâ†”plugin RPC, preserving existing authentication and per-game UI; retain legacy until both games pass real interactive tests.
 3. Version report adapters/load game viewers independently; verify Dota and Ravenswatch server/browser behavior, including the same report at fixed viewport during timeline changes.
 4. Exercise fresh Windows/Linux/macOS installation, upgrade and rollback using actual CI-generated signed or checksum-verified public artifacts. Only after these checks make the new platform the default supported release.
 

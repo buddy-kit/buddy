@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::PathBuf, process::Child, sync::mpsc, time
 
 const DEFAULT_CATALOG: &str = match option_env!("BUDDY_CATALOG_URL") {
     Some(v) => v,
-    None => "https://buddy-kit.github.io/buddy/index.json",
+    None => "https://buddy-kit.github.io/index.json",
 };
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Preferences {
@@ -238,7 +238,7 @@ impl eframe::App for App {
                     ui.label("Catalog");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.prefs.catalog)
-                            .hint_text("https://organization.github.io/buddy/index.json")
+                            .hint_text("https://organization.github.io/index.json")
                             .desired_width((ui.available_width() - 100.).max(60.)),
                     );
                     if ui

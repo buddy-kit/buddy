@@ -27,51 +27,131 @@
   }
   // Project Pages supplies owner-specific links. The organization is also the
   // checked-in default for opening the landing locally without a Pages build.
-  repoURLs('buddy-kit/buddy');
-  fetch('site-config.json', {cache:'no-store'}).then(response => response.ok ? response.json() : null)
-    .then(config => { if (config) repoURLs(config.repository); }).catch(() => {});
+  const defaultRepository = 'buddy-kit/buddy';
+  repoURLs(defaultRepository);
+  const repositoryReady = fetch('site-config.json', {cache:'no-store'}).then(response => response.ok ? response.json() : null)
+    .then(config => {
+      const repository = config && typeof config.repository === 'string' && /^[\w.-]+\/[\w.-]+$/.test(config.repository) ? config.repository : defaultRepository;
+      repoURLs(repository);
+      return repository;
+    }).catch(() => defaultRepository);
 
-  const animate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (animate && 'IntersectionObserver' in window) {
-    const observer = new IntersectionObserver(entries => entries.forEach(entry => {
-      if (entry.isIntersecting) { entry.target.classList.add('visible'); observer.unobserve(entry.target); }
-    }), {threshold:0.12});
-    $$('.network .reveal, .games .reveal, .closing.reveal').forEach(node => { node.classList.add('from-scroll'); observer.observe(node); });
-  }
-  const visual = $('#hero-visual');
-  if (visual) {
-    const controls=$('#demo-controls'), load=$('#load-demo'), frame=$('#demo-frame'), caption=$('#demo-caption');
-    // The Pages job adds this marker only after a successful WASM build. In
-    // particular, a generic hosting fallback page cannot impersonate the demo.
-    fetch('demo/ready.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(marker=>{
-      if(!marker||marker.schema!==1||marker.demo!==true)return;
-      controls.hidden=false;
-      caption.textContent='INTERACTIVE DEMO AVAILABLE';
-      let selected='';
-      const fullLink=$('a',controls);
-      function openDemo(game=''){
-        const source='demo/index.html'+(game?'?game='+encodeURIComponent(game):'');
-        visual.classList.add('demo-open'); frame.hidden=false;
-        if(!frame.firstChild){const iframe=el('iframe');iframe.title='Interactive Buddy egui game review demo (example data)';iframe.src=source;iframe.loading='eager';frame.append(iframe);}
-        else if(game!==selected){frame.firstChild.src=source;}
-        selected=game; fullLink.href=source; load.textContent='Close interactive demo';
+  const downloadPanel = $('#download-panel');
+  if (downloadPanel) {
+    const select = $('#download-os'), list = $('#download-assets'), releaseVersion = $('#download-version');
+    const options = {
+      windows: [['Windows installer', /^buddy-setup-.+-x86_64\.exe$/], ['Portable ZIP', /^buddy-.+-x86_64-pc-windows-msvc\.zip$/]],
+      'mac-arm': [['Apple Silicon disk image', /^buddy-.+-aarch64-apple-darwin\.dmg$/], ['Portable ZIP', /^buddy-.+-aarch64-apple-darwin\.zip$/]],
+      'mac-intel': [['Intel Mac disk image', /^buddy-.+-x86_64-apple-darwin\.dmg$/], ['Portable ZIP', /^buddy-.+-x86_64-apple-darwin\.zip$/]],
+      linux: [['Linux ZIP', /^buddy-.+-x86_64-unknown-linux-gnu\.zip$/]],
+      arch: [['Arch package', /^dk2b-platform-(?!debug-).+-x86_64\.pkg\.tar\.zst$/], ['Portable Linux ZIP', /^buddy-.+-x86_64-unknown-linux-gnu\.zip$/]],
+    };
+    let active = null, repository = defaultRepository, touched = false;
+    const platform = navigator.userAgentData?.platform || navigator.platform || '';
+    if (/mac/i.test(platform)) select.value = 'mac-arm';
+    else if (/steamos|steam deck/i.test(navigator.userAgent)) select.value = 'arch';
+    else if (/linux/i.test(platform) && !/android/i.test(navigator.userAgent)) select.value = 'linux';
+    if (/mac/i.test(platform) && navigator.userAgentData?.getHighEntropyValues) {
+      navigator.userAgentData.getHighEntropyValues(['architecture']).then(info=>{
+        if (!touched && info.architecture === 'x86') { select.value='mac-intel'; renderDownloads(); }
+      }).catch(()=>{});
+    }
+    function validateRelease(data, repo) {
+      if (!data || data.draft || data.prerelease || typeof data.tag_name !== 'string' || !/^v\d+\.\d+\.\d+$/.test(data.tag_name) || !Array.isArray(data.assets)) return null;
+      const prefix = '/' + repo.toLowerCase() + '/releases/download/' + data.tag_name + '/';
+      const assets = data.assets.filter(asset => {
+        if (!asset || typeof asset.name !== 'string' || !safeURL(asset.browser_download_url)) return false;
+        const url = new URL(asset.browser_download_url);
+        return url.hostname === 'github.com' && url.pathname.toLowerCase().startsWith(prefix.toLowerCase()) && decodeURIComponent(url.pathname.split('/').pop()) === asset.name && !url.search && !url.hash;
+      });
+      // A complete native release must include one verified package for every supported OS.
+      if (!Object.values(options).every(group => assets.some(a => group[0][1].test(a.name)))) return null;
+      return {tag_name: data.tag_name, assets};
+    }
+    function renderDownloads() {
+      if (!active) return;
+      const assets = options[select.value].map(([label, pattern]) => ({label, asset: active.assets.find(a => pattern.test(a.name))})).filter(x=>x.asset);
+      releaseVersion.textContent = active.tag_name;
+      const nodes = [];
+      for (const [index, {label, asset}] of assets.entries()) {
+        if (index === 0) {
+          const button = link('Download ' + label, asset.browser_download_url, 'button primary direct-download');
+          if (button) nodes.push(button);
+        }
+        // Display the exact clickable asset name, not a generic release landing URL.
+        const file = link(asset.name, asset.browser_download_url, 'download-file');
+        if (file) {
+          file.title=asset.browser_download_url;
+          if (Number.isFinite(asset.size) && asset.size > 0) file.append(el('small', null, `  (${(asset.size / 1024 / 1024).toFixed(1)} MB)`));
+          nodes.push(file);
+        }
       }
-      function closeDemo(){visual.classList.remove('demo-open');frame.hidden=true;frame.replaceChildren();load.textContent='Try interactive demo ↗';}
-      load.addEventListener('click',()=>{
-        if(visual.classList.contains('demo-open'))closeDemo();
-        else openDemo(selected);
-        visual.scrollIntoView({block:'center',behavior:animate?'smooth':'instant'});
-      });
-      $$('[data-demo-game]').forEach(card=>{
-        const game=card.dataset.demoGame;
-        card.href='demo/index.html?game='+encodeURIComponent(game);
-        $('[data-demo-label]',card).textContent=game==='dota2'?'Open example match review ↗':'Open example run history ↗';
-        card.addEventListener('click',event=>{
-          if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||event.button!==0)return;
-          event.preventDefault();openDemo(game);visual.scrollIntoView({block:'center',behavior:animate?'smooth':'instant'});load.focus({preventScroll:true});
-        });
-      });
-    }).catch(()=>{});
+      list.replaceChildren(...nodes);
+    }
+    select.addEventListener('change', ()=>{ touched=true;renderDownloads(); });
+    repositoryReady.then(async repo => {
+      repository = repo;
+      try {
+        const fallback = await fetch('buddy-release.json', {cache:'no-cache'});
+        if (fallback.ok) active=validateRelease(await fallback.json(), repository);
+        renderDownloads();
+      } catch (_) { /* The original verified Windows links remain visible. */ }
+      // Public, read-only release metadata. The checked-in snapshot keeps downloads
+      // functional offline or when GitHub's unauthenticated request limit is reached.
+      try {
+        const current = await fetch(`https://api.github.com/repos/${repository}/releases/latest`, {headers:{Accept:'application/vnd.github+json'},cache:'no-cache'});
+        const release = current.ok && validateRelease(await current.json(), repository);
+        if (release) { active=release; renderDownloads(); }
+      } catch (_) { /* Keep last verified release. */ }
+    });
+  }
+
+  const frame = $('#demo-iframe');
+  if (frame) {
+    const stage = $('#demo-frame'), fallback = $('#demo-fallback'), reason = $('#fallback-reason'), status = $('#demo-status');
+    let failed = false, readyWithoutGameAt = null;
+    function showFallback(message) {
+      if (failed) return;
+      failed = true;
+      stage.hidden = true;
+      frame.removeAttribute('src');
+      fallback.hidden = false;
+      status.textContent = 'Recorded preview';
+      reason.textContent = message;
+    }
+    // The real game review loads eagerly. Only an absent verified deployment
+    // or an explicit renderer failure can replace it with a genuine capture.
+    fetch('demo/ready.json', {cache:'no-store'}).then(r => r.ok ? r.json() : null)
+      .then(marker => {
+        if (!marker || marker.schema !== 1 || marker.demo !== true) showFallback('The interactive demo is not available in this deployment yet.');
+      }).catch(() => showFallback('Unable to reach the interactive demo.'));
+    const watcher = setInterval(() => {
+      if (failed) { clearInterval(watcher); return; }
+      try {
+        const doc = frame.contentDocument;
+        const loader = doc && doc.getElementById('startup');
+        const state = doc && doc.getElementById('status');
+        if (loader && loader.hidden) {
+          // A hidden startup overlay alone does not prove that the first egui
+          // frame was actually rendered. The renderer publishes its current game.
+          const game = doc.getElementById('demo')?.dataset.game;
+          if (game === 'dota2' || game === 'ravenswatch') {
+            readyWithoutGameAt = null;
+            if (status.textContent !== 'Live game review') status.textContent = 'Live game review';
+            const link = $('#full-demo');
+            if (!link.href.endsWith('?game=' + game)) link.href = 'demo/index.html?game=' + game;
+          } else {
+            readyWithoutGameAt ??= performance.now();
+            if (performance.now() - readyWithoutGameAt > 7000) showFallback('The renderer did not finish its first frame. Try the full-screen viewer.');
+          }
+        } else if (doc && doc.readyState === 'complete' && doc.URL !== 'about:blank' && !loader) {
+          showFallback('The interactive viewer could not be loaded from this deployment.');
+        } else if (state && /could not start/i.test(state.textContent)) {
+          showFallback('WebGL could not start in this browser. You can try opening the viewer on its own.');
+        }
+      } catch (_) { /* The full-screen link remains available. */ }
+    }, 350);
+    window.addEventListener('pagehide', () => clearInterval(watcher), {once:true});
   }
   if (!$('#catalog-page')) return;
   const list = $('#catalog-list'), status = $('#catalog-status'), search = $('#search'), platform = $('#platform-filter'), pre = $('#pre-filter'), reload = $('#reload');
@@ -158,9 +238,9 @@
     status.textContent=`${ordered.length} game${ordered.length===1?'':'s'} · ${matches.length} release${matches.length===1?'':'s'}${hiddenPreviews?` · ${hiddenPreviews} preview${hiddenPreviews===1?'':'s'} hidden`:''}${stamp}`;
     if(ordered.length) return;
     const hasPrereleases=releases.some(r=>r.prerelease);
-    if(!releases.length) empty('The catalog is getting ready.','Game plugins will appear here as soon as the first verified releases are published.','Refresh',load);
+    if(!releases.length) empty('Supported games are on the way.','Supported games will appear here as soon as the first verified releases are published.','Refresh',load);
     else if(!pre.checked&&hasPrereleases) empty('No stable releases match.','Try including prereleases to see RC builds, or clear your filters.','Show prereleases',()=>{pre.checked=true;render();});
-    else empty('No matching plugins.','Try another game, author or platform.','Clear filters',()=>{search.value='';platform.value='';pre.checked=false;render();});
+    else empty('No matching games.','Try another game, author or platform.','Clear filters',()=>{search.value='';platform.value='';pre.checked=true;render();});
   }
   async function load() {
     reload.disabled=true; status.textContent='Refreshing plugin catalog…';
@@ -172,7 +252,7 @@
       releases=data.plugins;generatedAt=data.generated_at;loaded=true;render();
     } catch (error) {
       if(loaded){status.textContent='Refresh failed · showing last loaded catalog';}
-      else {status.textContent='Catalog unavailable';empty('Couldn’t load the catalog.','The release index is not available right now. Try again later.','Retry',load);}
+      else {status.textContent='Game catalog unavailable';empty('Couldn’t load the catalog.','The release index is not available right now. Try again later.','Retry',load);}
     } finally {reload.disabled=false;}
   }
   search.addEventListener('input',render); platform.addEventListener('change',render); pre.addEventListener('change',render); reload.addEventListener('click',load); load();

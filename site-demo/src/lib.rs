@@ -13,6 +13,9 @@ struct Demo {
     game: Game,
     dota: dota::DotaDemo,
     raven: raven::RavenDemo,
+    dota_icon: egui::TextureHandle,
+    raven_icon: egui::TextureHandle,
+    show_overlay: bool,
     #[cfg(target_arch = "wasm32")]
     surface: Option<web_sys::HtmlCanvasElement>,
 }
@@ -28,7 +31,14 @@ impl Demo {
         visuals.window_fill = visuals.panel_fill;
         visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 35, 42);
         ctx.set_visuals(visuals);
+        let load = |name, bytes: &[u8]| {
+            let im=image::load_from_memory(bytes).expect("game plugin icon").thumbnail(24,24).to_rgba8();
+            ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([im.width() as usize,im.height() as usize],im.as_raw()),egui::TextureOptions::LINEAR)
+        };
         Self {
+            dota_icon: load("Dota plugin icon",include_bytes!("../../../mod-dota/packaging/assets/dk2b-32.png")),
+            raven_icon: load("Ravenswatch plugin icon",include_bytes!("../../../mod-ravenswatch/data/app-icon.png")),
+            show_overlay:true,
             game: if initial == "ravenswatch" {
                 Game::Ravenswatch
             } else {
@@ -47,21 +57,47 @@ impl eframe::App for Demo {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("BUDDY  /  DEMO").strong().color(Color32::from_rgb(234,187,110)));
                 ui.separator();
-                ui.selectable_value(&mut self.game, Game::Dota, "Dota 2");
-                ui.selectable_value(&mut self.game, Game::Ravenswatch, "Ravenswatch");
+                ui.label(egui::RichText::new("Anonymized replay | AI & social examples | local only").small().color(Color32::from_rgb(145,204,182)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Reset").on_hover_text("Reset the game review to its default time").clicked() {
+                    for (game,title,icon) in [(Game::Ravenswatch,"Ravenswatch",&self.raven_icon),(Game::Dota,"Dota 2",&self.dota_icon)] {
+                        if ui.add(egui::Button::image_and_text(egui::Image::new(icon).fit_to_exact_size(egui::vec2(22.,22.)),title).selected(self.game==game)).clicked() { self.game=game; }
+                    }
+                    if ui.small_button("Reset").on_hover_text("Reset the review to its default time").clicked() {
                         match self.game { Game::Dota => self.dota=Default::default(), Game::Ravenswatch => self.raven=Default::default() }
                     }
-                    let (label, hint)=match self.game {
-                        Game::Dota if self.dota.is_anonymized() => ("Anonymized completed match · local only", "Real historical gameplay sampled with original identities removed. The map and icons are illustrative."),
-                        Game::Dota => ("Illustrative data · local only", "Synthetic game data rendered by original Dota plugin. No accounts, AI, or server connection."),
-                        Game::Ravenswatch => ("Anonymized completed run · local only", "Real historical gameplay, stripped of identity and original calendar date. No raw archive, accounts, AI or server connection."),
-                    };
-                    ui.label(RichText::new(label).small().color(Color32::from_rgb(145,204,182))).on_hover_text(hint);
+                    ui.toggle_value(&mut self.show_overlay,"HUD").on_hover_text("Show the live overlay preview");
                 });
             });
         });
+        // A genuine egui simulation of the desktop contact footer; no network writes.
+        egui::TopBottomPanel::bottom("party_footer").exact_height(30.).frame(egui::Frame::new().fill(Color32::from_rgb(29,24,24)).inner_margin(egui::Margin::symmetric(8,2))).show(ctx,|ui| {
+            ui.horizontal_centered(|ui| {
+                let mint=Color32::from_rgb(143,224,188);
+                let button=ui.add(egui::Button::new(RichText::new(format!("{}  Friends",dota_review::phosphor::glyph("users"))).strong().color(mint)).frame(false));
+                ui.weak("1/3");
+                egui::Popup::from_toggle_button_response(&button).width(260.).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.strong("Friends"); ui.separator();
+                    for (name,online,activity) in [("Mira",true,"Playing Ravenswatch"),("Atlas",false,"Offline"),("Rune",false,"Offline")] {
+                        ui.horizontal(|ui| { let c=if online{mint}else{Color32::GRAY};ui.colored_label(c,"●");ui.strong(name);ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.weak(activity);}); });
+                    }
+
+                });
+                ui.separator();
+                let devices=ui.add(egui::Button::new(format!("{} My devices",dota_review::phosphor::glyph("desktop"))).frame(false)); ui.weak("1/2");
+                egui::Popup::from_toggle_button_response(&devices).width(240.).show(|ui| { ui.strong("My devices");ui.separator();ui.colored_label(mint,"● Desktop | online");ui.weak("● Steam Deck | offline"); });
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                    let live=ui.add(egui::Button::new(format!("{} Live matches",dota_review::phosphor::glyph("game-controller"))).frame(false));
+                    egui::Popup::from_toggle_button_response(&live).width(240.).show(|ui| {ui.strong("Live matches");ui.colored_label(mint,"Mira | Ravenswatch");ui.weak("Chapter 1");});
+                });
+            });
+        });
+        let overlay_clock = if self.show_overlay && ctx.content_rect().width() >= 1050. {
+            let clock=match self.game { Game::Dota=>self.dota.clock(), Game::Ravenswatch=>self.raven.clock() };
+            egui::SidePanel::right("demo-hud").resizable(false).exact_width(244.).frame(egui::Frame::new().fill(Color32::from_rgb(24,25,29)).inner_margin(8.)).show(ctx,|ui| {
+                ui.vertical_centered_justified(|ui| {ui.add_space(12.); match self.game {Game::Dota => self.dota.overlay(ui), Game::Ravenswatch => self.raven.overlay(ui)} });
+            });
+            Some(clock)
+        } else {None};
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -90,6 +126,8 @@ impl eframe::App for Demo {
                 Game::Ravenswatch => ("ravenswatch", self.raven.clock()),
             };
             let clock = format!("{clock:.3}");
+            if let Some(t)=overlay_clock {let _=canvas.set_attribute("data-overlay-clock",&format!("{t:.3}"));} else { let _=canvas.remove_attribute("data-overlay-clock"); }
+            if self.game==Game::Dota {let _=canvas.set_attribute("data-kda",&self.dota.kda());} else { let _=canvas.remove_attribute("data-kda"); }
             if canvas.get_attribute("data-clock").as_deref() != Some(&clock) {
                 let _ = canvas.set_attribute("data-clock", &clock);
             }

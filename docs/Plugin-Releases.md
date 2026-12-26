@@ -104,7 +104,7 @@ catalog with invalid data. The Pages site is:
 
 - Landing: `https://buddy-kit.github.io/buddy/`
 - Plugin catalog: `https://buddy-kit.github.io/buddy/catalog.html`
-- Machine-readable index: `https://buddy-kit.github.io/buddy/index.json`
+- Machine-readable index: `https://buddy-kit.github.io/index.json`
 
 The host consumes `{ "schema": 1, "plugins": [ ... ] }`. The list contains all verified
 non-draft releases (not only newest) so a client can select the best compatible version.
