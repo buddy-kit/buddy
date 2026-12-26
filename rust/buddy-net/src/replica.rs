@@ -43,6 +43,12 @@ impl Replica {
         fs::create_dir_all(&self.dir)?;
         Ok(crate::identity(&self.dir)?.public().to_string())
     }
+    /// Publish only on user request. This does not grant recording access.
+    pub async fn publish_invite(&self) -> Result<crate::invites::Published> {
+        fs::create_dir_all(&self.dir)?;
+        let identity = crate::identity(&self.dir)?;
+        crate::invites::publish(crate::invites::Scope::Device, &identity).await
+    }
     pub fn configured(&self) -> bool {
         !self.followed().is_empty() || !self.readers().is_empty()
     }
