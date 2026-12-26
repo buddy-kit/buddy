@@ -132,19 +132,20 @@ impl Replica {
             let lib = self.library.clone();
             let catalog = self.catalog.filter(|_| self.paired().contains(&peer));
             jobs.spawn(async move {
-                if let Some(c) = catalog {
-                    catalog::pull(&net, &peer, &lib, c).await?;
-                }
                 let live = recordings::pull_live(&net, &peer, &lib).await;
                 let archives = recordings::pull(&net, &peer, &lib).await;
-                Ok::<_, anyhow::Error>((peer, live, archives))
+                let details = if let Some(c)=catalog {
+                    catalog::pull(&net,&peer,&lib,c).await
+                } else {Ok(())};
+                (peer,live,archives,details)
             });
         }
         let mut live = 0;
         let mut archives = 0;
         let mut failures = Vec::new();
         while let Some(job) = jobs.join_next().await {
-            let (peer, rows, history) = job??;
+            let (peer, rows, history, details) = job?;
+            if let Err(e)=details {failures.push(format!("{} catalog ({e})",&peer[..8]));}
             for (kind, result, total) in [
                 ("live", rows, &mut live),
                 ("history", history, &mut archives),
@@ -182,7 +183,7 @@ impl Replica {
         let (net, mut incoming) =
             Transport::open_protocol(&self.dir, self.library.protocol, "buddy-runs").await?;
         let mut jobs = HashMap::<String, tokio::task::JoinHandle<()>>::new();
-        let mut snapshots = tokio::time::interval(Duration::from_secs(30));
+        let mut refresh_at = tokio::time::Instant::now();
         let (send, mut updates) = tokio::sync::mpsc::channel(1);
         let mut snapshot: Option<catalog::Snapshot> = None;
         let mut generating = false;
@@ -190,25 +191,17 @@ impl Replica {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
-                _=snapshots.tick(), if !generating && self.catalog.is_some()=>{
-                    if self.paired().is_empty(){continue}
-                    let c=self.catalog.unwrap();
-                    let root=self.library.originals.clone();
-                    let send=send.clone();
-                    generating=true;
-                    tokio::task::spawn_blocking(move||{
-                        let result=(c.export)(&root).and_then(catalog::Snapshot::new);
-                        let _=send.blocking_send(result);
-                    });
-                }
-                Some(result)=updates.recv()=>{
-                    generating=false;
-                    match result {Ok(value)=>snapshot=Some(value), Err(e)=>eprintln!("Catalog: {e}")}
+                Some(result) = updates.recv() => {
+                    generating = false;
+                    match result {
+                        Ok(value) => snapshot = Some(value),
+                        Err(e) => eprintln!("Catalog: {e}"),
+                    }
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
-                    if let Some(bytes)=snapshot.as_ref().and_then(|s|s.reply(&msg.bytes)) {
-                        if self.paired().contains(&msg.peer){let _=msg.reply.send(bytes);}
+                    if let Some(bytes) = snapshot.as_ref().and_then(|s| s.reply(&msg.bytes)) {
+                        if self.paired().contains(&msg.peer) { let _ = msg.reply.send(bytes); }
                         continue;
                     }
                     if let Ok(bytes) = recordings::reply_authorized(
@@ -218,15 +211,29 @@ impl Replica {
                     }
                 }
                 _ = tick.tick() => {
-                    if let Some(c)=self.catalog {
-                        let paired=self.paired();
-                        pulls.retain(|id,task|{if !paired.contains(id){task.abort();return false} !task.is_finished()});
+                    if let Some(c) = self.catalog {
+                        let paired = self.paired();
+                        if !generating && !paired.is_empty() && tokio::time::Instant::now() >= refresh_at {
+                            generating = true;
+                            refresh_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                            let root = self.library.originals.clone();
+                            let send = send.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let result = (c.export)(&root).and_then(catalog::Snapshot::new);
+                                let _ = send.blocking_send(result);
+                            });
+                        }
+                        pulls.retain(|id, task| {
+                            if !paired.contains(id) { task.abort(); return false }
+                            !task.is_finished()
+                        });
                         for id in paired {
-                            pulls.entry(id.clone()).or_insert_with(||{
-                                let (net,lib)=(net.clone(),self.library.clone());
+                            pulls.entry(id.clone()).or_insert_with(|| {
+                                let (net, lib) = (net.clone(), self.library.clone());
                                 tokio::spawn(async move {
                                     loop {
-                                        let delay=if catalog::pull(&net,&id,&lib,c).await.is_ok(){30}else{5};
+                                        let result = catalog::pull(&net, &id, &lib, c).await;
+                                        let delay = if result.is_ok() { 30 } else { 5 };
                                         tokio::time::sleep(Duration::from_secs(delay)).await
                                     }
                                 })
