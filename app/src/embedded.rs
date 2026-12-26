@@ -1,6 +1,6 @@
 //! Experimental renderer for the independently dispatched game UI process.
 use crate::plugins::Installed;
-use buddy_plugin_api::{Frame, Request, WindowFrame};
+use buddy_plugin_api::{Frame, General, Request, WindowFrame};
 use eframe::egui::{self, Event, TextureHandle, TextureId};
 use std::{
     collections::BTreeMap,
@@ -11,6 +11,8 @@ use std::{
 
 #[derive(serde::Deserialize)]
 pub struct Window {
+    #[serde(default)]
+    pub shared_settings: bool,
     pub title: String,
     pub size: [f32; 2],
     pub minimum: [f32; 2],
@@ -33,6 +35,8 @@ pub fn window(plugin: &Installed) -> Option<Window> {
 }
 pub struct Preview {
     pub native: bool,
+    shared: bool,
+    pub change: Option<General>,
     pub fit: Option<[f32; 2]>,
     pub games: bool,
     pub failed: bool,
@@ -45,7 +49,7 @@ pub struct Preview {
     pub name: String,
     pub id: String,
     tx: mpsc::Sender<Request>,
-    rx: mpsc::Receiver<Result<WindowFrame, String>>,
+    rx: mpsc::Receiver<Result<(WindowFrame, Option<General>), String>>,
     pending: bool,
     events: Vec<Event>,
     textures: BTreeMap<TextureId, TextureHandle>,
@@ -60,7 +64,9 @@ impl Drop for Preview {
 }
 impl Preview {
     pub fn spawn(plugin: &Installed, ctx: &egui::Context) -> anyhow::Result<Self> {
-        let native = window(plugin).is_some();
+        let config = window(plugin);
+        let native = config.is_some();
+        let shared = config.as_ref().is_some_and(|w| w.shared_settings);
         let mut child = Command::new(plugin.dir.join(&plugin.manifest.entrypoint))
             .arg("--buddy-plugin-ui")
             .current_dir(&plugin.dir)
@@ -86,17 +92,23 @@ impl Preview {
                     if exit {
                         Ok(None)
                     } else {
-                        if native {
-                            buddy_plugin_api::receive_window(&mut output).map(Some)
+                        if shared {
+                            buddy_plugin_api::receive_settings(&mut output).map(Some)
+                        } else if native {
+                            buddy_plugin_api::receive_window(&mut output)
+                                .map(|frame| Some((frame, None)))
                         } else {
                             buddy_plugin_api::receive(&mut output).map(|frame| {
-                                Some(WindowFrame {
-                                    frame,
-                                    next_ms: 33,
-                                    clipboard: None,
-                                    open_games: false,
-                                    close_allowed: false,
-                                })
+                                Some((
+                                    WindowFrame {
+                                        frame,
+                                        next_ms: 33,
+                                        clipboard: None,
+                                        open_games: false,
+                                        close_allowed: false,
+                                    },
+                                    None,
+                                ))
                             })
                         }
                     }
@@ -121,7 +133,9 @@ impl Preview {
         });
         Ok(Self {
             native,
-            fit: window(plugin).and_then(|w| w.fit),
+            shared,
+            change: None,
+            fit: config.and_then(|w| w.fit),
             games: false,
             failed: false,
             closing: false,
@@ -141,7 +155,7 @@ impl Preview {
             pointer_down: false,
         })
     }
-    pub fn draw(&mut self, ui: &mut egui::Ui, multiple: bool) {
+    pub fn draw(&mut self, ui: &mut egui::Ui, multiple: bool, general: General) {
         if self.native && !self.approved && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -164,7 +178,8 @@ impl Preview {
                     self.failed = true;
                     ui.ctx().request_repaint();
                 }
-                Ok(output) => {
+                Ok((output, change)) => {
+                    self.change = change;
                     if self.close_sent {
                         self.approved = output.close_allowed;
                         self.close_sent = false;
@@ -304,11 +319,21 @@ impl Preview {
                 .tx
                 .send(if self.native {
                     self.close_sent = self.closing;
-                    Request::Window {
-                        protocol: buddy_plugin_api::PROTOCOL,
-                        input,
-                        closing: self.closing,
-                        multiple,
+                    if self.shared {
+                        Request::SettingsWindow {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                            closing: self.closing,
+                            multiple,
+                            general,
+                        }
+                    } else {
+                        Request::Window {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                            closing: self.closing,
+                            multiple,
+                        }
                     }
                 } else {
                     Request::Render {

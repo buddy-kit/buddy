@@ -14,6 +14,8 @@ struct Preferences {
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
+    scale_step: i8,
+    #[serde(default)]
     last_game: Option<String>,
 }
 enum Done {
@@ -57,6 +59,7 @@ impl App {
             .unwrap_or_else(|| Preferences {
                 catalog: DEFAULT_CATALOG.into(),
                 prerelease: false,
+                scale_step: 0,
                 last_game: None,
             });
         let (tx, rx) = mpsc::channel();
@@ -184,6 +187,10 @@ impl eframe::App for App {
         if !self.running.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        let general = buddy_plugin_api::General {
+            scale_step: self.prefs.scale_step,
+            prerelease: self.prefs.prerelease,
+        };
         let fit = self.preview.as_ref().and_then(|v| v.fit);
         if let Some([w, h]) = fit {
             let size = ctx.content_rect().size() * ctx.zoom_factor();
@@ -193,6 +200,10 @@ impl eframe::App for App {
                 ctx.native_pixels_per_point().unwrap_or(1.),
                 gamescope(),
             );
+            let scale = (scale * general.percent() as f32 / 100.)
+                .min(size.x / w)
+                .min(size.y / h)
+                .max(0.25);
             if (scale - ctx.zoom_factor()).abs() > 0.001 {
                 ctx.set_zoom_factor(scale);
             }
@@ -202,7 +213,8 @@ impl eframe::App for App {
         {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(19, 18, 24)))
-                .show(ctx, |ui| view.draw(ui, self.multiple));
+                .show(ctx, |ui| view.draw(ui, self.multiple, general));
+            let change = view.change.take();
             if view.failed {
                 self.message = format!(
                     "{} stopped responding. Reopen it or choose another version.",
@@ -216,6 +228,16 @@ impl eframe::App for App {
                     && !view.native)
             {
                 self.manager = true;
+                ctx.request_repaint();
+            }
+            if let Some(new) = change
+                && new != general
+            {
+                self.prefs.scale_step = new.scale_step.clamp(-2, 4);
+                self.prefs.prerelease = new.prerelease;
+                if let Err(e) = App::save(self) {
+                    self.message = e.to_string();
+                }
                 ctx.request_repaint();
             }
             return;
