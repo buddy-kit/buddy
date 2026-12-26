@@ -1,0 +1,319 @@
+//! One local device per OS user. Recording and editor grants stay per protocol.
+use super::{Access, Replica, ids};
+use crate::{KEY_FILE, canonical_id, device_identity::normalize};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone)]
+pub struct DeviceStore(PathBuf);
+
+fn put(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().context("Missing parent")?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+impl DeviceStore {
+    pub fn current() -> Result<Self> {
+        let project = directories::ProjectDirs::from("io", "Buddy", "Buddy")
+            .context("No Buddy data directory")?;
+        Ok(Self::at(
+            project.data_local_dir().join("platform-v1/devices"),
+        ))
+    }
+
+    /// Use a separate root for portable installations and tests.
+    pub fn at(root: PathBuf) -> Self {
+        Self(root)
+    }
+
+    pub(super) fn lock(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.0)?;
+        let file = fs::File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.0.join("registry.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn game(&self, protocol: &[u8]) -> PathBuf {
+        self.0
+            .join("games")
+            .join(blake3::hash(protocol).to_hex().as_str())
+    }
+
+    fn games(&self) -> Result<Vec<PathBuf>> {
+        let dir = self.0.join("games");
+        if !dir.try_exists()? {
+            return Ok(vec![]);
+        }
+        let mut games = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                games.push(entry.path());
+            }
+        }
+        Ok(games)
+    }
+
+    pub fn id(&self) -> Result<String> {
+        let _lock = self.lock()?;
+        Ok(crate::identity(&self.0)?.public().to_string())
+    }
+
+    pub fn name(&self) -> String {
+        fs::read_to_string(self.0.join("device-name.txt"))
+            .ok()
+            .and_then(|s| normalize(&s).ok())
+            .unwrap_or_else(crate::device_identity::default_name)
+    }
+
+    pub fn rename(&self, name: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        put(&self.0.join("device-name.txt"), normalize(name)?.as_bytes())
+    }
+
+    /// Local requests and directional sharing alone never establish device trust.
+    pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
+        let dir = self.0.join("trusted");
+        ensure!(!dir.is_symlink(), "Invalid trust directory");
+        Ok(ids(&dir))
+    }
+
+    /// Initialize a shared display name without overwriting a later user rename.
+    pub fn adopt_name(&self, name: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let path = self.0.join("device-name.txt");
+        if !path.try_exists()? {
+            put(&path, normalize(name)?.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Revoke this device across opted-in games, without deleting their archives.
+    pub fn forget(&self, id: &str) -> Result<()> {
+        let id = canonical_id(id)?;
+        let _lock = self.lock()?;
+        remove(&self.0.join("trusted").join(&id))?;
+        for game in self.games()? {
+            for mode in ["pair", "share", "follow"] {
+                remove(&game.join(mode).join(&id))?;
+            }
+        }
+        remove(&self.0.join("names").join(id))
+    }
+
+    fn adopt(&self, legacy: &Path, game: &Path) -> Result<()> {
+        let done = game.join("initialized");
+        if done.try_exists()? {
+            ensure!(
+                self.0.join(KEY_FILE).try_exists()?,
+                "Buddy device identity missing"
+            );
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        if done.try_exists()? {
+            ensure!(
+                self.0.join(KEY_FILE).try_exists()?,
+                "Buddy device identity missing"
+            );
+            return Ok(());
+        }
+        let old = legacy.join(KEY_FILE);
+        let key = self.0.join(KEY_FILE);
+        if old.try_exists()? {
+            ensure!(old.symlink_metadata()?.is_file(), "Invalid legacy identity");
+            let secret = crate::read_identity(&old)?;
+            if !key.try_exists()? {
+                put(&key, &secret.to_bytes())?;
+            }
+            ensure!(
+                secret.public() == crate::read_identity(&key)?.public(),
+                "Different Buddy identity already exists. Legacy grants were not imported."
+            );
+        }
+        let _ = crate::identity(&self.0)?;
+        ensure!(
+            old.try_exists()?
+                || (ids(&legacy.join("pair")).is_empty() && ids(&legacy.join("share")).is_empty()),
+            "Cannot migrate grants without their original identity"
+        );
+        for mode in ["pair", "follow", "share", "names"] {
+            let from = legacy.join(mode);
+            ensure!(!from.is_symlink(), "Linked device grants");
+            for id in ids(&from) {
+                let bytes = fs::read(from.join(&id))?;
+                let dest = if mode == "names" {
+                    normalize(std::str::from_utf8(&bytes)?)?;
+                    self.0.join(mode).join(&id)
+                } else {
+                    ensure!(
+                        bytes.is_empty()
+                            || (mode == "pair" && matches!(bytes.as_slice(), b"1" | b"W")),
+                        "Invalid legacy grant"
+                    );
+                    game.join(mode).join(&id)
+                };
+                if mode == "pair" && matches!(bytes.as_slice(), b"1" | b"W") {
+                    put(&self.0.join("trusted").join(&id), b"")?;
+                }
+                if !dest.try_exists()? {
+                    put(&dest, &bytes)?;
+                }
+            }
+        }
+        put(&done, b"1")
+    }
+}
+
+impl Replica {
+    /// Adopt this plugin's previous identity once. The existing constructor
+    /// keeps private storage for plugins that have not opted in.
+    pub fn with_devices(mut self, store: DeviceStore) -> Result<Self> {
+        let game = store.game(self.library.protocol);
+        store.adopt(&self.dir, &game)?;
+        self.dir = game;
+        self.devices = Some(store);
+        Ok(self)
+    }
+
+    pub(super) fn network_dir(&self) -> &Path {
+        self.devices.as_ref().map_or(&self.dir, |s| &s.0)
+    }
+
+    /// A one-code approval grants device trust plus this game's recording access.
+    pub(super) fn approved_pair(&self, raw: &str) -> Result<()> {
+        let id = canonical_id(raw)?;
+        ensure!(id != self.id()?, "Cannot pair this device with itself");
+        let _lock = self.devices.as_ref().map(DeviceStore::lock).transpose()?;
+        if let Some(store) = &self.devices {
+            put(&store.0.join("trusted").join(&id), b"")?;
+        }
+        self.set_scoped(&id, Access::Pair)
+    }
+
+    pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
+        match &self.devices {
+            Some(store) => store.trusted_devices(),
+            None => Ok(self.confirmed_pairs()),
+        }
+    }
+
+    pub fn forget_device(&self, id: &str) -> Result<()> {
+        match &self.devices {
+            Some(store) => store.forget(id),
+            None => self.set(id, Access::Forget),
+        }
+    }
+
+    /// Call only after explicit consent to share this game's data here.
+    pub fn enable_trusted(&self, id: &str) -> Result<()> {
+        let store = self.devices.as_ref().context("No shared device registry")?;
+        let _lock = store.lock()?;
+        let id = canonical_id(id)?;
+        ensure!(
+            id != self.id()? && store.trusted_devices()?.contains(&id),
+            "Device is no longer trusted"
+        );
+        self.set_scoped(&id, Access::Pair)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recordings::Library;
+    fn game(root: &Path, protocol: &'static [u8]) -> Replica {
+        Replica::new(
+            root.join("legacy"),
+            Library {
+                protocol,
+                originals: root.join("runs"),
+                cache: root.join("cache"),
+                accept: |_| false,
+                validate: |_| Ok(()),
+                live: None,
+            },
+        )
+    }
+
+    #[test]
+    fn migrate_once_share_identity_and_keep_grants_per_game() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = DeviceStore::at(tmp.path().join("platform"));
+        let legacy = game(&tmp.path().join("one"), b"first");
+        let id = legacy.id()?;
+        let peer = iroh::SecretKey::generate().public().to_string();
+        let other = iroh::SecretKey::generate().public().to_string();
+        legacy.set(&peer, Access::Pair)?;
+        legacy.set(&other, Access::Follow)?;
+        fs::write(legacy.dir.join("pair").join(&peer), b"W")?;
+        legacy.remember(&peer, "Console")?;
+        let a = legacy.clone().with_devices(store.clone())?;
+        let b = game(&tmp.path().join("two"), b"second").with_devices(store.clone())?;
+        assert_eq!(a.id()?, id);
+        assert_eq!(b.id()?, id);
+        assert!(a.settings_editors().contains(&peer));
+        assert!(a.followed().contains(&other));
+        assert_eq!(b.device_name(&peer).as_deref(), Some("Console"));
+        assert!(!b.configured());
+        assert!(!b.readers().contains(&peer));
+        assert!(b.enable_trusted(&other).is_err());
+        assert_eq!(store.trusted_devices()?, BTreeSet::from([peer.clone()]));
+        b.enable_trusted(&peer)?;
+        assert!(b.paired().contains(&peer));
+        assert!(!b.confirmed_pairs().contains(&peer));
+        assert!(!b.settings_editors().contains(&peer));
+        let lock = a.lock()?;
+        lock.try_lock()?;
+        assert!(b.lock()?.try_lock().is_err());
+        store.rename("Desk.2")?;
+        store.adopt_name("Previous")?;
+        assert_eq!(store.name(), "Desk.2");
+        b.set(&peer, Access::Forget)?;
+        assert!(a.settings_editors().contains(&peer));
+        b.enable_trusted(&peer)?;
+        a.forget_device(&peer)?;
+        assert!(!b.configured());
+        assert!(b.enable_trusted(&peer).is_err());
+        assert!(b.device_name(&peer).is_none());
+        let again = legacy.with_devices(store)?;
+        assert!(again.paired().is_empty());
+        assert!(again.trusted_devices()?.is_empty());
+        assert!(again.followed().contains(&other));
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_existing_identity_cannot_transfer_access() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = DeviceStore::at(tmp.path().join("platform"));
+        let id = store.id()?;
+        let legacy = game(tmp.path(), b"other");
+        assert_ne!(id, legacy.id()?);
+        assert!(legacy.with_devices(store.clone()).is_err());
+        assert_eq!(id, store.id()?);
+        Ok(())
+    }
+}

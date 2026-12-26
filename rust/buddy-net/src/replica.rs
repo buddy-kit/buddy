@@ -4,6 +4,9 @@
 mod catalog;
 #[path = "pairing.rs"]
 mod pairing;
+#[path = "devices.rs"]
+mod devices;
+pub use devices::DeviceStore;
 pub use pairing::PairRequest;
 use crate::{
     Transport, canonical_id,
@@ -29,6 +32,7 @@ pub enum Access {
 #[derive(Clone)]
 pub struct Replica {
     dir: PathBuf,
+    devices: Option<DeviceStore>,
     library: Library,
     catalog: Option<Catalog>,
     service: Option<&'static PeerService>,
@@ -99,6 +103,7 @@ impl Replica {
     pub fn new(dir: PathBuf, library: Library) -> Self {
         Self {
             dir,
+            devices: None,
             library,
             catalog: None,
             service: None,
@@ -128,7 +133,7 @@ impl Replica {
 
     pub fn device_name(&self, id: &str) -> Option<String> {
         let id = canonical_id(id).ok()?;
-        let path = self.dir.join("names").join(id);
+        let path = self.network_dir().join("names").join(id);
         crate::device_identity::normalize(&fs::read_to_string(path).ok()?).ok()
     }
 
@@ -136,7 +141,7 @@ impl Replica {
         use std::io::Write;
         ensure!(self.paired().contains(peer), "Unknown device");
         if self.device_name(peer).as_deref() != Some(name) {
-            let dir = self.dir.join("names");
+            let dir = self.network_dir().join("names");
             fs::create_dir_all(&dir)?;
             let mut file = tempfile::NamedTempFile::new_in(&dir)?;
             file.write_all(name.as_bytes())?;
@@ -157,13 +162,13 @@ impl Replica {
         ids(&self.dir.join("pair"))
     }
     pub fn id(&self) -> Result<String> {
-        fs::create_dir_all(&self.dir)?;
-        Ok(crate::identity(&self.dir)?.public().to_string())
+        fs::create_dir_all(self.network_dir())?;
+        Ok(crate::identity(self.network_dir())?.public().to_string())
     }
     /// Publish only on user request. This does not grant recording access.
     pub async fn publish_invite(&self) -> Result<crate::invites::Published> {
-        fs::create_dir_all(&self.dir)?;
-        let identity = crate::identity(&self.dir)?;
+        fs::create_dir_all(self.network_dir())?;
+        let identity = crate::identity(self.network_dir())?;
         crate::invites::publish(crate::invites::Scope::Device, &identity).await
     }
     pub fn configured(&self) -> bool {
@@ -184,9 +189,14 @@ impl Replica {
     pub fn set(&self, raw: &str, action: Access) -> Result<()> {
         let id = canonical_id(raw)?;
         ensure!(id != self.id()?, "Cannot pair this device with itself");
+        let _lock = self.devices.as_ref().map(DeviceStore::lock).transpose()?;
+        self.set_scoped(&id, action)
+    }
+
+    fn set_scoped(&self, id: &str, action: Access) -> Result<()> {
         if matches!(action, Access::Forget) {
             for mode in ["pair", "share", "follow", "names"] {
-                match fs::remove_file(self.dir.join(mode).join(&id)) {
+                match fs::remove_file(self.dir.join(mode).join(id)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                     _ => {}
                 }
@@ -210,12 +220,12 @@ impl Replica {
     }
 
     fn lock(&self) -> Result<fs::File> {
-        fs::create_dir_all(&self.dir)?;
+        fs::create_dir_all(self.network_dir())?;
         Ok(fs::File::options()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(self.dir.join("worker.lock"))?)
+            .open(self.network_dir().join("worker.lock"))?)
     }
 
     /// Download once without accepting inbound requests.
@@ -225,7 +235,7 @@ impl Replica {
         let lock = self.lock()?;
         lock.try_lock()?;
         let (net, rx) =
-            Transport::open_protocol(&self.dir, self.library.protocol, "buddy-runs").await?;
+            Transport::open_protocol(self.network_dir(), self.library.protocol, "buddy-runs").await?;
         drop(rx);
         let mut jobs = tokio::task::JoinSet::new();
         for peer in peers {
@@ -286,7 +296,7 @@ impl Replica {
             return Ok(());
         }
         let (net, mut incoming) =
-            Transport::open_protocol(&self.dir, self.library.protocol, "buddy-runs").await?;
+            Transport::open_protocol(self.network_dir(), self.library.protocol, "buddy-runs").await?;
         if let Some(service) = self.service {
             *service.active.lock().unwrap() = Some(net.clone());
         }
