@@ -13,7 +13,7 @@ if (typeof WebSocket === "undefined") {
     process.exit(child.status ?? 1);
 }
 const { values: opt } = parseArgs({ options: Object.fromEntries(
-    ["url", "packet-id", "clock", "hero", "browser", "screenshots", "expect-pending"].map(k => [k, {type:"string"}])) });
+    ["url", "packet-id", "clock", "hero", "browser", "screenshots", "expect-pending", "inject-frame-failures"].map(k => [k, {type:"string"}])) });
 for (const name of ["url", "packet-id", "clock", "hero"]) {
     if (!opt[name]) throw Error(`Missing --${name}`);
 }
@@ -55,12 +55,26 @@ try {
     await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
     let seq=0;
     const pending=new Map(), errors=[], packets=[]; let reviewLoaded=false;
+    let failRemaining=0, injected=0, retainedFrame=false, previousPacket;
     ws.onmessage=e=>{
         const msg=JSON.parse(e.data);
         const promise=pending.get(msg.id);
         if(promise){
             pending.delete(msg.id);
             if(msg.error) promise.reject(Error(msg.error.message)); else promise.resolve(msg.result);
+        }
+        if(msg.method==="Fetch.requestPaused") {
+            const requestId=msg.params.requestId;
+            if(failRemaining>0) {
+                failRemaining--; injected++;
+                cdp("Fetch.failRequest",{requestId,errorReason:"Failed"}).catch(e=>errors.push(String(e)));
+            } else {
+                (async()=>{
+                    const value=await cdp("Runtime.evaluate",{expression:'document.querySelector("canvas").getAttribute("aria-label")'});
+                    retainedFrame=value.result.value?.endsWith("#"+previousPacket)===true;
+                    await cdp("Fetch.continueRequest",{requestId});
+                })().catch(e=>errors.push(String(e)));
+            }
         }
         if(msg.method==="Runtime.exceptionThrown") {
             const details=msg.params.exceptionDetails;
@@ -117,7 +131,7 @@ try {
     }
     async function expectFrame(expectedClock) {
         const packet = timed.findLast(p=>p.clock<=expectedClock) || timed[0];
-        for(let i=0;i<80;i++) {
+        for(let i=0;i<(opt["inject-frame-failures"]?300:80);i++) {
             const {result} = await cdp("Runtime.evaluate",{expression:'document.querySelector("canvas").getAttribute("aria-label")'});
             const response = packets.at(-1);
             if(result.value?.endsWith("#"+packet.id) && response?.status===200 &&
@@ -173,9 +187,21 @@ try {
         }
         if(timed[0].clock < timed.at(-1).clock){
             const {left,right,y} = await track();
+            const inject = opt["inject-frame-failures"] && injected===0;
+            if(inject){
+                previousPacket=opt["packet-id"];
+                failRemaining=3; // Exhaust transport retries; exercise view-level retry.
+                await cdp("Fetch.enable",{patterns:[{urlPattern:"*/api/reports/*/packets/*",requestStage:"Request"}]});
+            }
             await pointer("mousePressed",right,y,1);
             await pointer("mouseReleased",right,y,0);
             await expectFrame(timed.at(-1).clock);
+            if(inject){
+                await cdp("Fetch.disable");
+                assert.equal(injected,3,"Did not exercise three transient fetch failures");
+                assert(retainedFrame,"Previous snapshot disappeared while reconnecting");
+                console.log("PASS snapshot retained through three failed fetches; recovered without reload");
+            }
             await pointer("mousePressed",right,y,1);
             await pointer("mouseMoved",Math.round((left+right)/2),y,1);
             await pointer("mouseMoved",left,y,1);
