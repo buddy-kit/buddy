@@ -92,7 +92,7 @@ verifying every archive. The draft stays hidden until its files are uploaded.
 
 ## Pages and plugin catalog
 
-The Buddy repo builds its own public Pages artifact (Settings > Pages > Source: **GitHub
+The organization website repo (`buddy-kit/buddy-kit.github.io`) builds the canonical public Pages artifact from Buddy sources (Settings > Pages > Source: **GitHub
 Actions**). There is no separate backend or catalog repository. `catalog-plugins.json`
 is the explicit trusted allowlist of game repository names in this organization.
 Every 30 minutes, on relevant main pushes, or manually using **Publish Buddy website and
@@ -102,14 +102,14 @@ URLs, and the published package SHA-256 digests when the API supplies them. A ma
 manifest or failed API check fails the deployment rather than replacing the last good
 catalog with invalid data. The Pages site is:
 
-- Landing: `https://buddy-kit.github.io/buddy/`
-- Plugin catalog: `https://buddy-kit.github.io/buddy/catalog.html`
+- Landing: `https://buddy-kit.github.io/`
+- Plugin catalog: `https://buddy-kit.github.io/catalog.html`
 - Machine-readable index: `https://buddy-kit.github.io/index.json`
 
 The host consumes `{ "schema": 1, "plugins": [ ... ] }`. The list contains all verified
 non-draft releases (not only newest) so a client can select the best compatible version.
 Each entry includes `prerelease`, `repository`, and `release_url` along with the release
-manifest. Stable versions are the default; RCs require explicit opt-in. The tag and GitHub
+manifest. Stable versions are the default; RCs require explicit opt-in to install. A game with no stable release remains visible as a preview-only listing. The tag and GitHub
 prerelease flag must agree with the SemVer version. The host chooses by API, target and
 SemVer, then verifies SHA-256 before extracting or executing any package. The SHA-256
 integrity check is not independent code signing; this is a trusted publisher ecosystem.
@@ -119,7 +119,7 @@ activation succeeds. Existing installed releases may become unavailable remotely
 
 The website is static HTML/CSS/JS with local preview data (`site/index.json` is intentionally
 empty until publication). Pages replaces it with the generated catalog in the build output.
-For immediate catalog refresh after publication, configure optional `BUDDY_CATALOG_TOKEN` in each plugin repository (or an organization secret restricted to the plugin repositories). Use a fine-grained PAT or a short-lived GitHub App installation token scoped to **Buddy only**, Actions: write. The reusable workflow calls `gh workflow run pages.yml --repo buddy-kit/buddy --ref main` after a successful GitHub release. The token is optional and a dispatch failure cannot block publication. Without it, the 30-minute schedule and manual dispatch still refresh the index. GitHub Pages deployment takes a short additional time; the Buddy Refresh button reads the latest published index.
+For immediate catalog refresh after publication, configure optional `BUDDY_CATALOG_TOKEN` in each plugin repository (or an organization secret restricted to the plugin repositories). Use a fine-grained PAT or a short-lived GitHub App installation token scoped to **buddy-kit/buddy-kit.github.io only**, Actions: write. The reusable workflow calls `gh workflow run pages.yml --repo buddy-kit/buddy-kit.github.io --ref main` after a successful GitHub release. The token is optional and a dispatch failure cannot block publication. Without it, the 30-minute schedule and manual dispatch still refresh the index. GitHub Pages deployment takes a short additional time; the Buddy Refresh button reads the latest published index.
 
 ## First publication order
 
@@ -181,3 +181,5 @@ should be tested separately.
 ### CI performance and tooling versions
 
 Native releases use one release-profile build/test per target, with Rust dependency caches by runner and target. GitHub cache scope isolates tags: use the existing manual release workflow on `main` to prewarm caches if needed; no automatic commit builds. Tagged runs can reuse a default-branch cache or retry their own cache. The plugin workflow version (`v-ci-N`) is independent of the SDK pin (`buddy_ref`); only numeric `vX.Y.Z` tags build Buddy packages. Pages reuses complete WASM output when the relevant Rust/demo sources are unchanged.
+
+The legacy project Pages `/buddy/index.json` remains published for immutable v0.1.0 binaries. The current manager migrates the saved official aliases to the canonical root. A local/custom HTTPS catalog is not overwritten. Future plugin callers should pin the reusable workflow at `v-ci-2` (after that tag is published from the corrected Buddy commit), while the SDK stays pinned to `v0.1.0`. The optional `BUDDY_CATALOG_TOKEN` must grant the root Pages repository **Actions: write**. Scheduled root rebuilds already work without this token; the token only accelerates publication.

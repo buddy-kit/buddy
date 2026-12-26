@@ -26,7 +26,7 @@ cargo check --manifest-path rust/reports-server/Cargo.toml --locked
 cargo check --manifest-path rust/reports-web/Cargo.toml --target wasm32-unknown-unknown --locked
 ```
 
-In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; enable them to see Dota release candidates. Existing v0.1.0 installs retain the legacy `/buddy/index.json` endpoint. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
+In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; games with only RC versions remain visible with an explicit preview opt-in before installing. Existing v0.1.0 installs can continue using the legacy `/buddy/index.json` compatibility endpoint; newer Buddy migrates saved official aliases to the root automatically. Same-version local previews or missing files are marked Repair and replaced only after the official archive is verified, preserving old files. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
 
 ## Release bootstrap
 
@@ -42,3 +42,30 @@ The Report Server workflow publishes `ghcr.io/buddy-kit/report-server` (native r
 4. Exercise fresh Windows/Linux/macOS installation, upgrade and rollback using actual CI-generated signed or checksum-verified public artifacts. Only after these checks make the new platform the default supported release.
 
 No release has been pushed or published by this migration.
+
+## Recording sync preview
+
+Native plugins can pass their own validated recording library and a per-game
+identity directory to `buddy_net::replica::Replica`. Exchange public device IDs
+through a trusted channel. On the gaming device grant Share to the viewer.
+On the viewer grant Follow to the gaming device. The permissions are independent.
+Forget removes both grants and leaves downloaded files in place. Keep private
+identity files local. This preview uses the existing recording protocol and
+does not pair the host's friends or profiles.
+
+Run `serve` on a dedicated runtime for ongoing sync. It waits for the previous
+local worker to exit if a viewer and a recorder overlap. Run `sync` for one
+explicit pull while the viewer is closed. Games choose which filenames are safe
+to export and validate content before publishing it. No device is enabled by
+default. The host pairing screen is pending.
+
+For the host installation test set `BUDDY_TEST_RAVEN_EXE` to an absolute native
+binary path and `BUDDY_TEST_RAVEN_EXE_VERSION` to the expected plugin version.
+Run `cargo test --locked -p buddy --bins`. The test packages the binary, verifies
+the handshake, installs into temporary storage and checks discovery.
+
+Linux plugin runtime: Dota needs GTK 3 (`gtk3` on Arch; the distro GTK3 package on other Linux distributions). The v0.1.2-rc2 Linux release was linked on Ubuntu to `libxdo.so.3`, while current Arch xdotool supplies `libxdo.so.4`. Do not symlink incompatible SONAMEs. Use a newer Dota release built without the unused tray libxdo feature; the existing RC2 archive remains unchanged. The manager now reports the executable loader's diagnostic if a runtime dependency is missing.
+
+### Game management
+
+Buddy resumes the last installed game in the same window. The compact bottom game selector switches integrations, or opens the Plugin Manager with installed and available cards. Auto-start observes declared executable names (legacy API 1 Dota and Ravenswatch have built-in name fallbacks) while Buddy is running; it never launches the game. Use `buddy --manager` to open the manager first. For isolated development/testing set `BUDDY_DATA_DIR` to an absolute test directory and configure each plugin’s separate profile using its own documented environment variables. The catalog is refreshed on startup and cached by source for offline browsing. Enabling preview releases is required to install an RC; compatible stable releases remain preferred by default.

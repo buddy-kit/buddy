@@ -6,8 +6,26 @@ use std::io::{self, Read, Write};
 pub const PROTOCOL: u32 = 1;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
-    Render { protocol: u32, input: RawInput },
+    Render {
+        protocol: u32,
+        input: RawInput,
+    },
     Exit,
+    // Opt in via buddy-window.json. Keep the two original discriminants stable.
+    Window {
+        protocol: u32,
+        input: RawInput,
+        closing: bool,
+        multiple: bool,
+    },
+    // Only sent to games opting into shared_settings in buddy-window.json.
+    SettingsWindow {
+        protocol: u32,
+        input: RawInput,
+        closing: bool,
+        multiple: bool,
+        general: General,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Frame {
@@ -17,9 +35,65 @@ pub struct Frame {
     pub cursor: CursorIcon,
     pub wants_keyboard: bool,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub frame: Frame,
+    pub next_ms: u64,
+    pub clipboard: Option<String>,
+    pub open_games: bool,
+    pub close_allowed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct General {
+    pub scale_step: i8,
+    pub prerelease: bool,
+}
+
+impl General {
+    pub fn percent(self) -> i32 {
+        100 + i32::from(self.scale_step.clamp(-2, 4)) * 5
+    }
+}
+
+pub fn general(ctx: &egui::Context) -> Option<General> {
+    ctx.data(|d| d.get_temp(egui::Id::new("buddy.general")))
+}
+
+pub fn update_general(ctx: &egui::Context, value: General) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.general.change"), value));
+}
+
+pub fn receive_settings(input: &mut impl Read) -> io::Result<(WindowFrame, Option<General>)> {
+    let output: (WindowFrame, Option<General>) = dk2b_overlay_wire::read(input)?;
+    validate(&output.0.frame)?;
+    Ok(output)
+}
+
+pub fn window_mode(ctx: &egui::Context) -> Option<bool> {
+    ctx.data(|d| d.get_temp(egui::Id::new("buddy.window.multiple")))
+}
+pub fn open_games(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.window.games"), true));
+}
+pub fn receive_window(input: &mut impl Read) -> io::Result<WindowFrame> {
+    let output: WindowFrame = dk2b_overlay_wire::read(input)?;
+    validate(&output.frame)?;
+    Ok(output)
+}
+
 /// Render one game-specific egui frame. Native secondary viewports belong to a
 /// future host surface adapter; the independently launchable plugin retains them.
 pub fn render(ctx: &egui::Context, input: RawInput, mut draw: impl FnMut(&egui::Context)) -> Frame {
+    window_frame(ctx, input, false, &mut draw).frame
+}
+fn window_frame(
+    ctx: &egui::Context,
+    input: RawInput,
+    closing: bool,
+    mut draw: impl FnMut(&egui::Context),
+) -> WindowFrame {
     ctx.set_embed_viewports(false);
     let full = ctx.run(input, |ctx| draw(ctx));
     let meshes = ctx
@@ -30,12 +104,37 @@ pub fn render(ctx: &egui::Context, input: RawInput, mut draw: impl FnMut(&egui::
             _ => None,
         })
         .collect();
-    Frame {
-        protocol: PROTOCOL,
-        meshes,
-        textures: full.textures_delta,
-        cursor: full.platform_output.cursor_icon,
-        wants_keyboard: ctx.wants_keyboard_input(),
+    let viewport = full.viewport_output.get(&egui::ViewportId::ROOT);
+    let cancel = viewport.is_some_and(|v| {
+        v.commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::CancelClose))
+    });
+    let next_ms = viewport.map_or(250, |v| v.repaint_delay.as_millis().min(500) as u64);
+    let clipboard = full
+        .platform_output
+        .commands
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        });
+    let open_games = ctx.data_mut(|d| {
+        d.remove_temp::<bool>(egui::Id::new("buddy.window.games"))
+            .unwrap_or_default()
+    });
+    WindowFrame {
+        next_ms,
+        clipboard,
+        open_games,
+        close_allowed: closing && !cancel,
+        frame: Frame {
+            protocol: PROTOCOL,
+            meshes,
+            textures: full.textures_delta,
+            cursor: full.platform_output.cursor_icon,
+            wants_keyboard: ctx.wants_keyboard_input(),
+        },
     }
 }
 pub fn request(out: &mut impl Write, req: &Request) -> io::Result<()> {
@@ -44,22 +143,75 @@ pub fn request(out: &mut impl Write, req: &Request) -> io::Result<()> {
 }
 pub fn receive(input: &mut impl Read) -> io::Result<Frame> {
     let frame: Frame = dk2b_overlay_wire::read(input)?;
+    validate(&frame)?;
+    Ok(frame)
+}
+fn validate(frame: &Frame) -> io::Result<()> {
     if frame.protocol != PROTOCOL || frame.meshes.iter().any(|(_, m)| !m.is_valid()) {
         return Err(io::Error::other("invalid plugin UI frame"));
     }
-    Ok(frame)
+    Ok(())
 }
 pub fn run(
     ctx: &egui::Context,
+    input: impl Read,
+    output: impl Write,
+    draw: impl FnMut(&egui::Context),
+) -> io::Result<()> {
+    run_with_input(ctx, input, output, |_, _| {}, draw)
+}
+
+pub fn run_with_input(
+    ctx: &egui::Context,
     mut input: impl Read,
     mut output: impl Write,
+    mut before: impl FnMut(&egui::Context, &mut RawInput),
     mut draw: impl FnMut(&egui::Context),
 ) -> io::Result<()> {
     loop {
-        match dk2b_overlay_wire::read::<Request>(&mut input) {
+        let request = dk2b_overlay_wire::read::<Request>(&mut input);
+        let shared = matches!(request, Ok(Request::SettingsWindow { .. }));
+        if let Ok(Request::SettingsWindow { general, .. }) = &request {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.general"), *general));
+        }
+        match request {
             Ok(Request::Render { protocol, input }) if protocol == PROTOCOL => {
                 let frame = render(ctx, input, &mut draw);
                 dk2b_overlay_wire::write(&mut output, &frame)?;
+                output.flush()?;
+            }
+            Ok(Request::SettingsWindow {
+                protocol,
+                mut input,
+                closing,
+                multiple,
+                ..
+            })
+            | Ok(Request::Window {
+                protocol,
+                mut input,
+                closing,
+                multiple,
+            }) if protocol == PROTOCOL => {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.window.multiple"), multiple));
+                if closing {
+                    input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .events
+                        .push(egui::ViewportEvent::Close);
+                }
+                before(ctx, &mut input);
+                let frame = window_frame(ctx, input, closing, &mut draw);
+                if shared {
+                    let change = ctx.data_mut(|d| {
+                        d.remove_temp::<General>(egui::Id::new("buddy.general.change"))
+                    });
+                    dk2b_overlay_wire::write(&mut output, &(frame, change))?;
+                } else {
+                    dk2b_overlay_wire::write(&mut output, &frame)?;
+                }
                 output.flush()?;
             }
             Ok(Request::Exit) => return Ok(()),
@@ -112,4 +264,76 @@ mod tests {
         assert!(!second.meshes.is_empty());
         assert!(bytes.is_empty());
     }
+}
+
+#[test]
+fn window_close_and_settings_commands_survive_transport() {
+    let ctx = egui::Context::default();
+    let mut requests = vec![];
+    for _ in 0..2 {
+        request(
+            &mut requests,
+            &Request::Window {
+                protocol: PROTOCOL,
+                input: Default::default(),
+                closing: true,
+                multiple: true,
+            },
+        )
+        .unwrap();
+    }
+    request(&mut requests, &Request::Exit).unwrap();
+    let mut bytes = vec![];
+    let mut busy = true;
+    run(&ctx, &requests[..], &mut bytes, |ctx| {
+        assert_eq!(window_mode(ctx), Some(true));
+        assert!(ctx.input(|i| i.viewport().close_requested()));
+        if busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            busy = false;
+        } else {
+            ctx.copy_text("peer".into());
+            open_games(ctx);
+        }
+    })
+    .unwrap();
+    let mut stream = &bytes[..];
+    assert!(!receive_window(&mut stream).unwrap().close_allowed);
+    let frame = receive_window(&mut stream).unwrap();
+    assert!(frame.close_allowed && frame.open_games);
+    assert_eq!(frame.clipboard.as_deref(), Some("peer"));
+}
+
+#[test]
+fn shared_preferences_round_trip_only_on_opted_in_windows() {
+    let ctx = egui::Context::default();
+    let mut requests = vec![];
+    request(
+        &mut requests,
+        &Request::SettingsWindow {
+            protocol: PROTOCOL,
+            input: Default::default(),
+            closing: false,
+            multiple: false,
+            general: General {
+                scale_step: 1,
+                prerelease: false,
+            },
+        },
+    )
+    .unwrap();
+    request(&mut requests, &Request::Exit).unwrap();
+    let mut bytes = vec![];
+    run(&ctx, &requests[..], &mut bytes, |ctx| {
+        let mut prefs = general(ctx).unwrap();
+        assert_eq!(prefs.percent(), 105);
+        prefs.scale_step = 4;
+        prefs.prerelease = true;
+        update_general(ctx, prefs);
+    })
+    .unwrap();
+    let (_, change) = receive_settings(&mut &bytes[..]).unwrap();
+    let prefs = change.unwrap();
+    assert!(prefs.prerelease);
+    assert_eq!(prefs.percent(), 120);
 }

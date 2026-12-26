@@ -1,19 +1,56 @@
 //! Experimental renderer for the independently dispatched game UI process.
 use crate::plugins::Installed;
-use buddy_plugin_api::{Frame, Request};
+use buddy_plugin_api::{Frame, General, Request, WindowFrame};
 use eframe::egui::{self, Event, TextureHandle, TextureId};
 use std::{
     collections::BTreeMap,
     process::{Command, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+#[derive(serde::Deserialize)]
+pub struct Window {
+    #[serde(default)]
+    pub shared_settings: bool,
+    pub title: String,
+    pub size: [f32; 2],
+    pub minimum: [f32; 2],
+    #[serde(default)]
+    pub fit: Option<[f32; 2]>,
+}
+pub fn window(plugin: &Installed) -> Option<Window> {
+    let w: Window =
+        serde_json::from_slice(&std::fs::read(plugin.dir.join("buddy-window.json")).ok()?).ok()?;
+    (w.size
+        .iter()
+        .chain(&w.minimum)
+        .all(|n| (200.0..=4096.0).contains(n))
+        && w.minimum[0] <= w.size[0]
+        && w.minimum[1] <= w.size[1]
+        && w.fit
+            .is_none_or(|v| v.iter().all(|n| (200.0..=4096.0).contains(n)))
+        && !w.title.trim().is_empty())
+    .then_some(w)
+}
 pub struct Preview {
+    pub native: bool,
+    shared: bool,
+    pub change: Option<General>,
+    pub fit: Option<[f32; 2]>,
+    pub games: bool,
+    pub failed: bool,
+    closing: bool,
+    close_sent: bool,
+    pub approved: bool,
+    due: Instant,
+    last: Option<(egui::Vec2, f32, bool)>,
+
     pub name: String,
     pub id: String,
+    pub version: String,
     tx: mpsc::Sender<Request>,
-    rx: mpsc::Receiver<Result<Frame, String>>,
+    rx: mpsc::Receiver<Result<(WindowFrame, Option<General>), String>>,
     pending: bool,
     events: Vec<Event>,
     textures: BTreeMap<TextureId, TextureHandle>,
@@ -28,7 +65,16 @@ impl Drop for Preview {
 }
 impl Preview {
     pub fn spawn(plugin: &Installed, ctx: &egui::Context) -> anyhow::Result<Self> {
-        let mut child = Command::new(plugin.dir.join(&plugin.manifest.entrypoint))
+        let config = window(plugin);
+        let native = config.is_some();
+        let shared = config.as_ref().is_some_and(|w| w.shared_settings);
+        let mut command = Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command
             .arg("--buddy-plugin-ui")
             .current_dir(&plugin.dir)
             .stdin(Stdio::piped())
@@ -53,7 +99,25 @@ impl Preview {
                     if exit {
                         Ok(None)
                     } else {
-                        buddy_plugin_api::receive(&mut output).map(Some)
+                        if shared {
+                            buddy_plugin_api::receive_settings(&mut output).map(Some)
+                        } else if native {
+                            buddy_plugin_api::receive_window(&mut output)
+                                .map(|frame| Some((frame, None)))
+                        } else {
+                            buddy_plugin_api::receive(&mut output).map(|frame| {
+                                Some((
+                                    WindowFrame {
+                                        frame,
+                                        next_ms: 33,
+                                        clipboard: None,
+                                        open_games: false,
+                                        close_allowed: false,
+                                    },
+                                    None,
+                                ))
+                            })
+                        }
                     }
                 });
                 match result {
@@ -75,8 +139,26 @@ impl Preview {
             let _ = child.wait();
         });
         Ok(Self {
+            native,
+            shared,
+            change: None,
+            // Published API-1 Ravenswatch predates buddy-window.json. Its
+            // standalone view fits itself below 760x520; a host sending an
+            // undersized fixed RawInput causes that zoom to oscillate.
+            // Fit the host first and allow a two-point rounding margin.
+            fit: config.and_then(|w| w.fit).or_else(|| {
+                (!native && plugin.manifest.id == "ravenswatch").then_some([762., 522.])
+            }),
+            games: false,
+            failed: false,
+            closing: false,
+            close_sent: false,
+            approved: false,
+            due: Instant::now(),
+            last: None,
             name: plugin.manifest.name.clone(),
             id: plugin.manifest.id.clone(),
+            version: plugin.manifest.version.clone(),
             tx,
             rx,
             pending: false,
@@ -87,7 +169,18 @@ impl Preview {
             pointer_down: false,
         })
     }
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        multiple: bool,
+        general: General,
+        input_enabled: bool,
+    ) {
+        if self.native && !self.approved && ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
         let rect = ui.available_rect_before_wrap();
         if rect.width() < 2. || rect.height() < 2. {
             return;
@@ -100,8 +193,27 @@ impl Preview {
         while let Ok(result) = self.rx.try_recv() {
             self.pending = false;
             match result {
-                Err(e) => self.error = Some(e),
-                Ok(frame) => {
+                Err(e) => {
+                    self.error = Some(e);
+                    self.failed = true;
+                    ui.ctx().request_repaint();
+                }
+                Ok((output, change)) => {
+                    self.change = change;
+                    if self.close_sent {
+                        self.approved = output.close_allowed;
+                        self.close_sent = false;
+                        self.closing = false;
+                        if self.approved {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    if let Some(text) = output.clipboard {
+                        ui.ctx().copy_text(text);
+                    }
+                    self.games = output.open_games && !self.closing;
+                    self.due = Instant::now() + Duration::from_millis(output.next_ms.clamp(8, 500));
+                    let frame = output.frame;
                     for (id, delta) in &frame.textures.set {
                         if let Some(pos) = delta.pos {
                             if let Some(h) = self.textures.get_mut(id) {
@@ -146,7 +258,7 @@ impl Preview {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Opening original game interface…",
+                "Opening…",
                 egui::FontId::proportional(14.),
                 ui.visuals().text_color(),
             );
@@ -155,7 +267,19 @@ impl Preview {
         let raw = ui.ctx().input(|i| i.raw.clone());
         let offset = rect.min.to_vec2();
         let hovered = response.hovered();
-        for event in raw.events {
+        if !input_enabled {
+            if self.pointer_down {
+                self.events.push(Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: raw.modifiers,
+                });
+            }
+            self.pointer_down = false;
+            self.events.push(Event::PointerGone);
+        }
+        for event in raw.events.into_iter().filter(|_| input_enabled) {
             match event {
                 Event::PointerMoved(pos) => {
                     if rect.contains(pos) || self.pointer_down {
@@ -187,10 +311,11 @@ impl Preview {
                     self.events.push(event)
                 }
                 Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_)
-                    if hovered || self.frame.as_ref().is_some_and(|f| f.wants_keyboard) =>
+                    if raw.focused || self.frame.as_ref().is_some_and(|f| f.wants_keyboard) =>
                 {
                     self.events.push(event)
                 }
+                Event::Ime(_) if raw.focused => self.events.push(event),
                 _ => {}
             }
         }
@@ -198,7 +323,17 @@ impl Preview {
         if self.events.len() > 1024 {
             self.events.drain(..self.events.len() - 1024);
         }
-        if !self.pending && self.error.is_none() {
+        let state = (rect.size(), ui.ctx().pixels_per_point(), raw.focused);
+        let now = Instant::now();
+        if !self.pending
+            && self.error.is_none()
+            && !self.approved
+            && (self.closing
+                || self.last != Some(state)
+                || !self.events.is_empty()
+                || now >= self.due)
+        {
+            self.last = Some(state);
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, rect.size())),
                 time: raw.time,
@@ -214,15 +349,37 @@ impl Preview {
                 .native_pixels_per_point = Some(ui.ctx().pixels_per_point());
             if self
                 .tx
-                .send(Request::Render {
-                    protocol: buddy_plugin_api::PROTOCOL,
-                    input,
+                .send(if self.native {
+                    self.close_sent = self.closing;
+                    if self.shared {
+                        Request::SettingsWindow {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                            closing: self.closing,
+                            multiple,
+                            general,
+                        }
+                    } else {
+                        Request::Window {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                            closing: self.closing,
+                            multiple,
+                        }
+                    }
+                } else {
+                    Request::Render {
+                        protocol: buddy_plugin_api::PROTOCOL,
+                        input,
+                    }
                 })
                 .is_ok()
             {
                 self.pending = true;
             } else {
                 self.error = Some("plugin process exited".into());
+                self.failed = true;
+                ui.ctx().request_repaint();
             }
         }
         // Released texture IDs are applied on subsequent frames; retaining handles through current paint avoids dangling meshes.
@@ -231,6 +388,9 @@ impl Preview {
                 self.textures.remove(&id);
             }
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        if !self.pending {
+            ui.ctx()
+                .request_repaint_after(self.due.saturating_duration_since(Instant::now()));
+        }
     }
 }

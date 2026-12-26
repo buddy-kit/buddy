@@ -24,6 +24,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 pub mod device_identity;
 pub mod invites;
 pub mod recordings;
+pub mod replica;
 
 /// Outbound-only, ephemeral endpoint for a user-requested health check.
 pub async fn probe_endpoint() -> Result<Endpoint> {

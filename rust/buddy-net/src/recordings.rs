@@ -215,7 +215,7 @@ pub async fn pull(net: &Transport, peer: &str, lib: &Library) -> Result<usize> {
     Ok(count)
 }
 
-fn cache_folder(lib: &Library, peer: &str) -> Result<PathBuf> {
+pub(crate) fn cache_folder(lib: &Library, peer: &str) -> Result<PathBuf> {
     let cache = lib.cache.join(crate::canonical_id(peer)?);
     let folder = cache.join("recordings");
     for path in [&lib.cache, &cache, &folder] {
