@@ -65,3 +65,7 @@ Run `cargo test --locked -p buddy --bins`. The test packages the binary, verifie
 the handshake, installs into temporary storage and checks discovery.
 
 Linux plugin runtime: Dota needs GTK 3 (`gtk3` on Arch; the distro GTK3 package on other Linux distributions). The v0.1.2-rc2 Linux release was linked on Ubuntu to `libxdo.so.3`, while current Arch xdotool supplies `libxdo.so.4`. Do not symlink incompatible SONAMEs. Use a newer Dota release built without the unused tray libxdo feature; the existing RC2 archive remains unchanged. The manager now reports the executable loader's diagnostic if a runtime dependency is missing.
+
+### Game management
+
+Buddy resumes the last installed game in the same window. The compact bottom game selector switches integrations, or opens the Plugin Manager with installed and available cards. Auto-start observes declared executable names (legacy API 1 Dota and Ravenswatch have built-in name fallbacks) while Buddy is running; it never launches the game. Use `buddy --manager` to open the manager first. For isolated development/testing set `BUDDY_DATA_DIR` to an absolute test directory and configure each plugin’s separate profile using its own documented environment variables. The catalog is refreshed on startup and cached by source for offline browsing. Enabling preview releases is required to install an RC; compatible stable releases remain preferred by default.

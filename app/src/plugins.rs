@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     time::Duration,
 };
 
@@ -63,6 +63,8 @@ pub struct Manifest {
     pub author: String,
     #[serde(default)]
     pub homepage: String,
+    #[serde(default)]
+    pub game_processes: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Package {
@@ -139,12 +141,16 @@ fn http() -> Result<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(180))
         .build()?)
 }
-pub fn catalog(url: &str, include_rc: bool) -> Result<Vec<Release>> {
+pub fn catalog_all(url: &str) -> Result<Vec<Release>> {
     ensure!(
         reqwest::Url::parse(url)?.scheme() == "https",
         "catalog must use HTTPS"
     );
-    let mut res = http()?.get(url).send()?.error_for_status()?;
+    let mut res = http()?
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()?
+        .error_for_status()?;
     ensure!(
         res.url().scheme() == "https",
         "catalog redirected to insecure URL"
@@ -154,10 +160,24 @@ pub fn catalog(url: &str, include_rc: bool) -> Result<Vec<Release>> {
     ensure!(bytes.len() as u64 <= MAX_CATALOG, "catalog too large");
     let cat: Catalog = serde_json::from_slice(&bytes)?;
     ensure!(cat.schema == 1, "unsupported catalog schema");
-    select_releases(cat.plugins, include_rc)
+    compatible_releases(cat.plugins)
 }
 
-fn select_releases(releases: Vec<Release>, include_rc: bool) -> Result<Vec<Release>> {
+pub fn compatible_releases(releases: Vec<Release>) -> Result<Vec<Release>> {
+    let mut available = Vec::new();
+    for r in releases {
+        check_release(&r)?;
+        if r.api == API && r.packages.iter().any(|p| p.target == target()) {
+            available.push(r);
+        }
+    }
+    Ok(available)
+}
+#[cfg(test)]
+fn catalog(url: &str, include_rc: bool) -> Result<Vec<Release>> {
+    select_releases(catalog_all(url)?, include_rc)
+}
+pub fn select_releases(releases: Vec<Release>, include_rc: bool) -> Result<Vec<Release>> {
     let mut stable: BTreeMap<String, Release> = BTreeMap::new();
     let mut preview: BTreeMap<String, Release> = BTreeMap::new();
     for r in releases {
@@ -238,13 +258,6 @@ fn matches_package(installed: &Installed, package: &Package) -> bool {
             .iter()
             .all(|path| safe_relative(path) && installed.dir.join(path).is_file())
 }
-impl Installed {
-    pub fn launch(&self) -> Result<Child> {
-        Ok(Command::new(self.dir.join(&self.manifest.entrypoint))
-            .current_dir(&self.dir)
-            .spawn()?)
-    }
-}
 fn validate_manifest(m: &Manifest, id: &str, v: &str) -> Result<()> {
     ensure!(
         id_ok(id) && m.id == id && m.version == v && m.api == API && m.target == target(),
@@ -252,6 +265,13 @@ fn validate_manifest(m: &Manifest, id: &str, v: &str) -> Result<()> {
     );
     version(v)?;
     ensure!(safe_relative(&m.entrypoint), "invalid entrypoint");
+    ensure!(
+        m.game_processes.len() <= 16
+            && m.game_processes
+                .iter()
+                .all(|n| !n.is_empty() && n.len() <= 128 && !n.contains(['/', '\\', ':', '\0'])),
+        "invalid game process name"
+    );
     Ok(())
 }
 fn read_version(base: &Path, id: &str, v: &str) -> Result<Installed> {
@@ -595,6 +615,7 @@ mod tests {
                 description: "Local preview".into(),
                 author: String::new(),
                 homepage: String::new(),
+                game_processes: Vec::new(),
             };
             fs::write(
                 old.join("manifest.json"),
@@ -717,6 +738,7 @@ mod tests {
             description: String::new(),
             author: String::new(),
             homepage: String::new(),
+            game_processes: Vec::new(),
         };
         let installed = Installed {
             manifest,
@@ -783,6 +805,7 @@ mod tests {
                 description: String::new(),
                 author: String::new(),
                 homepage: String::new(),
+                game_processes: Vec::new(),
             };
             fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
         }
@@ -817,7 +840,11 @@ mod tests {
             };
             let expected = std::env::var(format!("{env}_VERSION")).ok();
             let ver = expected.as_deref().unwrap_or(ver);
-            let entry = if cfg!(windows) { entry } else { entry.trim_end_matches(".exe") };
+            let entry = if cfg!(windows) {
+                entry
+            } else {
+                entry.trim_end_matches(".exe")
+            };
             let m = Manifest {
                 id: id.into(),
                 name: name.into(),
@@ -828,6 +855,7 @@ mod tests {
                 description: String::new(),
                 author: String::new(),
                 homepage: String::new(),
+                game_processes: Vec::new(),
             };
             let path = t.path().join(format!("{id}.zip"));
             let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
