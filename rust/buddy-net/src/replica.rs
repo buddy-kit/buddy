@@ -96,13 +96,37 @@ impl Replica {
         let (net, rx) =
             Transport::open_protocol(&self.dir, self.library.protocol, "buddy-runs").await?;
         drop(rx);
+        let mut jobs = tokio::task::JoinSet::new();
+        for peer in peers {
+            let net = net.clone();
+            let lib = self.library.clone();
+            jobs.spawn(async move {
+                let live = recordings::pull_live(&net, &peer, &lib).await;
+                let archives = recordings::pull(&net, &peer, &lib).await;
+                (peer, live, archives)
+            });
+        }
         let mut live = 0;
         let mut archives = 0;
-        for peer in peers {
-            live += recordings::pull_live(&net, &peer, &self.library).await?;
-            archives += recordings::pull(&net, &peer, &self.library).await?;
+        let mut failures = Vec::new();
+        while let Some(job) = jobs.join_next().await {
+            let (peer, rows, history) = job?;
+            for (kind, result, total) in [
+                ("live", rows, &mut live),
+                ("history", history, &mut archives),
+            ] {
+                match result {
+                    Ok(n) => *total += n,
+                    Err(e) => failures.push(format!("{} {kind} ({e})", &peer[..8])),
+                }
+            }
         }
         net.close().await;
+        ensure!(
+            failures.is_empty(),
+            "Synced {live} live updates and {archives} archives. Failed requests: {}",
+            failures.join(", ")
+        );
         Ok((live, archives))
     }
 
