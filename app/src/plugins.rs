@@ -426,6 +426,9 @@ mod tests {
             let Ok(exe) = std::env::var(env) else {
                 continue;
             };
+            let expected = std::env::var(format!("{env}_VERSION")).ok();
+            let ver = expected.as_deref().unwrap_or(ver);
+            let entry = if cfg!(windows) { entry } else { entry.trim_end_matches(".exe") };
             let m = Manifest {
                 id: id.into(),
                 name: name.into(),

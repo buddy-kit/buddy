@@ -42,3 +42,24 @@ The Report Server workflow publishes `ghcr.io/buddy-kit/report-server` (native r
 4. Exercise fresh Windows/Linux/macOS installation, upgrade and rollback using actual CI-generated signed or checksum-verified public artifacts. Only after these checks make the new platform the default supported release.
 
 No release has been pushed or published by this migration.
+
+## Recording sync preview
+
+Native plugins can pass their own validated recording library and a per-game
+identity directory to `buddy_net::replica::Replica`. Exchange public device IDs
+through a trusted channel. On the gaming device grant Share to the viewer.
+On the viewer grant Follow to the gaming device. The permissions are independent.
+Forget removes both grants and leaves downloaded files in place. Keep private
+identity files local. This preview uses the existing recording protocol and
+does not pair the host's friends or profiles.
+
+Run `serve` on a dedicated runtime for ongoing sync. It waits for the previous
+local worker to exit if a viewer and a recorder overlap. Run `sync` for one
+explicit pull while the viewer is closed. Games choose which filenames are safe
+to export and validate content before publishing it. No device is enabled by
+default. The host pairing screen is pending.
+
+For the host installation test set `BUDDY_TEST_RAVEN_EXE` to an absolute native
+binary path and `BUDDY_TEST_RAVEN_EXE_VERSION` to the expected plugin version.
+Run `cargo test --locked -p buddy --bins`. The test packages the binary, verifies
+the handshake, installs into temporary storage and checks discovery.
