@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::PathBuf, process::Child, sync::mpsc, time
 
 const DEFAULT_CATALOG: &str = match option_env!("BUDDY_CATALOG_URL") {
     Some(v) => v,
-    None => "https://buddy-kit.github.io/index.json",
+    None => plugins::OFFICIAL_CATALOG,
 };
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Preferences {
@@ -30,6 +30,7 @@ struct App {
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
     busy: bool,
+    initial_refresh: bool,
     message: String,
     multiple: bool,
     manager: bool,
@@ -53,7 +54,7 @@ fn viewer_scale(size: egui::Vec2, fit: [f32; 2], native: f32, gaming: bool) -> f
 
 impl App {
     fn new(root: PathBuf) -> Self {
-        let prefs = std::fs::read(root.join("manager.json"))
+        let mut prefs = std::fs::read(root.join("manager.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Preferences>(&b).ok())
             .unwrap_or_else(|| Preferences {
@@ -62,6 +63,7 @@ impl App {
                 scale_step: 0,
                 last_game: None,
             });
+        prefs.catalog = plugins::normalize_catalog_url(&prefs.catalog, DEFAULT_CATALOG);
         let (tx, rx) = mpsc::channel();
         Self {
             root,
@@ -71,6 +73,7 @@ impl App {
             tx,
             rx,
             busy: false,
+            initial_refresh: true,
             message: String::new(),
             multiple: false,
             manager: true,
@@ -92,6 +95,7 @@ impl App {
         if self.busy {
             return;
         }
+        self.prefs.catalog = plugins::normalize_catalog_url(&self.prefs.catalog, DEFAULT_CATALOG);
         if let Err(e) = self.save() {
             self.message = e.to_string();
             return;
@@ -160,6 +164,10 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.initial_refresh {
+            self.initial_refresh = false;
+            self.refresh(ctx);
+        }
         while let Ok(done) = self.rx.try_recv() {
             self.busy = false;
             match done {
@@ -325,18 +333,36 @@ impl eframe::App for App {
                         self.refresh(ctx);
                     }
                 });
-                ui.checkbox(&mut self.prefs.prerelease, "Include preview releases (RC)");
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Checkbox::new(
+                            &mut self.prefs.prerelease,
+                            "Include preview releases (RC)",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.refresh(ctx);
+                }
                 ui.add_space(8.);
                 let mut action = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for release in &self.available {
                         let old = installed.iter().find(|p| p.manifest.id == release.id);
-                        let current = old.is_some_and(|p| p.manifest.version == release.version);
+                        let same_version =
+                            old.is_some_and(|p| p.manifest.version == release.version);
+                        let current =
+                            old.is_some_and(|p| plugins::installed_matches_release(p, release));
+                        let preview = release.prerelease
+                            || semver::Version::parse(&release.version)
+                                .is_ok_and(|v| !v.pre.is_empty());
+                        let allowed = !preview || self.prefs.prerelease;
                         ui.group(|ui| {
                             ui.horizontal(|ui| {
                                 ui.strong(&release.name);
                                 ui.weak(&release.version);
-                                if release.prerelease {
+                                if preview {
                                     ui.colored_label(egui::Color32::YELLOW, "RC");
                                 }
                                 ui.with_layout(
@@ -344,9 +370,13 @@ impl eframe::App for App {
                                     |ui| {
                                         if ui
                                             .add_enabled(
-                                                !current && !self.busy,
+                                                !current && !self.busy && allowed,
                                                 egui::Button::new(if current {
                                                     "Installed"
+                                                } else if !allowed {
+                                                    "Enable previews"
+                                                } else if same_version {
+                                                    "Repair"
                                                 } else if old.is_some() {
                                                     "Update"
                                                 } else {

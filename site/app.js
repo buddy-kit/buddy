@@ -28,6 +28,12 @@
   // Project Pages supplies owner-specific links. The organization is also the
   // checked-in default for opening the landing locally without a Pages build.
   const defaultRepository = 'buddy-kit/buddy';
+  // The project Pages site is a compatibility mirror. Production links on
+  // either path fetch the one canonical organization catalog. Local preview
+  // still uses its own fixture/index.json without contacting live services.
+  const catalogIndex = location.hostname.toLowerCase() === 'buddy-kit.github.io'
+    ? 'https://buddy-kit.github.io/index.json' : 'index.json';
+  $$('a[href="index.json"]').forEach(a => { a.href = catalogIndex; });
   repoURLs(defaultRepository);
   const repositoryReady = fetch('site-config.json', {cache:'no-store'}).then(response => response.ok ? response.json() : null)
     .then(config => {
@@ -245,7 +251,7 @@
   async function load() {
     reload.disabled=true; status.textContent='Refreshing plugin catalog…';
     try {
-      const response=await fetch('index.json',{cache:'no-store'});
+      const response=await fetch(catalogIndex,{cache:'no-store'});
       if(!response.ok) throw new Error(`HTTP ${response.status}`);
       const data=await response.json();
       if(!data||data.schema!==1||!Array.isArray(data.plugins)||!data.plugins.every(validRelease))throw new Error('Unsupported or invalid catalog');

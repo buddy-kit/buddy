@@ -26,7 +26,7 @@ cargo check --manifest-path rust/reports-server/Cargo.toml --locked
 cargo check --manifest-path rust/reports-web/Cargo.toml --target wasm32-unknown-unknown --locked
 ```
 
-In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; enable them to see Dota release candidates. Existing v0.1.0 installs retain the legacy `/buddy/index.json` endpoint. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
+In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; games with only RC versions remain visible with an explicit preview opt-in before installing. Existing v0.1.0 installs can continue using the legacy `/buddy/index.json` compatibility endpoint; newer Buddy migrates saved official aliases to the root automatically. Same-version local previews or missing files are marked Repair and replaced only after the official archive is verified, preserving old files. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
 
 ## Release bootstrap
 
@@ -63,3 +63,5 @@ For the host installation test set `BUDDY_TEST_RAVEN_EXE` to an absolute native
 binary path and `BUDDY_TEST_RAVEN_EXE_VERSION` to the expected plugin version.
 Run `cargo test --locked -p buddy --bins`. The test packages the binary, verifies
 the handshake, installs into temporary storage and checks discovery.
+
+Linux plugin runtime: Dota needs GTK 3 (`gtk3` on Arch; the distro GTK3 package on other Linux distributions). The v0.1.2-rc2 Linux release was linked on Ubuntu to `libxdo.so.3`, while current Arch xdotool supplies `libxdo.so.4`. Do not symlink incompatible SONAMEs. Use a newer Dota release built without the unused tray libxdo feature; the existing RC2 archive remains unchanged. The manager now reports the executable loader's diagnostic if a runtime dependency is missing.
