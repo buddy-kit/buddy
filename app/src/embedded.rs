@@ -14,6 +14,8 @@ pub struct Window {
     pub title: String,
     pub size: [f32; 2],
     pub minimum: [f32; 2],
+    #[serde(default)]
+    pub fit: Option<[f32; 2]>,
 }
 pub fn window(plugin: &Installed) -> Option<Window> {
     let w: Window =
@@ -24,11 +26,14 @@ pub fn window(plugin: &Installed) -> Option<Window> {
         .all(|n| (200.0..=4096.0).contains(n))
         && w.minimum[0] <= w.size[0]
         && w.minimum[1] <= w.size[1]
+        && w.fit
+            .is_none_or(|v| v.iter().all(|n| (200.0..=4096.0).contains(n)))
         && !w.title.trim().is_empty())
     .then_some(w)
 }
 pub struct Preview {
     pub native: bool,
+    pub fit: Option<[f32; 2]>,
     pub games: bool,
     pub failed: bool,
     closing: bool,
@@ -116,6 +121,7 @@ impl Preview {
         });
         Ok(Self {
             native,
+            fit: window(plugin).and_then(|w| w.fit),
             games: false,
             failed: false,
             closing: false,
@@ -217,7 +223,7 @@ impl Preview {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Opening original game interface…",
+                "Opening…",
                 egui::FontId::proportional(14.),
                 ui.visuals().text_color(),
             );

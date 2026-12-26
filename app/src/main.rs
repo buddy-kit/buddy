@@ -168,6 +168,14 @@ impl eframe::App for App {
         if !self.running.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        let fit = self.preview.as_ref().and_then(|v| v.fit);
+        if let Some([w, h]) = fit {
+            let size = ctx.content_rect().size() * ctx.zoom_factor();
+            let scale = (size.x / w).min(size.y / h).clamp(0.5, 1.0);
+            if (scale - ctx.zoom_factor()).abs() > 0.001 {
+                ctx.set_zoom_factor(scale);
+            }
+        }
         if !self.manager
             && let Some(view) = &mut self.preview
         {
@@ -351,11 +359,10 @@ fn main() -> eframe::Result<()> {
     let mut app = App::new(root);
     let installed = plugins::installed(&app.plugin_dir());
     app.multiple = installed.len() > 1;
-    let initial = installed
-        .iter()
-        .find(|p| Some(&p.manifest.id) == app.prefs.last_game.as_ref())
-        .or_else(|| installed.first())
-        .cloned();
+    let initial = choose(&installed, app.prefs.last_game.as_deref(), |p| {
+        &p.manifest.id
+    })
+    .cloned();
     let window = initial.as_ref().and_then(embedded::window);
     let title = window
         .as_ref()
@@ -384,4 +391,19 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+fn choose<'a, T>(games: &'a [T], last: Option<&str>, id: impl Fn(&T) -> &str) -> Option<&'a T> {
+    games
+        .iter()
+        .find(|p| Some(id(p)) == last)
+        .or_else(|| games.first())
+}
+#[test]
+fn startup_resumes_an_installed_game_and_recovers_after_removal() {
+    let games = ["one", "two"];
+    assert_eq!(choose(&games, Some("two"), |s| *s), Some(&"two"));
+    assert_eq!(choose(&games, Some("removed"), |s| *s), Some(&"one"));
+    assert_eq!(choose(&games[..1], None, |s| *s), Some(&"one"));
+    assert_eq!(choose(&games[..0], None, |s| *s), None);
 }
