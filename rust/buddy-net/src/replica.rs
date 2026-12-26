@@ -99,6 +99,21 @@ impl Replica {
             service: None,
         }
     }
+    /// Editing requires an explicit grant on this device. Forget removes it.
+    pub fn settings_editors(&self) -> BTreeSet<String> {
+        self.confirmed_pairs().into_iter()
+            .filter(|id| fs::read(self.dir.join("pair").join(id)).is_ok_and(|v| v == b"W"))
+            .collect()
+    }
+
+    pub fn allow_settings(&self, id: &str, allow: bool) -> Result<()> {
+        use std::io::Write;
+        ensure!(self.confirmed_pairs().contains(id), "Pairing incomplete");
+        let mut grant = fs::File::options().write(true).open(self.dir.join("pair").join(id))?;
+        grant.write_all(if allow { b"W" } else { b"1" })?;
+        Ok(())
+    }
+
     pub fn with_service(mut self, service: &'static PeerService) -> Self {
         self.service = Some(service);
         self
@@ -392,12 +407,20 @@ mod tests {
         );
         let grant = r.dir.join("pair").join(&peer);
         assert!(r.confirmed_pairs().is_empty());
+        assert!(r.allow_settings(&peer, true).is_err());
         confirm_grant(pending_grant(&grant));
         assert!(r.confirmed_pairs().contains(&peer));
+        assert!(r.settings_editors().is_empty());
+        r.allow_settings(&peer, true)?;
+        assert!(r.settings_editors().contains(&peer));
+        r.allow_settings(&peer, false)?;
+        assert!(r.settings_editors().is_empty());
+        r.allow_settings(&peer, true)?;
         r.set(&peer, Access::Forget)?;
         assert!(!r.configured());
         r.set(&peer, Access::Pair)?;
         assert!(r.confirmed_pairs().is_empty());
+        assert!(r.settings_editors().is_empty());
         let late = pending_grant(&grant);
         r.set(&peer, Access::Forget)?;
         confirm_grant(late);
