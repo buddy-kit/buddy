@@ -1,8 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod embedded;
-mod identity;
 mod game_watch;
+mod identity;
+mod pad;
 mod plugins;
+mod theme;
 
 use eframe::egui;
 use std::{
@@ -104,6 +106,8 @@ struct App {
     settings: bool,
     preview: Option<embedded::Preview>,
     initial: Option<plugins::Installed>,
+    pad: pad::Pad,
+    theme: theme::Theme,
     manager: bool,
     multiple: bool,
     scan_pending: bool,
@@ -160,6 +164,8 @@ impl App {
             settings: false,
             preview: None,
             initial: None,
+            pad: Default::default(),
+            theme: Default::default(),
             manager: true,
             multiple: false,
             scan_pending: false,
@@ -231,6 +237,7 @@ impl App {
         self.prefs.last_game = Some(p.manifest.id.clone());
         self.save();
         identity::apply(ctx, Some(p));
+        self.theme = theme::Theme::load(ctx, &p.dir);
         ctx.request_repaint();
     }
     fn watch(&mut self, ctx: &egui::Context) {
@@ -355,7 +362,9 @@ impl App {
         ui.group(|ui| {
             ui.label("Catalog source");
             ui.add(
-                egui::TextEdit::singleline(&mut self.catalog_draft).desired_width(f32::INFINITY),
+                egui::TextEdit::singleline(&mut self.catalog_draft)
+                    .id(egui::Id::new("catalog-url"))
+                    .desired_width(f32::INFINITY),
             );
             if ui
                 .checkbox(&mut self.prefs.prerelease, "Prefer preview (RC) updates")
@@ -394,9 +403,6 @@ impl App {
             });
         });
         ui.weak("Install a game integration, open it in Buddy, or enable Auto-start.");
-        if self.settings {
-            self.settings_panel(ui, ctx);
-        }
         let releases = plugins::select_releases(self.available.clone(), self.prefs.prerelease)
             .unwrap_or_default();
         let installed = self.installed.clone();
@@ -409,9 +415,15 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.settings {
+                    self.settings_panel(ui, ctx);
+                }
                 ui.horizontal(|ui| {
-                    ui.heading("Installed");
+                    ui.heading(
+                        egui::RichText::new("Installed").color(ui.visuals().hyperlink_color),
+                    );
                     ui.weak(installed.len().to_string());
+                    ui.add(egui::Separator::default().horizontal());
                 });
                 if installed.is_empty() {
                     ui.weak("Install your first game from the catalog below.");
@@ -438,9 +450,14 @@ impl App {
                         }
                     });
                 }
+                if available.is_empty() && !self.available.is_empty() {
+                    return;
+                }
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
-                    ui.heading("Available games");
+                    ui.heading(
+                        egui::RichText::new("Available games").color(ui.visuals().hyperlink_color),
+                    );
                     ui.weak(available.len().to_string());
                 });
                 if available.is_empty() {
@@ -526,10 +543,10 @@ fn card_heading(ui: &mut egui::Ui, id: &str, name: &str, version: &str, status: 
         let icon = game_icon(ui.ctx(), id);
         ui.add(egui::Image::from_texture((icon.id(), egui::vec2(38., 38.))));
         ui.vertical(|ui| {
-            ui.strong(egui::RichText::new(name).size(18.));
+            ui.heading(name);
             ui.horizontal(|ui| {
                 ui.weak(format!("v{version}"));
-                ui.colored_label(ACCENT, status);
+                ui.colored_label(ui.visuals().hyperlink_color, status);
             });
         });
     });
@@ -554,7 +571,11 @@ fn installed_card(
     action: &mut Option<CardAction>,
 ) {
     let width = ui.available_width();
-    card_frame(ui).show(ui, |ui| {
+    let mut frame = card_frame(ui);
+    if active_view {
+        frame = frame.stroke(egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color));
+    }
+    frame.show(ui, |ui| {
         ui.set_min_width((width - 26.).max(80.));
         ui.set_min_height(126.);
         card_heading(
@@ -683,6 +704,32 @@ fn available_card(
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let popup = egui::Popup::is_any_open(ctx);
+        self.pad.poll(ctx, input, self.manager || popup);
+        if self.pad.back
+            && (popup || self.settings || ctx.memory(|m| m.has_focus(egui::Id::new("catalog-url"))))
+        {
+            if !popup && !ctx.memory(|m| m.has_focus(egui::Id::new("catalog-url"))) {
+                self.settings = false;
+            }
+            input.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        ..
+                    }
+                )
+            });
+            if popup {
+                egui::Popup::close_all(ctx);
+            } else {
+                ctx.memory_mut(|m| m.stop_text_input());
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if !self.initialized {
             self.initialized = true;
@@ -712,17 +759,22 @@ impl eframe::App for App {
                         ui.weak("Buddy");
                         let icon = game_icon(ctx, &view.id);
                         let select = ui.add(game_button(&icon, &view.name));
+                        if self.pad.switch {
+                            egui::Popup::open_id(ctx, egui::Popup::default_response_id(&select));
+                        }
                         egui::Popup::menu(&select).show(|ui| {
+                            self.theme.apply(ui);
                             ui.set_min_width(158.);
                             for game in &self.installed {
                                 let icon = game_icon(ctx, &game.manifest.id);
-                                if ui
-                                    .add(
-                                        game_button(&icon, &game.manifest.name)
-                                            .selected(game.manifest.id == view.id),
-                                    )
-                                    .clicked()
-                                {
+                                let button = ui.add(
+                                    game_button(&icon, &game.manifest.name)
+                                        .selected(game.manifest.id == view.id),
+                                );
+                                if self.pad.switch && game.manifest.id == view.id {
+                                    button.request_focus();
+                                }
+                                if button.clicked() {
                                     switch = Some(game.clone());
                                     ui.close();
                                 }
@@ -742,8 +794,11 @@ impl eframe::App for App {
                         });
                     });
                 });
-            let popup_active =
-                popup_was_open || egui::Popup::is_any_open(ctx) || switch.is_some() || manage;
+            let popup_active = self.pad.back
+                || popup_was_open
+                || egui::Popup::is_any_open(ctx)
+                || switch.is_some()
+                || manage;
             if let Some([w, h]) = view.fit {
                 let size = ctx.available_rect().size() * ctx.zoom_factor();
                 let scale = viewer_scale(
@@ -768,7 +823,7 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(19, 18, 24)))
                 .show(ctx, |ui| {
-                    view.draw(ui, self.multiple, general, !popup_active)
+                    view.draw(ui, self.multiple, general, !popup_active && !self.pad.held)
                 });
             let change = view.change.take();
             if manage {
@@ -782,6 +837,8 @@ impl eframe::App for App {
                 );
                 self.preview = None;
                 identity::apply(ctx, None);
+                self.theme = Default::default();
+                ctx.set_fonts(Default::default());
                 self.manager = true;
                 ctx.request_repaint();
             } else if std::mem::take(&mut view.games)
@@ -808,43 +865,65 @@ impl eframe::App for App {
             ctx.set_zoom_factor(1.);
         }
         self.multiple = self.installed.len() > 1;
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("Buddy").color(ACCENT));
-                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
-                if let Some(view) = &self.preview {
-                    if ui.button(format!("‹ Back to {}", view.name)).clicked()
-                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
-                        self.manager = false;
-                        ctx.request_repaint();
+        egui::TopBottomPanel::top("header")
+            .frame(
+                self.theme
+                    .frame(egui::Frame::side_top_panel(&ctx.style()), false),
+            )
+            .show(ctx, |ui| {
+                self.theme.apply(ui);
+                ui.horizontal(|ui| {
+                    ui.heading(egui::RichText::new("Buddy").color(ACCENT));
+                    ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                    if let Some(view) = &self.preview {
+                        if ui.button(format!("‹ Back to {}", view.name)).clicked()
+                            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            self.manager = false;
+                            ctx.request_repaint();
+                        }
                     }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.settings, "Settings").clicked() {
-                        self.settings = !self.settings;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.selectable_label(self.settings, "Settings").clicked() {
+                            self.settings = !self.settings;
+                        }
+                    });
                 });
             });
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.spinner();
-                }
-                ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!(
-                        "Plugin API {} • {}",
-                        plugins::API,
-                        plugins::target()
-                    ));
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                self.theme
+                    .frame(egui::Frame::side_top_panel(&ctx.style()), false),
+            )
+            .show(ctx, |ui| {
+                self.theme.apply(ui);
+                ui.horizontal(|ui| {
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(hint) = self.pad.family {
+                            ui.weak(hint);
+                        } else {
+                            ui.weak(format!(
+                                "Plugin API {} • {}",
+                                plugins::API,
+                                plugins::target()
+                            ));
+                        }
+                    });
                 });
             });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.home(ui, ctx);
-        });
+        egui::CentralPanel::default()
+            .frame(
+                self.theme
+                    .frame(egui::Frame::central_panel(&ctx.style()), true),
+            )
+            .show(ctx, |ui| {
+                self.theme.apply(ui);
+                self.home(ui, ctx);
+            });
     }
 }
 
