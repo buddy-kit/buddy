@@ -264,7 +264,8 @@ impl Preview {
             );
         }
         // Forward local input, including a release outside the panel if dragging began inside.
-        let raw = ui.ctx().input(|i| i.raw.clone());
+        let mut raw = ui.ctx().input(|i| i.raw.clone());
+        raw.focused &= input_enabled;
         let offset = rect.min.to_vec2();
         let hovered = response.hovered();
         if !input_enabled {

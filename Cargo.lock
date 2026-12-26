@@ -353,6 +353,7 @@ dependencies = [
 name = "buddy"
 version = "0.1.2"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "buddy-plugin-api",
  "directories",

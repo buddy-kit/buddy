@@ -4,6 +4,7 @@ mod game_watch;
 mod identity;
 mod pad;
 mod plugins;
+mod theme;
 
 use eframe::egui;
 use std::{
@@ -106,6 +107,7 @@ struct App {
     preview: Option<embedded::Preview>,
     initial: Option<plugins::Installed>,
     pad: pad::Pad,
+    theme: theme::Theme,
     manager: bool,
     multiple: bool,
     scan_pending: bool,
@@ -163,6 +165,7 @@ impl App {
             preview: None,
             initial: None,
             pad: Default::default(),
+            theme: Default::default(),
             manager: true,
             multiple: false,
             scan_pending: false,
@@ -234,6 +237,7 @@ impl App {
         self.prefs.last_game = Some(p.manifest.id.clone());
         self.save();
         identity::apply(ctx, Some(p));
+        self.theme = theme::Theme::load(ctx, &p.dir);
         ctx.request_repaint();
     }
     fn watch(&mut self, ctx: &egui::Context) {
@@ -415,8 +419,11 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("Installed");
+                    ui.heading(
+                        egui::RichText::new("Installed").color(ui.visuals().hyperlink_color),
+                    );
                     ui.weak(installed.len().to_string());
+                    ui.add(egui::Separator::default().horizontal());
                 });
                 if installed.is_empty() {
                     ui.weak("Install your first game from the catalog below.");
@@ -443,9 +450,14 @@ impl App {
                         }
                     });
                 }
+                if available.is_empty() && !self.available.is_empty() {
+                    return;
+                }
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
-                    ui.heading("Available games");
+                    ui.heading(
+                        egui::RichText::new("Available games").color(ui.visuals().hyperlink_color),
+                    );
                     ui.weak(available.len().to_string());
                 });
                 if available.is_empty() {
@@ -531,10 +543,10 @@ fn card_heading(ui: &mut egui::Ui, id: &str, name: &str, version: &str, status: 
         let icon = game_icon(ui.ctx(), id);
         ui.add(egui::Image::from_texture((icon.id(), egui::vec2(38., 38.))));
         ui.vertical(|ui| {
-            ui.strong(egui::RichText::new(name).size(18.));
+            ui.heading(name);
             ui.horizontal(|ui| {
                 ui.weak(format!("v{version}"));
-                ui.colored_label(ACCENT, status);
+                ui.colored_label(ui.visuals().hyperlink_color, status);
             });
         });
     });
@@ -559,7 +571,11 @@ fn installed_card(
     action: &mut Option<CardAction>,
 ) {
     let width = ui.available_width();
-    card_frame(ui).show(ui, |ui| {
+    let mut frame = card_frame(ui);
+    if active_view {
+        frame = frame.stroke(egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color));
+    }
+    frame.show(ui, |ui| {
         ui.set_min_width((width - 26.).max(80.));
         ui.set_min_height(126.);
         card_heading(
@@ -744,6 +760,7 @@ impl eframe::App for App {
                         let icon = game_icon(ctx, &view.id);
                         let select = ui.add(game_button(&icon, &view.name));
                         egui::Popup::menu(&select).show(|ui| {
+                            self.theme.apply(ui);
                             ui.set_min_width(158.);
                             for game in &self.installed {
                                 let icon = game_icon(ctx, &game.manifest.id);
@@ -816,6 +833,8 @@ impl eframe::App for App {
                 );
                 self.preview = None;
                 identity::apply(ctx, None);
+                self.theme = Default::default();
+                ctx.set_fonts(Default::default());
                 self.manager = true;
                 ctx.request_repaint();
             } else if std::mem::take(&mut view.games)
@@ -842,47 +861,65 @@ impl eframe::App for App {
             ctx.set_zoom_factor(1.);
         }
         self.multiple = self.installed.len() > 1;
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("Buddy").color(ACCENT));
-                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
-                if let Some(view) = &self.preview {
-                    if ui.button(format!("‹ Back to {}", view.name)).clicked()
-                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
-                        self.manager = false;
-                        ctx.request_repaint();
+        egui::TopBottomPanel::top("header")
+            .frame(
+                self.theme
+                    .frame(egui::Frame::side_top_panel(&ctx.style()), false),
+            )
+            .show(ctx, |ui| {
+                self.theme.apply(ui);
+                ui.horizontal(|ui| {
+                    ui.heading(egui::RichText::new("Buddy").color(ACCENT));
+                    ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                    if let Some(view) = &self.preview {
+                        if ui.button(format!("‹ Back to {}", view.name)).clicked()
+                            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            self.manager = false;
+                            ctx.request_repaint();
+                        }
                     }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.settings, "Settings").clicked() {
-                        self.settings = !self.settings;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.selectable_label(self.settings, "Settings").clicked() {
+                            self.settings = !self.settings;
+                        }
+                    });
                 });
             });
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.spinner();
-                }
-                ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(hint) = self.pad.family {
-                        ui.weak(hint);
-                    } else {
-                        ui.weak(format!(
-                            "Plugin API {} • {}",
-                            plugins::API,
-                            plugins::target()
-                        ));
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                self.theme
+                    .frame(egui::Frame::side_top_panel(&ctx.style()), false),
+            )
+            .show(ctx, |ui| {
+                self.theme.apply(ui);
+                ui.horizontal(|ui| {
+                    if self.busy {
+                        ui.spinner();
                     }
+                    ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(hint) = self.pad.family {
+                            ui.weak(hint);
+                        } else {
+                            ui.weak(format!(
+                                "Plugin API {} • {}",
+                                plugins::API,
+                                plugins::target()
+                            ));
+                        }
+                    });
                 });
             });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.home(ui, ctx);
-        });
+        egui::CentralPanel::default()
+            .frame(
+                self.theme
+                    .frame(egui::Frame::central_panel(&ctx.style()), true),
+            )
+            .show(ctx, |ui| {
+                self.theme.apply(ui);
+                self.home(ui, ctx);
+            });
     }
 }
 
