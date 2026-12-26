@@ -2,6 +2,9 @@
 //! Each directory is private to one game protocol. Legacy follows and shares remain directional.
 #[path = "replica_catalog.rs"]
 mod catalog;
+#[path = "pairing.rs"]
+mod pairing;
+pub use pairing::PairRequest;
 use crate::{
     Transport, canonical_id,
     recordings::{self, Library},
@@ -36,13 +39,14 @@ const SERVICE: &[u8] = b"peer-settings-v1:";
 
 /// Small, plugin-validated preferences requests on the existing authenticated session.
 pub struct PeerService {
+    pairing: std::sync::Mutex<pairing::Inbox>,
     active: std::sync::Mutex<Option<Transport>>,
     reply: fn(&str, &[u8]) -> Result<Vec<u8>>,
 }
 
 impl PeerService {
     pub const fn new(reply: fn(&str, &[u8]) -> Result<Vec<u8>>) -> Self {
-        Self { active: std::sync::Mutex::new(None), reply }
+        Self { pairing: std::sync::Mutex::new(pairing::Inbox::new()), active: std::sync::Mutex::new(None), reply }
     }
 
     pub async fn request(&self, replica: &Replica, id: &str, body: &[u8]) -> Result<Vec<u8>> {
@@ -278,7 +282,7 @@ impl Replica {
                 Err(e) => return Err(e.into()),
             }
         }
-        if !self.configured() {
+        if !self.configured() && !self.pairing_active() {
             return Ok(());
         }
         let (net, mut incoming) =
@@ -305,6 +309,13 @@ impl Replica {
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
+                    if let Some(body) = msg.bytes.strip_prefix(pairing::PREFIX) {
+                        if let Some(service) = self.service {
+                            let reply = service.pairing.lock().unwrap().receive(self, &msg.peer, body);
+                            let _ = msg.reply.send(reply.to_vec());
+                        }
+                        continue;
+                    }
                     if let Some(name) = crate::device_identity::decode(&msg.bytes) {
                         if let (Ok(name), Some(local)) = (name, self.local_name)
                             && self.paired().contains(&msg.peer)
@@ -392,7 +403,7 @@ impl Replica {
                         if !peers.contains(id) { task.abort(); return false }
                         !task.is_finished()
                     });
-                    if peers.is_empty() && self.readers().is_empty() { break }
+                    if peers.is_empty() && self.readers().is_empty() && !self.pairing_active() { break }
                     for peer in peers {
                         jobs.entry(peer.clone()).or_insert_with(|| {
                             tokio::spawn(follow(net.clone(), peer, self.library.clone()))
