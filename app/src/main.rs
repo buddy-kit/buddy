@@ -1,7 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod embedded;
-mod identity;
 mod game_watch;
+mod identity;
+mod pad;
 mod plugins;
 
 use eframe::egui;
@@ -104,6 +105,7 @@ struct App {
     settings: bool,
     preview: Option<embedded::Preview>,
     initial: Option<plugins::Installed>,
+    pad: pad::Pad,
     manager: bool,
     multiple: bool,
     scan_pending: bool,
@@ -160,6 +162,7 @@ impl App {
             settings: false,
             preview: None,
             initial: None,
+            pad: Default::default(),
             manager: true,
             multiple: false,
             scan_pending: false,
@@ -355,7 +358,9 @@ impl App {
         ui.group(|ui| {
             ui.label("Catalog source");
             ui.add(
-                egui::TextEdit::singleline(&mut self.catalog_draft).desired_width(f32::INFINITY),
+                egui::TextEdit::singleline(&mut self.catalog_draft)
+                    .id(egui::Id::new("catalog-url"))
+                    .desired_width(f32::INFINITY),
             );
             if ui
                 .checkbox(&mut self.prefs.prerelease, "Prefer preview (RC) updates")
@@ -683,6 +688,32 @@ fn available_card(
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let popup = egui::Popup::is_any_open(ctx);
+        self.pad.poll(ctx, input, self.manager || popup);
+        if self.pad.back
+            && (popup || self.settings || ctx.memory(|m| m.has_focus(egui::Id::new("catalog-url"))))
+        {
+            if !popup && !ctx.memory(|m| m.has_focus(egui::Id::new("catalog-url"))) {
+                self.settings = false;
+            }
+            input.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        ..
+                    }
+                )
+            });
+            if popup {
+                egui::Popup::close_all(ctx);
+            } else {
+                ctx.memory_mut(|m| m.stop_text_input());
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if !self.initialized {
             self.initialized = true;
@@ -742,8 +773,11 @@ impl eframe::App for App {
                         });
                     });
                 });
-            let popup_active =
-                popup_was_open || egui::Popup::is_any_open(ctx) || switch.is_some() || manage;
+            let popup_active = self.pad.back
+                || popup_was_open
+                || egui::Popup::is_any_open(ctx)
+                || switch.is_some()
+                || manage;
             if let Some([w, h]) = view.fit {
                 let size = ctx.available_rect().size() * ctx.zoom_factor();
                 let scale = viewer_scale(
@@ -834,11 +868,15 @@ impl eframe::App for App {
                 }
                 ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!(
-                        "Plugin API {} • {}",
-                        plugins::API,
-                        plugins::target()
-                    ));
+                    if let Some(hint) = self.pad.family {
+                        ui.weak(hint);
+                    } else {
+                        ui.weak(format!(
+                            "Plugin API {} • {}",
+                            plugins::API,
+                            plugins::target()
+                        ));
+                    }
                 });
             });
         });

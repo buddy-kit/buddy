@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+libloading = "0.8"
 directories = "6"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
@@ -19,9 +20,14 @@ buddy-plugin-api = { path = "../rust/plugin-api" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-game-controller = { version = "0.3.2", default-features = false, features = [
+    "std", "GCController", "GCControllerAxisInput", "GCControllerButtonInput",
+    "GCControllerDirectionPad", "GCControllerElement", "GCDevice",
+    "GCExtendedGamepad", "GCPhysicalInputProfile",
+] }
 objc2 = "0.5.2"
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSBitmapImageRep", "NSResponder", "NSGraphics"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSGeometry"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
