@@ -1,5 +1,5 @@
 //! Single-use device invitations. The sender ID always comes from transport.
-use super::{Access, Replica};
+use super::Replica;
 use crate::{device_identity, invites};
 use anyhow::{Result, bail, ensure};
 use std::time::Duration;
@@ -102,7 +102,7 @@ impl Replica {
             "Request expired"
         );
         if accept {
-            self.set(&request.id, Access::Pair)?;
+            self.approved_pair(&request.id)?;
             let _ = self.remember(&request.id, &request.name);
         }
         inbox.decision = Some(accept);
@@ -136,7 +136,7 @@ impl Replica {
                     match reply.as_slice() {
                         b"waiting" => attempts = 0,
                         b"accepted" => {
-                            self.set(id, Access::Pair)?;
+                            self.approved_pair(id)?;
                             return Ok(true);
                         }
                         b"declined" => return Ok(false),
@@ -177,6 +177,8 @@ mod tests {
                     live: None,
                 },
             )
+            .with_devices(super::super::DeviceStore::at(root.join("shared")))
+            .unwrap()
             .with_service(service)
         };
         let a = make("a", &A);
@@ -220,6 +222,8 @@ mod tests {
                 assert!(b.answer_pair(&req, true).is_err());
                 assert_eq!(job.await??, accept);
                 assert_eq!(a.paired().contains(&bid), accept);
+                assert_eq!(a.trusted_devices()?.contains(&bid), accept);
+                assert_eq!(b.trusted_devices()?.contains(&aid), accept);
                 assert_eq!(b.paired().contains(&aid), accept);
                 assert!(b.incoming_pair().is_none());
             }

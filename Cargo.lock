@@ -198,6 +198,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "async_io_stream"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -348,6 +357,10 @@ dependencies = [
  "buddy-plugin-api",
  "directories",
  "eframe",
+ "image",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "reqwest 0.12.28",
  "semver",
  "serde",
@@ -364,6 +377,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "directories",
  "gethostname",
  "getrandom 0.4.4",
  "iroh",
@@ -391,6 +405,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "zstd",
+]
+
+[[package]]
+name = "buddy-vulkan-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dk2b-overlay-wire",
+ "egui",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -1039,6 +1065,22 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "dk2b-vulkan-layer"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "dk2b-overlay-wire",
+ "egui",
+ "libloading",
+ "naga",
+ "serde_json",
+ "windows-sys 0.61.2",
+ "x11-dl",
+ "x11rb",
 ]
 
 [[package]]
@@ -2744,6 +2786,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
+ "spirv",
  "thiserror 2.0.21",
  "unicode-ident",
 ]
@@ -4424,6 +4467,15 @@ name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
+
+[[package]]
+name = "spirv"
+version = "0.3.0+sdk-1.3.268.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eda41003dc44290527a59b13432d4a0379379fa074b70174882adfbdfd917844"
+dependencies = [
+ "bitflags 2.13.2",
+]
 
 [[package]]
 name = "spki"

@@ -45,24 +45,38 @@ No release has been pushed or published by this migration.
 
 ## Recording sync preview
 
-Native plugins can pass their own validated recording library and a per-game
-identity directory to `buddy_net::replica::Replica`. Exchange public device IDs
-through a trusted channel. On the gaming device grant Share to the viewer.
-On the viewer grant Follow to the gaming device. The permissions are independent.
-Forget removes both grants and leaves downloaded files in place. Keep private
-identity files local. This preview uses the existing recording protocol and
-does not pair the host's friends or profiles.
+Native plugins can opt into a per-user private device registry with
+`Replica::new(legacy_dir, library).with_devices(DeviceStore::current()?)?`.
+The store lives under the host’s local data directory in `platform-v1/devices`.
+Use `DeviceStore::at` for isolated tests and portable installs. Keep private
+keys local. Existing plugins keep their own identity until they opt in.
 
-Run `serve` on a dedicated runtime for ongoing sync. It waits for the previous
-local worker to exit if a viewer and a recorder overlap. Run `sync` for one
-explicit pull while the viewer is closed. Games choose which filenames are safe
-to export and validate content before publishing it. No device is enabled by
-default. The host pairing screen is pending.
+- Give each game a distinct, stable library protocol. On first use the SDK
+  imports an existing identity and its recording grants once. A conflicting
+  device key stops migration. Never combine grants from unrelated identities.
+- Pair via `open_pairing`, `prepare_pair_request`, `request_pair` and explicit
+  `answer_pair`. Keep the replica worker running on both ends. Validate the
+  requesting ID on screen. Codes expire in five minutes. Friend profiles and
+  private device trust are independent.
+- Read `trusted_devices` to offer a previously approved device in another game.
+  Call `enable_trusted` only after local consent on each end. This skips code
+  exchange. Sharing, following, catalog verification and remote editing grants
+  remain specific to that game's protocol. Never use a display name as an ID.
+- `set(id, Access::Forget)` removes one game's grants. `forget_device` revokes
+  all participating games on this machine. Both retain cached history.
+- Run `serve` on a dedicated runtime while the viewer or recorder is open.
+  A shared lock permits one active replica worker for this identity. A waiting
+  worker takes over after the owner exits. Concurrent games are not multiplexed.
+  Use `sync` for an explicit pull when no worker is active.
 
 For the host installation test set `BUDDY_TEST_RAVEN_EXE` to an absolute native
 binary path and `BUDDY_TEST_RAVEN_EXE_VERSION` to the expected plugin version.
 Run `cargo test --locked -p buddy --bins`. The test packages the binary, verifies
 the handshake, installs into temporary storage and checks discovery.
+
+### Desktop plugin artwork
+
+Packages can include a square `buddy-icon.png` next to `buddy-window.json` (up to 1024 × 1024 and 2 MiB). The host uses the active plugin's name for **Buddy · Game** and retains its icon in settings and game management. Missing or invalid icons restore the platform default. macOS updates the running Dock tile only. Other desktops may use launcher artwork instead of the native window icon. Background sync runs inside the existing viewer or game worker without opening a second window.
 
 Linux plugin runtime: Dota needs GTK 3 (`gtk3` on Arch; the distro GTK3 package on other Linux distributions). The v0.1.2-rc2 Linux release was linked on Ubuntu to `libxdo.so.3`, while current Arch xdotool supplies `libxdo.so.4`. Do not symlink incompatible SONAMEs. Use a newer Dota release built without the unused tray libxdo feature; the existing RC2 archive remains unchanged. The manager now reports the executable loader's diagnostic if a runtime dependency is missing.
 

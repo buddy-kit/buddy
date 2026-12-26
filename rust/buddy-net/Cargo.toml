@@ -8,6 +8,7 @@ test-support = []
 
 [dependencies]
 anyhow = "1"
+directories = "6"
 blake3 = "1"
 getrandom = "0.4"
 gethostname = "1.1"

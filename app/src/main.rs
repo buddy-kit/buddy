@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod embedded;
+mod identity;
 mod game_watch;
 mod plugins;
 
@@ -102,6 +103,7 @@ struct App {
     catalog_draft: String,
     settings: bool,
     preview: Option<embedded::Preview>,
+    initial: Option<plugins::Installed>,
     manager: bool,
     multiple: bool,
     scan_pending: bool,
@@ -157,6 +159,7 @@ impl App {
             catalog_draft,
             settings: false,
             preview: None,
+            initial: None,
             manager: true,
             multiple: false,
             scan_pending: false,
@@ -227,8 +230,7 @@ impl App {
         self.message = format!("Opened {}", p.manifest.name);
         self.prefs.last_game = Some(p.manifest.id.clone());
         self.save();
-        let title = embedded::window(p).map_or_else(|| p.manifest.name.clone(), |w| w.title);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        identity::apply(ctx, Some(p));
         ctx.request_repaint();
     }
     fn watch(&mut self, ctx: &egui::Context) {
@@ -686,6 +688,9 @@ impl eframe::App for App {
             self.initialized = true;
             self.refresh(ctx);
         }
+        if let Some(plugin) = self.initial.take() {
+            self.open(&plugin, ctx);
+        }
         self.receive(ctx);
         self.watch(ctx);
         let general = buddy_plugin_api::General {
@@ -768,7 +773,6 @@ impl eframe::App for App {
             let change = view.change.take();
             if manage {
                 self.manager = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("Buddy".into()));
                 ctx.request_repaint();
             }
             if view.failed {
@@ -777,15 +781,14 @@ impl eframe::App for App {
                     view.name
                 );
                 self.preview = None;
+                identity::apply(ctx, None);
                 self.manager = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("Buddy".into()));
                 ctx.request_repaint();
             } else if std::mem::take(&mut view.games)
                 || (ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma))
                     && !view.native)
             {
                 self.manager = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title("Buddy".into()));
                 ctx.request_repaint();
             }
             if let Some(new) = change
@@ -814,7 +817,6 @@ impl eframe::App for App {
                         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
                     {
                         self.manager = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(view.name.clone()));
                         ctx.request_repaint();
                     }
                 }
@@ -867,31 +869,19 @@ fn main() -> eframe::Result<()> {
         })
         .flatten();
     let window = initial.as_ref().and_then(embedded::window);
-    let title = window
-        .as_ref()
-        .map_or_else(
-            || {
-                initial
-                    .as_ref()
-                    .map_or("Buddy", |p| p.manifest.name.as_str())
-            },
-            |w| w.title.as_str(),
-        )
-        .to_owned();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData::default())
             .with_fullscreen(gamescope())
             .with_inner_size(window.as_ref().map_or([850., 550.], |w| w.size))
             .with_min_inner_size(window.as_ref().map_or([520., 360.], |w| w.minimum)),
         ..Default::default()
     };
     eframe::run_native(
-        &title,
+        "Buddy",
         options,
-        Box::new(move |cc| {
-            if let Some(plugin) = initial.as_ref() {
-                app.open(plugin, &cc.egui_ctx);
-            }
+        Box::new(move |_| {
+            app.initial = initial;
             Ok(Box::new(app))
         }),
     )
