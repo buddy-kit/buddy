@@ -1,14 +1,10 @@
 # Plugin desktop UI contract
 
-Buddy owns the window and display fit (including Gamescope native DPI), game picker, General/settings entry, shared connections footer and overlay renderer selection. Hosted plugins must not independently resize or change the root viewport scale. Standalone plugin applications may keep their own scale and window policy.
+Buddy owns the desktop window, display fit and bottom game menu. Hosted plugins own their content, settings and in-game overlay choices. Avoid resizing the root viewport or changing its scale from an embedded plugin. Standalone windows may use their own sizing policy.
 
-Use the optional `buddy_widgets::shell` defaults for a familiar desktop: 42-point crown, 244-point two-tab group, 36-point tool targets, and 232–284-point library sidebar. The game switcher/settings should remain at the same top-right anchor regardless of plugin. Custom games may use a different main layout or tabs; do not make a game pretend to be Dota or Ravenswatch.
+Use the optional `buddy_widgets::shell` defaults or supply a custom layout. Keep labels readable at minimum size, retain visible controller focus and ship license notices for bundled artwork and fonts. Suspend controller actions while the host menu owns focus.
 
-A plugin supplies its own theme, display font, game controls, metrics, history/detail composition, and HUD content. The host restores its base style before applying the next theme; fonts are registered under unique names. Use semantic colors for state (e.g. victory, defeat, cooldown, mana), not the game palette. Keep dense metrics and input text in legible UI fonts. Ship license notices with each distribution format for any bundled fonts/artwork.
-
-When introducing a plugin, extend the cross-plugin test in `buddy/src/platform/tests.rs`: test settings, switching and common anchors at 640×480, 720×412 and 1400×950, and check its interactive controls at minimum size and supported languages. The two-pixel logical anchor tolerance applies to the shared controls, not to the plugin's content. No independent networking, renderer or Settings implementation is required just to provide a custom theme.
-
-The read-only `Plugin UI contract` CI runs on relevant pull requests and main pushes, without publishing packages. Both the UI check and releases consume `buddy/ravenswatch-revision.txt`; push the fork revision first when updating it.
+Test switching, settings and focus at 640×480, 720×412 and 1400×950. Include a plugin without artwork or a theme. Run `cargo test --locked -p buddy --bins` from the SDK root.
 
 ## Match review policy (desktop and reports)
 

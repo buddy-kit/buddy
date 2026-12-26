@@ -9,8 +9,7 @@ and verified against a pinned Buddy SDK commit/tag.
 
 Each game has a thin caller workflow. Do not copy the full workflow into every repo:
 `.github/workflows/plugin-release.yml` in Buddy is the single source of truth. The
-caller pins both the reusable workflow and Buddy source checkout to the same immutable
-SDK release, initially `v0.1.0`. A standalone plugin's own tests or additional assets
+caller pins the workflow and SDK source separately. A standalone plugin's own tests or additional assets
 can use separate jobs or workflows in its repository; the common contract stays small.
 
 ```yaml
@@ -26,9 +25,9 @@ permissions:
   id-token: write
 jobs:
   plugin:
-    uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-1
+    uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
-      buddy_ref: v0.1.0
+      buddy_ref: v0.2.0
       plugin_id: dota2
       plugin_dir: mod-dota
       publish: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -121,24 +120,19 @@ The website is static HTML/CSS/JS with local preview data (`site/index.json` is 
 empty until publication). Pages replaces it with the generated catalog in the build output.
 For immediate catalog refresh after publication, configure optional `BUDDY_CATALOG_TOKEN` in each plugin repository (or an organization secret restricted to the plugin repositories). Use a fine-grained PAT or a short-lived GitHub App installation token scoped to **buddy-kit/buddy-kit.github.io only**, Actions: write. The reusable workflow calls `gh workflow run pages.yml --repo buddy-kit/buddy-kit.github.io --ref main` after a successful GitHub release. The token is optional and a dispatch failure cannot block publication. Without it, the 30-minute schedule and manual dispatch still refresh the index. GitHub Pages deployment takes a short additional time; the Buddy Refresh button reads the latest published index.
 
-## First publication order
+## Publishing Buddy
 
-1. Commit and test the actual Buddy sources. Create `v0.1.0` on that commit, never on
-   the intentionally empty initial commit. Push Buddy main and that immutable SDK tag
-   yourself; enable Actions and Pages in the real repo settings.
-2. Commit each plugin's actual sources in its separate repo and push main; the common CI
-   verifies the source against Buddy `v0.1.0`. Do not push an uncommitted/missing SDK tag.
-3. After successful builds, create each plugin's own `v<VERSION>` tag matching
-   `plugin.json` (and the executable's reported version), then push the exact tag. CI
-   assembles and publishes the four archives and `plugin-release.json` from that tag.
-4. Dispatch Pages once after the releases or wait for its periodic refresh. No
-   publication takes place before the user pushes these repositories and configures Pages.
+1. Branch from current main. Choose a SemVer version for the platform. During 0.x development, use a minor bump for new capabilities and a patch bump for compatible fixes. Call out breaking changes explicitly. A platform version does not change the plugin API automatically.
+2. Update the changelog and documentation, then set the Buddy package version in `app/Cargo.toml` and its matching `Cargo.lock` entry. Leave independently versioned crates alone.
+3. Run the tests below and `cargo test --locked --release -p buddy -p buddy-plugin-api`. Merge the release PR and tag that commit with the exact version prefixed by `v`. Push only that tag. Never move a published tag.
+4. Check **Build Buddy platform** for Windows x64, Linux x64 and both Mac architectures. The workflow publishes a GitHub release after validating the tag and checksums. Verify the assets and SHA256SUMS. Check Pages, report-server and optional mirror jobs separately.
+5. Update plugin SDK pins after the tag exists. Publish each plugin from its own matching version tag. Refresh the catalog after plugin publication or wait for the scheduled rebuild.
 
 ## Local verification
 
 ```sh
-python -m unittest discover -s scripts -p test_plugin_release.py
-python -m http.server 8000 --directory site
+python3.12 -m unittest discover -s scripts
+python3.12 -m http.server 8000 --directory site
 ```
 
 Open `http://localhost:8000/` for the landing and `/catalog.html` for the catalog. For
@@ -182,4 +176,4 @@ should be tested separately.
 
 Native releases use one release-profile build/test per target, with Rust dependency caches by runner and target. GitHub cache scope isolates tags: use the existing manual release workflow on `main` to prewarm caches if needed; no automatic commit builds. Tagged runs can reuse a default-branch cache or retry their own cache. The plugin workflow version (`v-ci-N`) is independent of the SDK pin (`buddy_ref`); only numeric `vX.Y.Z` tags build Buddy packages. Pages reuses complete WASM output when the relevant Rust/demo sources are unchanged.
 
-The legacy project Pages `/buddy/index.json` remains published for immutable v0.1.0 binaries. The current manager migrates the saved official aliases to the canonical root. A local/custom HTTPS catalog is not overwritten. Future plugin callers should pin the reusable workflow at `v-ci-2` (after that tag is published from the corrected Buddy commit), while the SDK stays pinned to `v0.1.0`. The optional `BUDDY_CATALOG_TOKEN` must grant the root Pages repository **Actions: write**. Scheduled root rebuilds already work without this token; the token only accelerates publication.
+The legacy project Pages `/buddy/index.json` remains published for immutable v0.1.0 binaries. The current manager migrates the saved official aliases to the canonical root. A local/custom HTTPS catalog is not overwritten. Use `v-ci-2` for the reusable workflow and a released SDK tag or full commit SHA for `buddy_ref`. The optional `BUDDY_CATALOG_TOKEN` must grant the root Pages repository **Actions: write**. Scheduled root rebuilds already work without this token; the token only accelerates publication.
