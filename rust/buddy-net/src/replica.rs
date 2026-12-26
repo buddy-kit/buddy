@@ -171,3 +171,37 @@ async fn follow(net: Transport, peer: String, lib: Library) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trust_is_directional_persistent_and_revocable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let r = Replica::new(
+            root.join("device"),
+            Library {
+                protocol: b"test",
+                originals: root.join("runs"),
+                cache: root.join("cache"),
+                accept: |_| false,
+                validate: |_| Ok(()),
+                live: None,
+            },
+        );
+        assert!(!r.configured());
+        assert!(!root.join("device").exists());
+        assert!(r.set("../folder", Access::Share).is_err());
+        assert!(r.set(&r.id()?, Access::Follow).is_err());
+        let peer = iroh::SecretKey::generate().public().to_string();
+        r.set(&peer, Access::Follow)?;
+        assert!(r.followed().contains(&peer));
+        assert!(r.readers().is_empty());
+        r.set(&peer, Access::Share)?;
+        assert!(r.readers().contains(&peer));
+        r.set(&peer, Access::Forget)?;
+        assert!(!r.configured());
+        Ok(())
+    }
+}
