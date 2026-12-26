@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod embedded;
+mod identity;
 mod plugins;
 use eframe::egui;
 use std::{collections::BTreeMap, path::PathBuf, process::Child, sync::mpsc, time::Duration};
@@ -34,6 +35,7 @@ struct App {
     multiple: bool,
     manager: bool,
     preview: Option<embedded::Preview>,
+    initial: Option<plugins::Installed>,
 }
 fn gamescope() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
@@ -75,6 +77,7 @@ impl App {
             multiple: false,
             manager: true,
             preview: None,
+            initial: None,
         }
     }
     fn plugin_dir(&self) -> PathBuf {
@@ -140,8 +143,7 @@ impl App {
         if let Err(e) = self.save() {
             self.message = e.to_string();
         }
-        let title = embedded::window(p).map_or_else(|| p.manifest.name.clone(), |w| w.title);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        identity::apply(ctx, Some(p));
         ctx.request_repaint();
     }
     fn launch(&mut self, p: &plugins::Installed) {
@@ -160,6 +162,9 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(plugin) = self.initial.take() {
+            self.embed(ctx, &plugin);
+        }
         while let Ok(done) = self.rx.try_recv() {
             self.busy = false;
             match done {
@@ -221,6 +226,7 @@ impl eframe::App for App {
                     view.name
                 );
                 self.preview = None;
+                identity::apply(ctx, None);
                 self.manager = true;
                 ctx.request_repaint();
             } else if std::mem::take(&mut view.games)
@@ -407,31 +413,19 @@ fn main() -> eframe::Result<()> {
     })
     .cloned();
     let window = initial.as_ref().and_then(embedded::window);
-    let title = window
-        .as_ref()
-        .map_or_else(
-            || {
-                initial
-                    .as_ref()
-                    .map_or("Buddy", |p| p.manifest.name.as_str())
-            },
-            |w| w.title.as_str(),
-        )
-        .to_owned();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData::default())
             .with_fullscreen(gamescope())
             .with_inner_size(window.as_ref().map_or([850., 550.], |w| w.size))
             .with_min_inner_size(window.as_ref().map_or([520., 360.], |w| w.minimum)),
         ..Default::default()
     };
     eframe::run_native(
-        &title,
+        "Buddy",
         options,
-        Box::new(move |cc| {
-            if let Some(plugin) = initial.as_ref() {
-                app.embed(&cc.egui_ctx, plugin);
-            }
+        Box::new(move |_| {
+            app.initial = initial;
             Ok(Box::new(app))
         }),
     )
