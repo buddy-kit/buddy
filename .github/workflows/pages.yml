@@ -8,6 +8,7 @@ on:
       - 'catalog-plugins.json'
       - 'scripts/**'
       - 'site/**'
+      - 'site-demo/**'
   workflow_dispatch:
   schedule:
     - cron: '17,47 * * * *'
