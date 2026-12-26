@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["app", "rust/buddy-net", "rust/buddy-widgets", "rust/locales", "rust/ai-provider", "rust/report-types", "rust/report-wire", "rust/report-blocks", "rust/overlay-wire", "rust/plugin-api"]
+members = ["app", "rust/buddy-net", "rust/buddy-widgets", "rust/locales", "rust/ai-provider", "rust/report-types", "rust/report-wire", "rust/report-blocks", "rust/overlay-wire", "rust/vulkan-layer", "rust/vulkan-bridge", "rust/plugin-api"]
 default-members = ["app"]
 exclude = ["rust/reports-server", "rust/reports-web", "legacy-host", "site-demo"]
 
