@@ -403,9 +403,6 @@ impl App {
             });
         });
         ui.weak("Install a game integration, open it in Buddy, or enable Auto-start.");
-        if self.settings {
-            self.settings_panel(ui, ctx);
-        }
         let releases = plugins::select_releases(self.available.clone(), self.prefs.prerelease)
             .unwrap_or_default();
         let installed = self.installed.clone();
@@ -418,6 +415,9 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.settings {
+                    self.settings_panel(ui, ctx);
+                }
                 ui.horizontal(|ui| {
                     ui.heading(
                         egui::RichText::new("Installed").color(ui.visuals().hyperlink_color),
@@ -759,18 +759,22 @@ impl eframe::App for App {
                         ui.weak("Buddy");
                         let icon = game_icon(ctx, &view.id);
                         let select = ui.add(game_button(&icon, &view.name));
+                        if self.pad.switch {
+                            egui::Popup::open_id(ctx, egui::Popup::default_response_id(&select));
+                        }
                         egui::Popup::menu(&select).show(|ui| {
                             self.theme.apply(ui);
                             ui.set_min_width(158.);
                             for game in &self.installed {
                                 let icon = game_icon(ctx, &game.manifest.id);
-                                if ui
-                                    .add(
-                                        game_button(&icon, &game.manifest.name)
-                                            .selected(game.manifest.id == view.id),
-                                    )
-                                    .clicked()
-                                {
+                                let button = ui.add(
+                                    game_button(&icon, &game.manifest.name)
+                                        .selected(game.manifest.id == view.id),
+                                );
+                                if self.pad.switch && game.manifest.id == view.id {
+                                    button.request_focus();
+                                }
+                                if button.clicked() {
                                     switch = Some(game.clone());
                                     ui.close();
                                 }
@@ -819,7 +823,7 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(19, 18, 24)))
                 .show(ctx, |ui| {
-                    view.draw(ui, self.multiple, general, !popup_active)
+                    view.draw(ui, self.multiple, general, !popup_active && !self.pad.held)
                 });
             let change = view.change.take();
             if manage {

@@ -77,3 +77,33 @@ A future plugin must negotiate a supported report schema before sending its own 
 ## Settings design system
 
 Use `buddy_widgets::settings` for hosted settings: `card`/`card_frame`, `heading`, `property`, `icon_action` and `notice`. Cards have a common neutral warm surface, restrained accent, and consistent spacing. Form labels have a shared reserved column and controls use 24-point rows; trailing icon actions have fixed targets, accessible labels and tooltips. Keep inputs in the same position in loading, disabled and enabled states. Put routine explanations on the relevant control's tooltip; use `notice` for actionable status, warnings and errors. Avoid nested decorative frames, duplicate headings, and empty helper rows. The host owns the General layout, private device pairing and friend invitations; plugins own their game-specific inputs and may still design their unique game views.
+
+### Optional game picker theme
+
+Buddy reads `buddy-theme.css` beside the active manifest when a game opens.
+The native picker supports one `:root` rule with these seven opaque RGB colors.
+Supply all seven using six hexadecimal digits. Selectors, imports, layout
+rules and external resources are unsupported. Omit the file to use the host
+theme. Missing or invalid colors revert the whole palette to host defaults.
+
+```css
+:root {
+  --buddy-background: #131319;
+  --buddy-panel: #262225;
+  --buddy-border: #594637;
+  --buddy-text: #FFE9C7;
+  --buddy-muted: #C0AE9D;
+  --buddy-accent: #F7BB61;
+  --buddy-hover: #513827;
+}
+```
+
+Include an optional licensed `buddy-heading.ttf` for headings and buttons.
+Limits are 8 KiB for CSS and 1 MiB for the font. Use regular files.
+Controls, installation decisions and input routing remain in Buddy.
+
+Press both sticks together to open the game menu. Use the D-pad or left
+stick to move, shoulders or triggers to cycle focus, the south button to
+select and east to go back. The right stick scrolls. Custom catalog URLs
+require text input. Linux uses SDL2 when available, Windows uses XInput
+and macOS uses Game Controller.

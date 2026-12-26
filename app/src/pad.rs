@@ -37,12 +37,18 @@ pub struct Pad {
     previous: Option<[bool; 15]>,
     repeat: Option<Instant>,
     pub back: bool,
+    pub held: bool,
+    pub switch: bool,
+    chord: bool,
     pub family: Option<&'static str>,
 }
 impl Pad {
     pub fn poll(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, owned: bool) {
         self.back = false;
-        if !owned || !raw.focused {
+        self.switch = false;
+        if !raw.focused {
+            self.held = false;
+            self.chord = false;
             self.previous = None;
             return;
         }
@@ -55,16 +61,29 @@ impl Pad {
         };
         let Some(sample) = controller.sample() else {
             self.previous = None;
+            self.held = false;
             self.family = None;
             ctx.request_repaint_after(Duration::from_millis(400));
             return;
         };
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint_after(Duration::from_millis(if owned || self.held {
+            16
+        } else {
+            60
+        }));
         self.family = Some(match sample.family {
             Device::PlayStation | Device::DualSense => "×  Select     ○  Back",
             Device::Switch => "B  Select     A  Back",
             Device::Xbox => "A  Select     B  Back",
         });
+        let chord = sample.keys[7] && sample.keys[8];
+        self.switch = chord && !self.chord && !owned;
+        self.chord = chord;
+        self.held = (owned || self.held) && (sample.keys[0] || sample.keys[1]);
+        if !owned {
+            self.previous = None;
+            return;
+        }
         let start = raw.events.len();
         self.translate(raw, sample);
         if !ctx.wants_keyboard_input() {
@@ -155,4 +174,37 @@ fn held_confirm_does_not_cross_views() {
         );
     }
     assert_eq!(raw.events.len(), 2);
+}
+
+#[test]
+fn shoulder_then_confirm_activates_a_native_button() {
+    let ctx = egui::Context::default();
+    let mut pad = Pad::default();
+    let mut clicks = 0;
+    for button in [None, Some(10), None, Some(0), Some(0), None] {
+        let mut raw = egui::RawInput::default();
+        let mut keys = [false; 15];
+        if let Some(b) = button {
+            keys[b] = true;
+        }
+        pad.translate(
+            &mut raw,
+            Sample {
+                keys,
+                x: 0,
+                y: 0,
+                right_y: 0,
+                triggers: [0; 2],
+                family: Device::Xbox,
+            },
+        );
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if ui.button("Open").clicked() {
+                    clicks += 1;
+                }
+            });
+        });
+    }
+    assert_eq!(clicks, 1);
 }
