@@ -28,6 +28,31 @@ pub struct Replica {
     dir: PathBuf,
     library: Library,
     catalog: Option<Catalog>,
+    service: Option<&'static PeerService>,
+}
+
+const SERVICE: &[u8] = b"peer-settings-v1:";
+
+/// Small, plugin-validated preferences requests on the existing authenticated session.
+pub struct PeerService {
+    active: std::sync::Mutex<Option<Transport>>,
+    reply: fn(&str, &[u8]) -> Result<Vec<u8>>,
+}
+
+impl PeerService {
+    pub const fn new(reply: fn(&str, &[u8]) -> Result<Vec<u8>>) -> Self {
+        Self { active: std::sync::Mutex::new(None), reply }
+    }
+
+    pub async fn request(&self, replica: &Replica, id: &str, body: &[u8]) -> Result<Vec<u8>> {
+        ensure!(replica.confirmed_pairs().contains(id), "Pairing incomplete");
+        ensure!(body.len() <= 1024, "Invalid request");
+        let net = self.active.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("Sync unavailable"))?;
+        ensure!(net.local_id() == replica.id()?, "Wrong device");
+        let response = net.request(id, [SERVICE, body].concat()).await?;
+        ensure!(response.len() <= 1024 && replica.confirmed_pairs().contains(id), "Invalid response");
+        Ok(response)
+    }
 }
 
 fn ids(dir: &Path) -> BTreeSet<String> {
@@ -71,7 +96,12 @@ impl Replica {
             dir,
             library,
             catalog: None,
+            service: None,
         }
+    }
+    pub fn with_service(mut self, service: &'static PeerService) -> Self {
+        self.service = Some(service);
+        self
     }
     pub fn with_catalog(mut self, catalog: Catalog) -> Self {
         self.catalog = Some(catalog);
@@ -211,6 +241,9 @@ impl Replica {
         }
         let (net, mut incoming) =
             Transport::open_protocol(&self.dir, self.library.protocol, "buddy-runs").await?;
+        if let Some(service) = self.service {
+            *service.active.lock().unwrap() = Some(net.clone());
+        }
         let mut jobs = HashMap::<String, tokio::task::JoinHandle<()>>::new();
         let mut refresh_at = tokio::time::Instant::now();
         let (send, mut updates) = tokio::sync::mpsc::channel(1);
@@ -229,6 +262,17 @@ impl Replica {
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
+                    if let Some(body) = msg.bytes.strip_prefix(SERVICE) {
+                        if let Some(service) = self.service
+                            && body.len() <= 1024
+                            && self.confirmed_pairs().contains(&msg.peer)
+                            && let Ok(bytes) = (service.reply)(&msg.peer, body)
+                            && bytes.len() <= 1024
+                        {
+                            let _ = msg.reply.send(bytes);
+                        }
+                        continue;
+                    }
                     if let Some(bytes) = snapshot.as_ref().and_then(|s| s.reply(&msg.bytes)) {
                         if self.paired().contains(&msg.peer) { let _ = msg.reply.send(bytes); }
                         continue;
@@ -284,6 +328,9 @@ impl Replica {
                     }
                 }
             }
+        }
+        if let Some(service) = self.service {
+            *service.active.lock().unwrap() = None;
         }
         for task in jobs.into_values().chain(pulls.into_values()) {
             task.abort()
@@ -355,6 +402,46 @@ mod tests {
         r.set(&peer, Access::Forget)?;
         confirm_grant(late);
         assert!(!r.configured());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_require_verified_exchange_and_stop_after_forget() -> Result<()> {
+        static A: PeerService = PeerService::new(|_, data| Ok(data.to_vec()));
+        static B: PeerService = PeerService::new(|_, data| Ok(data.to_vec()));
+        let tmp = tempfile::tempdir()?;
+        let make = |name: &str, service| {
+            let root = tmp.path().join(name);
+            Replica::new(root.join("device"), Library {
+                protocol: b"test-settings/1",
+                originals: root.join("runs"),
+                cache: root.join("cache"),
+                accept: |_| false,
+                validate: |_| Ok(()),
+                live: None,
+            }).with_catalog(Catalog {
+                export: |_| Ok(vec![1]),
+                validate: |_| Ok(()),
+            }).with_service(service)
+        };
+        let a = make("a", &A);
+        let b = make("b", &B);
+        let (aid, bid) = (a.id()?, b.id()?);
+        a.set(&bid, Access::Pair)?;
+        assert!(A.request(&a, &bid, b"read").await.is_err());
+        b.set(&aid, Access::Pair)?;
+        for replica in [a.clone(), b.clone()] {
+            tokio::spawn(async move { replica.serve().await });
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while a.confirmed_pairs().is_empty() || b.confirmed_pairs().is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await?;
+        assert_eq!(A.request(&a, &bid, b"read").await?, b"read");
+        assert!(A.request(&a, &bid, &[0; 1025]).await.is_err());
+        b.set(&aid, Access::Forget)?;
+        assert!(A.request(&a, &bid, b"read").await.is_err());
         Ok(())
     }
 }
