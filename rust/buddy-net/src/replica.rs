@@ -29,6 +29,7 @@ pub struct Replica {
     library: Library,
     catalog: Option<Catalog>,
     service: Option<&'static PeerService>,
+    local_name: Option<fn() -> String>,
 }
 
 const SERVICE: &[u8] = b"peer-settings-v1:";
@@ -97,6 +98,7 @@ impl Replica {
             library,
             catalog: None,
             service: None,
+            local_name: None,
         }
     }
     /// Editing requires an explicit grant on this device. Forget removes it.
@@ -111,6 +113,31 @@ impl Replica {
         ensure!(self.confirmed_pairs().contains(id), "Pairing incomplete");
         let mut grant = fs::File::options().write(true).open(self.dir.join("pair").join(id))?;
         grant.write_all(if allow { b"W" } else { b"1" })?;
+        Ok(())
+    }
+
+    /// Exchange display names only over private, mutually authorized connections.
+    pub fn with_device_name(mut self, name: fn() -> String) -> Self {
+        self.local_name = Some(name);
+        self
+    }
+
+    pub fn device_name(&self, id: &str) -> Option<String> {
+        let id = canonical_id(id).ok()?;
+        let path = self.dir.join("names").join(id);
+        crate::device_identity::normalize(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    fn remember(&self, peer: &str, name: &str) -> Result<()> {
+        use std::io::Write;
+        ensure!(self.paired().contains(peer), "Unknown device");
+        if self.device_name(peer).as_deref() != Some(name) {
+            let dir = self.dir.join("names");
+            fs::create_dir_all(&dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(name.as_bytes())?;
+            file.persist(dir.join(peer))?;
+        }
         Ok(())
     }
 
@@ -154,7 +181,7 @@ impl Replica {
         let id = canonical_id(raw)?;
         ensure!(id != self.id()?, "Cannot pair this device with itself");
         if matches!(action, Access::Forget) {
-            for mode in ["pair", "share", "follow"] {
+            for mode in ["pair", "share", "follow", "names"] {
                 match fs::remove_file(self.dir.join(mode).join(&id)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                     _ => {}
@@ -264,6 +291,7 @@ impl Replica {
         let (send, mut updates) = tokio::sync::mpsc::channel(1);
         let mut snapshot: Option<catalog::Snapshot> = None;
         let mut generating = false;
+        let mut names = HashMap::<String, tokio::task::JoinHandle<()>>::new();
         let mut pulls = HashMap::<String, tokio::task::JoinHandle<()>>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
@@ -277,6 +305,16 @@ impl Replica {
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
+                    if let Some(name) = crate::device_identity::decode(&msg.bytes) {
+                        if let (Ok(name), Some(local)) = (name, self.local_name)
+                            && self.paired().contains(&msg.peer)
+                            && let Ok(bytes) = crate::device_identity::encode(&local())
+                        {
+                            let _ = self.remember(&msg.peer, &name);
+                            let _ = msg.reply.send(bytes);
+                        }
+                        continue;
+                    }
                     if let Some(body) = msg.bytes.strip_prefix(SERVICE) {
                         if let Some(service) = self.service
                             && body.len() <= 1024
@@ -315,7 +353,26 @@ impl Replica {
                             if !paired.contains(id) { task.abort(); return false }
                             !task.is_finished()
                         });
+                        names.retain(|id, task| {
+                            if !paired.contains(id) { task.abort(); return false }
+                            !task.is_finished()
+                        });
                         for id in paired {
+                            if let Some(local) = self.local_name {
+                                names.entry(id.clone()).or_insert_with(|| {
+                                    let (replica, net, id) = (self.clone(), net.clone(), id.clone());
+                                    tokio::spawn(async move {
+                                        loop {
+                                            let result = crate::device_identity::exchange(&net, &id, &local()).await;
+                                            let delay = if let Ok(name) = result {
+                                                let _ = replica.remember(&id, &name);
+                                                30
+                                            } else { 5 };
+                                            tokio::time::sleep(Duration::from_secs(delay)).await
+                                        }
+                                    })
+                                });
+                            }
                             pulls.entry(id.clone()).or_insert_with(|| {
                                 let (net, lib) = (net.clone(), self.library.clone());
                                 let grant = self.dir.join("pair").join(&id);
@@ -347,7 +404,7 @@ impl Replica {
         if let Some(service) = self.service {
             *service.active.lock().unwrap() = None;
         }
-        for task in jobs.into_values().chain(pulls.into_values()) {
+        for task in jobs.into_values().chain(pulls.into_values()).chain(names.into_values()) {
             task.abort()
         }
         net.close().await;
@@ -445,7 +502,7 @@ mod tests {
             }).with_catalog(Catalog {
                 export: |_| Ok(vec![1]),
                 validate: |_| Ok(()),
-            }).with_service(service)
+            }).with_service(service).with_device_name(|| "Living room".into())
         };
         let a = make("a", &A);
         let b = make("b", &B);
@@ -457,13 +514,16 @@ mod tests {
             tokio::spawn(async move { replica.serve().await });
         }
         tokio::time::timeout(Duration::from_secs(30), async {
-            while a.confirmed_pairs().is_empty() || b.confirmed_pairs().is_empty() {
+            while a.confirmed_pairs().is_empty() || b.confirmed_pairs().is_empty()
+                || a.device_name(&bid).is_none() || b.device_name(&aid).is_none() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }).await?;
         assert_eq!(A.request(&a, &bid, b"read").await?, b"read");
         assert!(A.request(&a, &bid, &[0; 1025]).await.is_err());
+        assert_eq!(b.device_name(&aid).as_deref(), Some("Living room"));
         b.set(&aid, Access::Forget)?;
+        assert!(b.device_name(&aid).is_none());
         assert!(A.request(&a, &bid, b"read").await.is_err());
         Ok(())
     }
