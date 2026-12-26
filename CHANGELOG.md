@@ -1,0 +1,21 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-27
+
+Buddy now follows the active game’s branding and lets you manage games with a controller. Existing plugin API 1 packages remain compatible.
+
+### Added
+
+- Open the game menu by pressing both sticks. Navigate the picker with the D-pad or left stick and cycle focus with the shoulders. [#4](https://github.com/buddy-kit/buddy/pull/4)
+- Plugins can supply picker colors, a heading font and a window or Dock icon. [#1](https://github.com/buddy-kit/buddy/pull/1) and [#4](https://github.com/buddy-kit/buddy/pull/4)
+- Plugins can share a device identity while keeping sharing and editing permissions separate for each game. [#1](https://github.com/buddy-kit/buddy/pull/1)
+- Linux integrations can reuse the Vulkan overlay layer and rendering bridge. [#1](https://github.com/buddy-kit/buddy/pull/1)
+
+### Fixed
+
+- Report views recover from transient connection failures. [#2](https://github.com/buddy-kit/buddy/pull/2)
+
+[Unreleased]: https://github.com/buddy-kit/buddy/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/buddy-kit/buddy/compare/v0.1.2...v0.2.0

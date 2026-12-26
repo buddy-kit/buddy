@@ -10,9 +10,16 @@ All are sibling checkouts during development.
 - `buddy-kit/mod-dota`: Dota 2 collector, live/history UI, replay analysis, assets and Vulkan layer.
 - `buddy-kit/mod-ravenswatch`: original Ravenswatch implementation, recorder, analysis and viewer.
 
-## Migration status (developer preview)
+## Install Buddy
 
-The new **Buddy** executable builds independently, with no Dota or Ravenswatch library linked into it. It installs versioned packages in per-user storage after validating the exact platform/API, archive paths and SHA-256 from the trusted catalog. A local `--buddy-plugin-info` probe verifies identity/version/API before activation. A failed install does not replace the active version; prior versions remain available for rollback. A running plugin can continue using its old directory until it closes. Use **Open** to start the original standalone game UI. **Embed (preview)** launches a process and displays its actual egui paint output with input routed to that process. The frame transport is versioned, bounded, and contains values instead of Rust references or trait objects. This prototype does not yet support game-created native secondary viewports, OS-global shortcuts, full shared AI/connection/settings RPC, clipboard/IME or every window lifecycle action across that process boundary. Do not treat it as a production replacement for the existing combined client.
+Download [Buddy for Windows, Linux or macOS](https://github.com/buddy-kit/buddy/releases/latest).
+Choose the Windows setup executable, Linux x64 ZIP or Arch package, or the DMG for your Mac’s processor. Compare the downloaded file with the release’s `SHA256SUMS`.
+
+Open **Your games**, select **Refresh**, then install and open a game. Buddy reopens your last game on startup. Use the bottom game menu to switch games or return to **Plugin Manager**. Press both sticks together to open the menu with a controller. Use the D-pad to move, shoulders to cycle focus, the south button to select and east to go back. Text fields still require text input. See [controller and theme support](docs/plugin-ui.md#optional-game-picker-theme).
+
+## How Buddy loads games
+
+The new **Buddy** executable builds independently, with no Dota or Ravenswatch library linked into it. It installs versioned packages in per-user storage after validating the exact platform/API, archive paths and SHA-256 from the trusted catalog. A local `--buddy-plugin-info` probe verifies identity/version/API before activation. A failed install does not replace the active version; prior versions remain available for rollback. A running plugin can continue using its old directory until it closes. **Open** displays the game inside Buddy while the integration runs in its own process. Plugins can supply an icon and [picker theme](docs/plugin-ui.md). Plugin API 1 remains compatible. Games manage their own data and permissions. See [device sync](docs/plugin-sync.md) and [the Linux Vulkan layer](rust/vulkan-layer/README.md).
 
 `legacy-host/` preserves the previously working combined host as a separately buildable compatibility entry point against the two sibling source repositories, with existing game-specific screens and shared services. It is not used in the independent platform release. The report receiver/viewer under `rust/reports-server` and `rust/reports-web` retain the existing per-game renderers against sibling sources; their independent runtime adapters are a subsequent migration. Original repositories and existing user data are unchanged.
 
@@ -26,24 +33,24 @@ cargo check --manifest-path rust/reports-server/Cargo.toml --locked
 cargo check --manifest-path rust/reports-web/Cargo.toml --target wasm32-unknown-unknown --locked
 ```
 
-In the platform click **Plugins**, then **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; games with only RC versions remain visible with an explicit preview opt-in before installing. Existing v0.1.0 installs can continue using the legacy `/buddy/index.json` compatibility endpoint; newer Buddy migrates saved official aliases to the root automatically. Same-version local previews or missing files are marked Repair and replaced only after the official archive is verified, preserving old files. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
+In **Your games**, select **Refresh**. The official catalog defaults to `https://buddy-kit.github.io/index.json`; optionally configure a different trusted HTTPS catalog. Release previews are off by default; games with only RC versions remain visible with an explicit preview opt-in before installing. Existing v0.1.0 installs can continue using the legacy `/buddy/index.json` compatibility endpoint; newer Buddy migrates saved official aliases to the root automatically. Same-version local previews or missing files are marked Repair and replaced only after the official archive is verified, preserving old files. Local development packages and manifests may be tested in a temporary directory; the manager never needs root to install a plugin.
 
-## Release bootstrap
+## Releases
 
-Each new checkout has its own new Git history. Before the first public release review and commit staged source, then tag **Buddy** `v0.1.0` and publish that repository and tag first. Plugins use the reusable workflow at `buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-1` and checkout the separately pinned SDK version `v0.1.0`. Plugin versions increment independently. Once both source repos are present, publish their exact `v<VERSION>` tags when ready. Each game retains its own CI hooks and tests. The shared workflow standardizes native target matrix, archive/metadata, handshake checks and releases. An integer API version is deliberately separate from product version. Breaking wire changes increment the API; newer compatible plugin packages do not rebuild Buddy.
+Buddy uses Semantic Versioning. [0.2.0](CHANGELOG.md) is a minor release of the platform. Plugin releases, the plugin API and the reusable CI workflow have independent versions. See [release instructions](docs/Plugin-Releases.md#publishing-buddy) and [adding a game](docs/plugin-development.md).
 
-The Report Server workflow publishes `ghcr.io/buddy-kit/report-server` (native receiver plus WASM viewer) using the built-in GitHub token. The first Buddy push may precede the game tags: dispatch the report workflow once both game pins exist. Enable GitHub Pages (Actions source) in Buddy; the Pages job publishes the small product site and release-driven `index.json` from allowed organizations' repos (the default allowlist is `mod-dota` and `mod-ravenswatch`). The desktop always downloads from GitHub Releases. An optional parallel OpenArtifact backup job attempts to preserve tagged artifacts, but never changes the primary client URL and never blocks release publication. The separately scoped OIDC permissions must be configured using the new organization/repository IDs.
+The Report Server workflow publishes `ghcr.io/buddy-kit/report-server` (native receiver plus WASM viewer) using the built-in GitHub token. Enable GitHub Pages (Actions source) in Buddy; the Pages job publishes the small product site and release-driven `index.json` from allowed organizations' repos (the default allowlist is `mod-dota` and `mod-ravenswatch`). The desktop always downloads from GitHub Releases. An optional parallel OpenArtifact backup job attempts to preserve tagged artifacts, but never changes the primary client URL and never blocks release publication. The separately scoped OIDC permissions must be configured using the new organization/repository IDs.
 
 ## Next compatibility milestones
 
 1. Finish native overlay surface commands and input/viewport lifecycle across process boundary; use shared `overlay-wire` where applicable.
-2. Move remaining General/network/report/AI access ownership from the legacy combined host to an explicit hostâ†”plugin RPC, preserving existing authentication and per-game UI; retain legacy until both games pass real interactive tests.
+2. Move remaining General/network/report/AI access ownership from the legacy combined host to an explicit host-to-plugin RPC, preserving existing authentication and per-game UI; retain legacy until both games pass real interactive tests.
 3. Version report adapters/load game viewers independently; verify Dota and Ravenswatch server/browser behavior, including the same report at fixed viewport during timeline changes.
 4. Exercise fresh Windows/Linux/macOS installation, upgrade and rollback using actual CI-generated signed or checksum-verified public artifacts. Only after these checks make the new platform the default supported release.
 
-No release has been pushed or published by this migration.
 
-## Recording sync preview
+
+## Recording sync for plugin developers
 
 Native plugins can opt into a per-user private device registry with
 `Replica::new(legacy_dir, library).with_devices(DeviceStore::current()?)?`.
