@@ -62,7 +62,15 @@ def info(meta: dict) -> dict:
         require(isinstance(meta.get(key), str) and bool(meta[key].strip()), f"missing {key}")
         require(len(meta[key]) <= 4096, f"{key} too long")
     require(meta["homepage"].startswith("https://"), "homepage must use HTTPS")
-    return {key: meta[key] for key in INFO_KEYS}
+    result = {key: meta[key] for key in INFO_KEYS}
+    if "game_processes" in meta:
+        names = meta["game_processes"]
+        require(isinstance(names, list) and len(names) <= 16 and all(
+            isinstance(name, str) and 0 < len(name) <= 128 and
+            not any(c in name for c in "/\\:\x00") for name in names
+        ), "invalid game process name")
+        result["game_processes"] = names
+    return result
 
 
 def archive_name(meta: dict, target: str) -> str:

@@ -15,6 +15,7 @@ pub struct Review {
     pub frame_cursor: Option<Cursor>,
     pub formatted: Option<String>,
     pub failed_frame: bool,
+    pub(crate) frame_retry: crate::recovery::Retry,
     pub loading: Option<Cursor>,
     pub heroes: [Option<String>; 10],
     pub index: Option<dota_review::report::ReviewIndex>,
@@ -76,6 +77,7 @@ impl Review {
             formatted: None,
             loading: None,
             failed_frame: false,
+            frame_retry: Default::default(),
         })
     }
 
@@ -189,8 +191,20 @@ impl Review {
             .or_else(|| self.report.packet(cursor.packet_id).and_then(|p| p.clock))
     }
 
-    pub fn needs_frame(&self) -> bool {
-        !crate::plugins::full_view(&self.report.game_id) && self.frame_cursor != Some(self.cursor) && self.loading.is_none() && !self.failed_frame
+    pub fn needs_frame_at(&self, now: f64) -> bool {
+        !crate::plugins::full_view(&self.report.game_id)
+            && self.frame_cursor != Some(self.cursor) && self.loading.is_none()
+            && (!self.failed_frame || self.frame_retry.due(now))
+    }
+    #[cfg(test)]
+    pub fn needs_frame(&self) -> bool { self.needs_frame_at(0.) }
+    pub fn frame_failed(&mut self, now: f64, error: &str) {
+        self.failed_frame = true;
+        self.frame_retry.failed(now, error);
+    }
+    pub fn retry_frame_now(&mut self) {
+        self.failed_frame = false;
+        self.frame_retry.reset();
     }
 
     pub fn accept_frame(&mut self, cursor: Cursor, mut value: (Value, Vec<PeerObservation>)) {
@@ -201,6 +215,7 @@ impl Review {
                     .or_else(|| self.report.packet(cursor.packet_id).and_then(|p| p.clock));
                 dota_review::replay_tracks::apply_recent(&mut value.0, tracks, clock);
             }
+            self.retry_frame_now();
             self.frame = Some(value);
             self.frame_cursor = Some(cursor);
             self.formatted = None;
@@ -210,7 +225,7 @@ impl Review {
     pub fn set_cursor(&mut self, cursor: Cursor) {
         if self.cursor != cursor {
             // Keep the entire last complete dashboard visible until its replacement arrives.
-            self.failed_frame = false;
+            self.retry_frame_now();
         }
         self.cursor = cursor;
     }
@@ -292,6 +307,10 @@ mod tests {
         view.seek(120.);
         assert_eq!(view.displayed_cursor(), anchor);
         assert!(view.needs_frame());
+        view.frame_failed(10., "Network: Failed to fetch");
+        assert!(!view.needs_frame_at(10.5));
+        assert!(view.needs_frame_at(11.));
+        assert_eq!(view.displayed_cursor(), anchor);
         assert_eq!(view.frame.as_ref().unwrap().0["hero"], "weaver");
         view.accept_frame(anchor, (json!({"hero":"stale"}), vec![]));
         assert_eq!(view.frame.as_ref().unwrap().0["hero"], "weaver");

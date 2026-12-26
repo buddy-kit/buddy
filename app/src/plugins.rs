@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     time::Duration,
 };
 
@@ -15,6 +15,30 @@ pub const API: u32 = 1;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const MAX_CATALOG: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
+const INSTALL_RECEIPT: &str = ".buddy-install.json";
+pub const OFFICIAL_CATALOG: &str = "https://buddy-kit.github.io/index.json";
+
+/// Migrate only known historical official defaults; custom repositories remain
+/// untouched. The organization and project Pages sites are case-sensitive.
+pub fn normalize_catalog_url(value: &str, default: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return normalize_catalog_url(default, OFFICIAL_CATALOG);
+    }
+    const OLD_OFFICIAL: [&str; 3] = [
+        "https://buddy-kit.github.io/index.json",
+        "https://buddy-kit.github.io/buddy/index.json",
+        "https://dk2b-buddy.github.io/Buddy/index.json",
+    ];
+    if OLD_OFFICIAL
+        .iter()
+        .any(|old| trimmed.eq_ignore_ascii_case(old))
+    {
+        OFFICIAL_CATALOG.into()
+    } else {
+        trimmed.into()
+    }
+}
 
 pub fn target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -39,6 +63,8 @@ pub struct Manifest {
     pub author: String,
     #[serde(default)]
     pub homepage: String,
+    #[serde(default)]
+    pub game_processes: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Package {
@@ -115,12 +141,16 @@ fn http() -> Result<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(180))
         .build()?)
 }
-pub fn catalog(url: &str, include_rc: bool) -> Result<Vec<Release>> {
+pub fn catalog_all(url: &str) -> Result<Vec<Release>> {
     ensure!(
         reqwest::Url::parse(url)?.scheme() == "https",
         "catalog must use HTTPS"
     );
-    let mut res = http()?.get(url).send()?.error_for_status()?;
+    let mut res = http()?
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()?
+        .error_for_status()?;
     ensure!(
         res.url().scheme() == "https",
         "catalog redirected to insecure URL"
@@ -130,24 +160,56 @@ pub fn catalog(url: &str, include_rc: bool) -> Result<Vec<Release>> {
     ensure!(bytes.len() as u64 <= MAX_CATALOG, "catalog too large");
     let cat: Catalog = serde_json::from_slice(&bytes)?;
     ensure!(cat.schema == 1, "unsupported catalog schema");
-    let mut newest: BTreeMap<String, Release> = BTreeMap::new();
-    for r in cat.plugins {
+    compatible_releases(cat.plugins)
+}
+
+pub fn compatible_releases(releases: Vec<Release>) -> Result<Vec<Release>> {
+    let mut available = Vec::new();
+    for r in releases {
+        check_release(&r)?;
+        if r.api == API && r.packages.iter().any(|p| p.target == target()) {
+            available.push(r);
+        }
+    }
+    Ok(available)
+}
+#[cfg(test)]
+fn catalog(url: &str, include_rc: bool) -> Result<Vec<Release>> {
+    select_releases(catalog_all(url)?, include_rc)
+}
+pub fn select_releases(releases: Vec<Release>, include_rc: bool) -> Result<Vec<Release>> {
+    let mut stable: BTreeMap<String, Release> = BTreeMap::new();
+    let mut preview: BTreeMap<String, Release> = BTreeMap::new();
+    for r in releases {
         check_release(&r)?;
         let v = version(&r.version)?;
-        if r.api != API
-            || !r.packages.iter().any(|p| p.target == target())
-            || (!include_rc && (r.prerelease || !v.pre.is_empty()))
-        {
+        if r.api != API || !r.packages.iter().any(|p| p.target == target()) {
             continue;
         }
-        if newest
+        let map = if r.prerelease || !v.pre.is_empty() {
+            &mut preview
+        } else {
+            &mut stable
+        };
+        if map
             .get(&r.id)
             .is_none_or(|old| v > version(&old.version).expect("validated"))
         {
-            newest.insert(r.id.clone(), r);
+            map.insert(r.id.clone(), r);
         }
     }
-    Ok(newest.into_values().collect())
+    // A game with no stable release still appears as a clearly marked RC.
+    // Its Install button remains gated by the user's preview opt-in.
+    for (id, r) in preview {
+        if stable.get(&id).is_none_or(|old| {
+            include_rc
+                && version(&r.version).expect("validated")
+                    > version(&old.version).expect("validated")
+        }) {
+            stable.insert(id, r);
+        }
+    }
+    Ok(stable.into_values().collect())
 }
 
 #[derive(Clone, Debug)]
@@ -155,12 +217,46 @@ pub struct Installed {
     pub manifest: Manifest,
     pub dir: PathBuf,
 }
-impl Installed {
-    pub fn launch(&self) -> Result<Child> {
-        Ok(Command::new(self.dir.join(&self.manifest.entrypoint))
-            .current_dir(&self.dir)
-            .spawn()?)
+
+#[derive(Debug, Deserialize, Serialize)]
+struct InstallReceipt {
+    sha256: String,
+    files: Vec<String>,
+}
+
+pub fn installed_matches_release(installed: &Installed, release: &Release) -> bool {
+    installed.manifest.id == release.id
+        && installed.manifest.version == release.version
+        && release.api == API
+        && release
+            .packages
+            .iter()
+            .find(|package| package.target == target())
+            .is_some_and(|package| matches_package(installed, package))
+}
+
+fn matches_package(installed: &Installed, package: &Package) -> bool {
+    let Ok(file) = fs::File::open(installed.dir.join(INSTALL_RECEIPT)) else {
+        return false; // old preview/manual install, not verified from this release
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_CATALOG + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_CATALOG
+    {
+        return false;
     }
+    let Ok(receipt) = serde_json::from_slice::<InstallReceipt>(&bytes) else {
+        return false;
+    };
+    receipt.sha256.eq_ignore_ascii_case(&package.sha256)
+        && installed.manifest.entrypoint == package.entrypoint
+        && receipt.files.len() <= MAX_FILES
+        && receipt.files.iter().any(|path| path == "manifest.json")
+        && receipt.files.iter().any(|path| path == &package.entrypoint)
+        && receipt
+            .files
+            .iter()
+            .all(|path| safe_relative(path) && installed.dir.join(path).is_file())
 }
 fn validate_manifest(m: &Manifest, id: &str, v: &str) -> Result<()> {
     ensure!(
@@ -169,6 +265,13 @@ fn validate_manifest(m: &Manifest, id: &str, v: &str) -> Result<()> {
     );
     version(v)?;
     ensure!(safe_relative(&m.entrypoint), "invalid entrypoint");
+    ensure!(
+        m.game_processes.len() <= 16
+            && m.game_processes
+                .iter()
+                .all(|n| !n.is_empty() && n.len() <= 128 && !n.contains(['/', '\\', ':', '\0'])),
+        "invalid game process name"
+    );
     Ok(())
 }
 fn read_version(base: &Path, id: &str, v: &str) -> Result<Installed> {
@@ -224,14 +327,20 @@ pub fn activate(base: &Path, id: &str, v: &str) -> Result<()> {
     temp.persist(base.join(id).join("active"))?;
     Ok(())
 }
-fn unpack<R: Read + Seek>(source: R, into: &Path) -> Result<()> {
+fn unpack<R: Read + Seek>(source: R, into: &Path) -> Result<Vec<String>> {
     let mut archive = zip::ZipArchive::new(source)?;
     ensure!(archive.len() <= MAX_FILES, "too many package entries");
     let mut total = 0u64;
+    let mut paths = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
         let name = file.name().trim_end_matches('/');
         ensure!(safe_relative(name), "unsafe archive path");
+        ensure!(
+            !name.eq_ignore_ascii_case(INSTALL_RECEIPT),
+            "reserved install receipt path"
+        );
+        let name = name.to_owned();
         let path = into.join(file.enclosed_name().context("unsafe archive entry")?);
         if let Some(mode) = file.unix_mode() {
             ensure!(mode & 0o170000 != 0o120000, "symlink not permitted");
@@ -251,6 +360,7 @@ fn unpack<R: Read + Seek>(source: R, into: &Path) -> Result<()> {
             .create_new(true)
             .write(true)
             .open(&path)?;
+        paths.push(name);
         let expected = file.size();
         let n = std::io::copy(&mut file.by_ref().take(expected + 1), &mut output)?;
         ensure!(n == expected, "bad archive length");
@@ -262,36 +372,76 @@ fn unpack<R: Read + Seek>(source: R, into: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(paths)
 }
 fn handshake(in_dir: &Path, m: &Manifest) -> Result<()> {
-    let mut cmd = Command::new(in_dir.join(&m.entrypoint));
-    cmd.arg("--buddy-plugin-info").current_dir(in_dir);
-    // Avoid hanging the manager on an invalid plugin. Only checksum-verified artifacts from the chosen trusted catalog are launched.
+    let executable = in_dir.join(&m.entrypoint);
+    let executable = fs::canonicalize(&executable)
+        .with_context(|| format!("locate extracted executable {}", executable.display()))?;
+    let cwd = fs::canonicalize(in_dir).context("resolve plugin working directory")?;
+    let mut cmd = Command::new(&executable);
+    cmd.arg("--buddy-plugin-info").current_dir(cwd);
+    // Checksum-verified package from the chosen catalog only. Drain bounded pipes
+    // concurrently so a chatty/failed loader cannot deadlock the handshake.
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start plugin handshake executable {}", executable.display()))?;
+    let output = child.stdout.take().context("missing plugin stdout")?;
+    let errors = child.stderr.take().context("missing plugin stderr")?;
+    let drain = |pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.take(64 * 1024 + 1).read_to_end(&mut buf)?;
+            Ok::<_, std::io::Error>(buf)
+        })
+    };
+    let output = drain(Box::new(output));
+    let errors = drain(Box::new(errors));
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "plugin handshake failed");
-            break;
+            break Some(status);
         }
         if start.elapsed() > Duration::from_secs(8) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("plugin handshake timed out");
+            break None;
         }
         std::thread::sleep(Duration::from_millis(25));
+    };
+    // Do not join indefinitely if an unrelated child inherited these handles.
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !(output.is_finished() && errors.is_finished())
+        && std::time::Instant::now() < drain_deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let mut buf = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("missing plugin stdout")?
-        .take(64 * 1024)
-        .read_to_end(&mut buf)?;
+    ensure!(
+        output.is_finished() && errors.is_finished(),
+        "plugin handshake output did not close"
+    );
+    let buf = output
+        .join()
+        .map_err(|_| anyhow::anyhow!("plugin stdout reader stopped"))??;
+    let stderr = errors
+        .join()
+        .map_err(|_| anyhow::anyhow!("plugin stderr reader stopped"))??;
+    let status = status.context("plugin handshake timed out")?;
+    if !status.success() {
+        let diagnostic: String = String::from_utf8_lossy(&stderr)
+            .trim()
+            .chars()
+            .take(400)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if diagnostic.is_empty() {
+            bail!("plugin handshake failed ({status})");
+        }
+        bail!("plugin handshake failed ({status}): {diagnostic}");
+    }
+    ensure!(buf.len() <= 64 * 1024, "plugin handshake output too large");
     let info: Info = serde_json::from_slice(&buf).context("invalid plugin handshake")?;
     ensure!(
         info.id == m.id && info.api == m.api && info.version == m.version,
@@ -299,6 +449,7 @@ fn handshake(in_dir: &Path, m: &Manifest) -> Result<()> {
     );
     Ok(())
 }
+
 pub fn install(base: &Path, r: &Release) -> Result<Installed> {
     check_release(r)?;
     ensure!(r.api == API, "incompatible plugin API");
@@ -308,32 +459,49 @@ pub fn install(base: &Path, r: &Release) -> Result<Installed> {
         .find(|p| p.target == target())
         .context("no package for this platform")?;
     if let Ok(old) = read_version(base, &r.id, &r.version) {
-        activate(base, &r.id, &r.version)?;
-        return Ok(old);
+        if matches_package(&old, p) {
+            activate(base, &r.id, &r.version).context("activate verified cached package")?;
+            return Ok(old);
+        }
+        // Same-version preview/manual or incomplete package: fetch and verify
+        // the release again, preserving the old files until replacement succeeds.
     }
     let plugin_dir = base.join(&r.id);
-    fs::create_dir_all(&plugin_dir)?;
-    let mut work = tempfile::NamedTempFile::new_in(&plugin_dir)?;
-    let mut res = http()?.get(&p.url).send()?.error_for_status()?;
+    fs::create_dir_all(&plugin_dir).context("create plugin install directory")?;
+    let mut work =
+        tempfile::NamedTempFile::new_in(&plugin_dir).context("create temporary download file")?;
+    let mut res = http()?
+        .get(&p.url)
+        .send()
+        .context("download plugin archive")?
+        .error_for_status()
+        .context("plugin archive HTTP status")?;
     ensure!(res.url().scheme() == "https", "insecure redirect");
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut total = 0;
     loop {
-        let n = res.read(&mut buf)?;
+        let n = res
+            .read(&mut buf)
+            .context("read plugin download response")?;
         if n == 0 {
             break;
         }
         total += n as u64;
         ensure!(total <= MAX_PACKAGE, "package too large");
         h.update(&buf[..n]);
-        work.write_all(&buf[..n])?;
+        work.write_all(&buf[..n])
+            .context("write temporary plugin archive")?;
     }
     ensure!(
         format!("{:x}", h.finalize()).eq_ignore_ascii_case(&p.sha256),
         "package checksum mismatch"
     );
+    work.as_file()
+        .sync_all()
+        .context("flush verified plugin archive")?;
     install_verified_archive(base, r, p, work.path())
+        .with_context(|| format!("install plugin {} {}", r.id, r.version))
 }
 
 fn install_verified_archive(
@@ -345,29 +513,272 @@ fn install_verified_archive(
     // The caller has already checked the SHA-256 of these exact bytes.
     let plugin_dir = base.join(&r.id);
     fs::create_dir_all(&plugin_dir)?;
-    let stage = tempfile::tempdir_in(&plugin_dir)?;
-    unpack(fs::File::open(archive)?, stage.path())?;
-    let m: Manifest = serde_json::from_slice(&fs::read(stage.path().join("manifest.json"))?)?;
+    let stage = tempfile::tempdir_in(&plugin_dir).context("create plugin staging directory")?;
+    let files = unpack(
+        fs::File::open(archive).context("open downloaded archive")?,
+        stage.path(),
+    )
+    .context("extract plugin archive")?;
+    let m: Manifest = serde_json::from_slice(
+        &fs::read(stage.path().join("manifest.json")).context("read extracted manifest.json")?,
+    )
+    .context("parse extracted manifest.json")?;
     validate_manifest(&m, &r.id, &r.version)?;
     ensure!(m.entrypoint == p.entrypoint, "package entrypoint mismatch");
     ensure!(
         stage.path().join(&m.entrypoint).is_file(),
         "missing plugin binary"
     );
-    handshake(stage.path(), &m)?;
+    handshake(stage.path(), &m).context("verify plugin executable")?;
+    let receipt = InstallReceipt {
+        sha256: p.sha256.clone(),
+        files,
+    };
+    let mut receipt_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(stage.path().join(INSTALL_RECEIPT))
+        .context("write verified install receipt")?;
+    receipt_file.write_all(&serde_json::to_vec(&receipt)?)?;
+    receipt_file.sync_all()?;
+    drop(receipt_file);
     let dest = plugin_dir.join(&r.version);
-    ensure!(
-        !dest.exists(),
-        "version directory already exists; old files preserved"
-    );
-    fs::rename(stage.path(), &dest)?;
-    activate(base, &r.id, &r.version)?;
-    read_version(base, &r.id, &r.version)
+    // Two managers may have fetched the same release concurrently. Reuse only
+    // the exact, intact package, never a preview sharing its version string.
+    if let Ok(other) = read_version(base, &r.id, &r.version) {
+        if matches_package(&other, p) {
+            activate(base, &r.id, &r.version)?;
+            return Ok(other);
+        }
+    }
+    let previous = if dest.exists() {
+        let backup = tempfile::Builder::new()
+            .prefix(".replaced-")
+            .tempdir_in(&plugin_dir)
+            .context("create previous-package backup")?;
+        let backup_path = backup.path().join("previous");
+        fs::rename(&dest, &backup_path)
+            .context("preserve old same-version files; close the running plugin and retry")?;
+        // Keep the earlier version files even after a successful repair.
+        let _ = backup.keep();
+        Some(backup_path)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(stage.path(), &dest) {
+        if let Some(old) = previous.as_ref() {
+            fs::rename(old, &dest).with_context(|| {
+                format!(
+                    "replacement failed ({error}); old files remain at {}",
+                    old.display()
+                )
+            })?;
+        }
+        return Err(error).context("move verified plugin into version directory");
+    }
+    activate(base, &r.id, &r.version).context("activate installed plugin version")?;
+    read_version(base, &r.id, &r.version).context("read installed plugin version")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Uses only the public organization catalog and a newly-created temp dir.
+    /// Run manually; the normal offline suite never downloads or runs releases.
+    #[test]
+    #[ignore = "downloads and probes the public Windows/Linux/macOS release packages"]
+    fn published_catalog_installs_both_plugins() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("plugins");
+        let releases = catalog(OFFICIAL_CATALOG, true).expect("load canonical catalog");
+        for id in ["dota2", "ravenswatch"] {
+            let release = releases
+                .iter()
+                .find(|release| release.id == id)
+                .expect("published plugin listing");
+            let package = release
+                .packages
+                .iter()
+                .find(|package| package.target == target())
+                .unwrap();
+            // Reproduce the real earlier preview layout: same version metadata,
+            // executable present, but not sourced from the release archive.
+            let old = base.join(id).join(&release.version);
+            fs::create_dir_all(&old).unwrap();
+            let manifest = Manifest {
+                id: id.into(),
+                name: release.name.clone(),
+                version: release.version.clone(),
+                api: API,
+                target: target().into(),
+                entrypoint: package.entrypoint.clone(),
+                description: "Local preview".into(),
+                author: String::new(),
+                homepage: String::new(),
+                game_processes: Vec::new(),
+            };
+            fs::write(
+                old.join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            fs::create_dir_all(old.join(&package.entrypoint).parent().unwrap()).unwrap();
+            fs::write(old.join(&package.entrypoint), b"old preview executable").unwrap();
+            fs::write(old.join("preview-note.txt"), b"preserve local preview").unwrap();
+            activate(&base, id, &release.version).unwrap();
+            let local = read_version(&base, id, &release.version).unwrap();
+            assert!(!installed_matches_release(&local, release));
+            eprintln!(
+                "Repairing {id} {} {} from the live catalog",
+                release.version,
+                target()
+            );
+            let got = install(&base, release).unwrap_or_else(|error| panic!("{id}: {error:#}"));
+            assert_eq!(got.manifest.id, id);
+            assert!(installed_matches_release(&got, release));
+            assert!(
+                fs::read_dir(base.join(id)).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .join("previous/preview-note.txt")
+                        .is_file()
+                }),
+                "old preview files were not preserved"
+            );
+            let repeat = install(&base, release).unwrap();
+            assert_eq!(repeat.dir, got.dir);
+            assert!(installed_matches_release(&repeat, release));
+            assert!(
+                fs::metadata(repeat.dir.join(&package.entrypoint))
+                    .unwrap()
+                    .len()
+                    > 1_000_000
+            );
+        }
+        assert_eq!(installed(&base).len(), 2);
+    }
+
+    #[test]
+    fn rc_only_game_is_discoverable_without_replacing_stable_release() {
+        fn release(id: &str, version: &str, prerelease: bool) -> Release {
+            Release {
+                id: id.into(),
+                name: id.into(),
+                version: version.into(),
+                api: API,
+                description: String::new(),
+                author: String::new(),
+                homepage: String::new(),
+                prerelease,
+                packages: vec![Package {
+                    target: target().into(),
+                    url: "https://example.invalid/plugin.zip".into(),
+                    sha256: "a".repeat(64),
+                    entrypoint: "game".into(),
+                }],
+            }
+        }
+        let entries = vec![
+            release("dota2", "0.1.2-rc2", true),
+            release("ravenswatch", "0.4.1", false),
+            release("ravenswatch", "0.5.0-rc1", true),
+        ];
+        let stable = select_releases(entries.clone(), false).unwrap();
+        assert_eq!(
+            stable
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            ["0.1.2-rc2", "0.4.1"]
+        );
+        let preview = select_releases(entries, true).unwrap();
+        assert_eq!(
+            preview
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            ["0.1.2-rc2", "0.5.0-rc1"]
+        );
+    }
+
+    #[test]
+    fn official_defaults_migrate_but_custom_catalogs_are_preserved() {
+        for old in [
+            "",
+            " https://buddy-kit.github.io/Buddy/index.json ",
+            "https://buddy-kit.github.io/buddy/index.json",
+            "https://dk2b-buddy.github.io/Buddy/index.json",
+        ] {
+            assert_eq!(
+                normalize_catalog_url(old, OFFICIAL_CATALOG),
+                OFFICIAL_CATALOG
+            );
+        }
+        assert_eq!(
+            normalize_catalog_url("https://example.invalid/plugins.json", OFFICIAL_CATALOG),
+            "https://example.invalid/plugins.json"
+        );
+        assert_eq!(
+            normalize_catalog_url("", "https://example.invalid/index.json"),
+            "https://example.invalid/index.json"
+        );
+    }
+
+    #[test]
+    fn receipt_requires_provenance_and_complete_package() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = Manifest {
+            id: "dota2".into(),
+            name: "Dota".into(),
+            version: "1.0.0".into(),
+            api: API,
+            target: target().into(),
+            entrypoint: "game".into(),
+            description: String::new(),
+            author: String::new(),
+            homepage: String::new(),
+            game_processes: Vec::new(),
+        };
+        let installed = Installed {
+            manifest,
+            dir: root.path().to_owned(),
+        };
+        let p = Package {
+            target: target().into(),
+            url: "https://example.invalid/plugin.zip".into(),
+            sha256: "a".repeat(64),
+            entrypoint: "game".into(),
+        };
+        fs::write(root.path().join("game"), b"demo").unwrap();
+        fs::write(root.path().join("manifest.json"), b"{}").unwrap();
+        assert!(!matches_package(&installed, &p));
+        let receipt = InstallReceipt {
+            sha256: p.sha256.clone(),
+            files: vec![
+                "manifest.json".into(),
+                "game".into(),
+                "companion.dll".into(),
+            ],
+        };
+        fs::write(
+            root.path().join(INSTALL_RECEIPT),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !matches_package(&installed, &p),
+            "missing companion must trigger repair"
+        );
+        fs::write(root.path().join("companion.dll"), b"present").unwrap();
+        assert!(matches_package(&installed, &p));
+        let changed = Package {
+            sha256: "b".repeat(64),
+            ..p
+        };
+        assert!(!matches_package(&installed, &changed));
+    }
+
     #[test]
     fn rejects_traversal_and_invalid_ids() {
         for p in ["../escape", "a/../../b", "C:/a", "/a", "a\\b", "a//b"] {
@@ -394,6 +805,7 @@ mod tests {
                 description: String::new(),
                 author: String::new(),
                 homepage: String::new(),
+                game_processes: Vec::new(),
             };
             fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
         }
@@ -428,7 +840,11 @@ mod tests {
             };
             let expected = std::env::var(format!("{env}_VERSION")).ok();
             let ver = expected.as_deref().unwrap_or(ver);
-            let entry = if cfg!(windows) { entry } else { entry.trim_end_matches(".exe") };
+            let entry = if cfg!(windows) {
+                entry
+            } else {
+                entry.trim_end_matches(".exe")
+            };
             let m = Manifest {
                 id: id.into(),
                 name: name.into(),
@@ -439,6 +855,7 @@ mod tests {
                 description: String::new(),
                 author: String::new(),
                 homepage: String::new(),
+                game_processes: Vec::new(),
             };
             let path = t.path().join(format!("{id}.zip"));
             let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());

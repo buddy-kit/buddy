@@ -144,3 +144,13 @@ filenames, and reconstructs the selected run with the original headless
 Ravenswatch indexer in an isolated temporary library. The resulting portable
 run uses the existing browser viewer. Dota-specific AI tools are not exposed
 for Ravenswatch reports.
+
+### Browser recovery smoke
+
+Build the web bundle locally with the matching wasm-bindgen version, then run
+`node rust/reports-web/recovery_smoke.mjs target/recovery-web` (when built into that directory).
+The test uses only an in-memory synthetic report and a loopback HTTP server. It
+forces three consecutive packet request failures, verifies that the last
+complete snapshot remains visible, and observes automatic recovery without a
+page reload at desktop and mobile viewport sizes. API mutations such as delete
+and analyst requests are never automatically retried.

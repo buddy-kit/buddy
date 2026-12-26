@@ -1,41 +1,115 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod embedded;
 mod identity;
+mod game_watch;
 mod plugins;
+
 use eframe::egui;
-use std::{collections::BTreeMap, path::PathBuf, process::Child, sync::mpsc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 const DEFAULT_CATALOG: &str = match option_env!("BUDDY_CATALOG_URL") {
     Some(v) => v,
-    None => "https://buddy-kit.github.io/index.json",
+    None => plugins::OFFICIAL_CATALOG,
 };
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(233, 190, 129);
+
+fn default_catalog() -> String {
+    DEFAULT_CATALOG.into()
+}
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Preferences {
+    #[serde(default = "default_catalog")]
     catalog: String,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    autostart: BTreeSet<String>,
     #[serde(default)]
     scale_step: i8,
     #[serde(default)]
     last_game: Option<String>,
 }
-enum Done {
-    Catalog(anyhow::Result<Vec<plugins::Release>>),
-    Install(anyhow::Result<plugins::Installed>),
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            catalog: default_catalog(),
+            prerelease: false,
+            autostart: BTreeSet::new(),
+            scale_step: 0,
+            last_game: None,
+        }
+    }
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CatalogCache {
+    source: String,
+    releases: Vec<plugins::Release>,
+}
+fn load_cache(root: &Path, source: &str) -> Vec<plugins::Release> {
+    let path = root.join("catalog-cache.json");
+    let result = (|| -> anyhow::Result<Vec<plugins::Release>> {
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() <= 8 * 1024 * 1024,
+            "catalog cache too large"
+        );
+        let cache: CatalogCache = serde_json::from_slice(&std::fs::read(path)?)?;
+        anyhow::ensure!(cache.source == source, "catalog source changed");
+        plugins::compatible_releases(cache.releases)
+    })();
+    result.unwrap_or_default()
+}
+fn atomic_json(path: &Path, data: &impl serde::Serialize) -> anyhow::Result<()> {
+    let dir = path.parent().expect("local data directory");
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&serde_json::to_vec_pretty(data)?)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+enum Done {
+    Catalog(String, anyhow::Result<Vec<plugins::Release>>),
+    Install(anyhow::Result<plugins::Installed>),
+    Processes(std::io::Result<BTreeSet<String>>),
+}
+enum CardAction {
+    Open(plugins::Installed),
+    Install(plugins::Release),
+    Activate(plugins::Installed),
+    Autostart(String, bool),
+}
+
 struct App {
     root: PathBuf,
     prefs: Preferences,
     available: Vec<plugins::Release>,
-    running: BTreeMap<String, Child>,
+    installed: Vec<plugins::Installed>,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
     busy: bool,
     message: String,
-    multiple: bool,
-    manager: bool,
+    initialized: bool,
+    catalog_state: &'static str,
+    catalog_source: String,
+    catalog_draft: String,
+    settings: bool,
     preview: Option<embedded::Preview>,
     initial: Option<plugins::Installed>,
+    manager: bool,
+    multiple: bool,
+    scan_pending: bool,
+    scan_status: Option<String>,
+    next_scan: Instant,
+    active_games: BTreeSet<String>,
 }
 fn gamescope() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
@@ -55,58 +129,72 @@ fn viewer_scale(size: egui::Vec2, fit: [f32; 2], native: f32, gaming: bool) -> f
 
 impl App {
     fn new(root: PathBuf) -> Self {
-        let prefs = std::fs::read(root.join("manager.json"))
+        let mut prefs = std::fs::read(root.join("manager.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Preferences>(&b).ok())
-            .unwrap_or_else(|| Preferences {
-                catalog: DEFAULT_CATALOG.into(),
-                prerelease: false,
-                scale_step: 0,
-                last_game: None,
-            });
+            .unwrap_or_default();
+        prefs.catalog = plugins::normalize_catalog_url(&prefs.catalog, DEFAULT_CATALOG);
+        let available = load_cache(&root, &prefs.catalog);
+        let catalog_state = if available.is_empty() {
+            "Not synced yet"
+        } else {
+            "Cached"
+        };
+        let catalog_source = prefs.catalog.clone();
+        let catalog_draft = prefs.catalog.clone();
+        let installed = plugins::installed(&root.join("plugins"));
         let (tx, rx) = mpsc::channel();
         Self {
             root,
             prefs,
-            available: Vec::new(),
-            running: BTreeMap::new(),
+            available,
+            installed,
             tx,
             rx,
             busy: false,
             message: String::new(),
-            multiple: false,
-            manager: true,
+            initialized: false,
+            catalog_state,
+            catalog_source,
+            catalog_draft,
+            settings: false,
             preview: None,
             initial: None,
+            manager: true,
+            multiple: false,
+            scan_pending: false,
+            scan_status: None,
+            next_scan: Instant::now(),
+            active_games: BTreeSet::new(),
         }
     }
     fn plugin_dir(&self) -> PathBuf {
         self.root.join("plugins")
     }
-    fn save(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.root)?;
-        std::fs::write(
-            self.root.join("manager.json"),
-            serde_json::to_vec_pretty(&self.prefs)?,
-        )?;
-        Ok(())
+    fn save(&mut self) {
+        if let Err(e) = atomic_json(&self.root.join("manager.json"), &self.prefs) {
+            self.message = format!("Could not save preferences: {e}");
+        }
     }
     fn refresh(&mut self, ctx: &egui::Context) {
-        if self.busy {
+        if self.busy || self.prefs.catalog.trim().is_empty() {
             return;
         }
-        if let Err(e) = self.save() {
-            self.message = e.to_string();
-            return;
+        self.prefs.catalog = plugins::normalize_catalog_url(&self.prefs.catalog, DEFAULT_CATALOG);
+        self.catalog_draft = self.prefs.catalog.clone();
+        if self.catalog_source != self.prefs.catalog {
+            self.available = load_cache(&self.root, &self.prefs.catalog);
+            self.catalog_source = self.prefs.catalog.clone();
         }
+        self.save();
         self.busy = true;
-        self.message = "Checking plugin releases…".into();
+        self.catalog_state = "Refreshing";
         let tx = self.tx.clone();
         let url = self.prefs.catalog.clone();
-        let rc = self.prefs.prerelease;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Done::Catalog(plugins::catalog(&url, rc)));
+            let result = plugins::catalog_all(&url);
+            let _ = tx.send(Done::Catalog(url, result));
             ctx.request_repaint();
         });
     }
@@ -115,7 +203,7 @@ impl App {
             return;
         }
         self.busy = true;
-        self.message = format!("Downloading {} {}…", release.name, release.version);
+        self.message = format!("Installing {} {}…", release.name, release.version);
         let tx = self.tx.clone();
         let dir = self.plugin_dir();
         let ctx = ctx.clone();
@@ -124,11 +212,11 @@ impl App {
             ctx.request_repaint();
         });
     }
-    fn embed(&mut self, ctx: &egui::Context, p: &plugins::Installed) {
+    fn open(&mut self, p: &plugins::Installed, ctx: &egui::Context) {
         if !self
             .preview
             .as_ref()
-            .is_some_and(|v| v.id == p.manifest.id && !v.failed)
+            .is_some_and(|v| v.id == p.manifest.id && v.version == p.manifest.version && !v.failed)
         {
             match embedded::Preview::spawn(p, ctx) {
                 Ok(view) => self.preview = Some(view),
@@ -139,87 +227,554 @@ impl App {
             }
         }
         self.manager = false;
+        self.message = format!("Opened {}", p.manifest.name);
         self.prefs.last_game = Some(p.manifest.id.clone());
-        if let Err(e) = self.save() {
-            self.message = e.to_string();
-        }
+        self.save();
         identity::apply(ctx, Some(p));
         ctx.request_repaint();
     }
-    fn launch(&mut self, p: &plugins::Installed) {
-        if self.running.contains_key(&p.manifest.id) {
-            self.message = "Plugin is already running.".into();
+    fn watch(&mut self, ctx: &egui::Context) {
+        if !self.installed.iter().any(|p| {
+            self.prefs.autostart.contains(&p.manifest.id) && !game_watch::names(p).is_empty()
+        }) {
+            self.active_games.clear();
+            self.scan_status = None;
             return;
         }
-        match p.launch() {
-            Ok(child) => {
-                self.running.insert(p.manifest.id.clone(), child);
-                self.message = format!("Opened {}", p.manifest.name);
+        if !self.scan_pending && Instant::now() >= self.next_scan {
+            self.scan_pending = true;
+            self.next_scan = Instant::now() + SCAN_INTERVAL;
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Done::Processes(game_watch::scan()));
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(SCAN_INTERVAL);
+    }
+    fn receive(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.rx.try_recv() {
+            match done {
+                Done::Catalog(url, result) => {
+                    self.busy = false;
+                    if url != self.prefs.catalog {
+                        continue;
+                    }
+                    match result {
+                        Ok(releases) => {
+                            self.catalog_state = "Up to date";
+                            self.message = String::new();
+                            self.available = releases;
+                            let cache = CatalogCache {
+                                source: url,
+                                releases: self.available.clone(),
+                            };
+                            if let Err(e) =
+                                atomic_json(&self.root.join("catalog-cache.json"), &cache)
+                            {
+                                self.message = format!("Could not cache catalog: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            self.catalog_state = if self.available.is_empty() {
+                                "Offline"
+                            } else {
+                                "Cached / Offline"
+                            };
+                            self.message = format!("Catalog unavailable: {e:#}");
+                        }
+                    }
+                }
+                Done::Install(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(p) => {
+                            self.installed = plugins::installed(&self.plugin_dir());
+                            self.multiple = self.installed.len() > 1;
+                            self.message =
+                                format!("{} {} installed", p.manifest.name, p.manifest.version);
+                        }
+                        Err(e) => self.message = format!("Install failed: {e:#}"),
+                    }
+                }
+                Done::Processes(result) => {
+                    self.scan_pending = false;
+                    match result {
+                        Ok(processes) => {
+                            self.scan_status = None;
+                            let now = game_watch::active(
+                                &self.installed,
+                                &self.prefs.autostart,
+                                &processes,
+                            );
+                            if let Some(id) = game_watch::newly_active(&mut self.active_games, now)
+                            {
+                                if let Some(p) =
+                                    self.installed.iter().find(|p| p.manifest.id == id).cloned()
+                                {
+                                    self.open(&p, ctx);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.scan_status = Some(format!("Game detection unavailable: {e}"))
+                        }
+                    }
+                }
             }
-            Err(e) => self.message = format!("Could not open {}: {e:#}", p.manifest.name),
+        }
+    }
+    fn apply(&mut self, action: CardAction, ctx: &egui::Context) {
+        match action {
+            CardAction::Open(p) => self.open(&p, ctx),
+            CardAction::Install(r) => self.install(ctx, r),
+            CardAction::Activate(p) => {
+                match plugins::activate(&self.plugin_dir(), &p.manifest.id, &p.manifest.version) {
+                    Ok(()) => {
+                        self.installed = plugins::installed(&self.plugin_dir());
+                        self.message =
+                            format!("Selected {} {}", p.manifest.name, p.manifest.version);
+                    }
+                    Err(e) => self.message = e.to_string(),
+                }
+            }
+            CardAction::Autostart(id, enabled) => {
+                self.active_games.remove(&id);
+                if enabled {
+                    self.prefs.autostart.insert(id);
+                } else {
+                    self.prefs.autostart.remove(&id);
+                }
+                self.save();
+                self.next_scan = Instant::now();
+            }
+        }
+    }
+    fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.group(|ui| {
+            ui.label("Catalog source");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.catalog_draft).desired_width(f32::INFINITY),
+            );
+            if ui
+                .checkbox(&mut self.prefs.prerelease, "Prefer preview (RC) updates")
+                .changed()
+            {
+                self.save();
+            }
+            ui.add_space(4.);
+            if ui
+                .add_enabled(
+                    !self.busy && !self.catalog_draft.trim().is_empty(),
+                    egui::Button::new("Save & refresh"),
+                )
+                .clicked()
+            {
+                self.prefs.catalog = self.catalog_draft.trim().to_owned();
+                self.refresh(ctx);
+            }
+        });
+    }
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.y = 9.;
+        ui.horizontal(|ui| {
+            ui.heading(egui::RichText::new("Your games").size(28.));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
+                    .clicked()
+                {
+                    self.refresh(ctx);
+                }
+                if self.busy {
+                    ui.spinner();
+                }
+                ui.weak(self.catalog_state);
+            });
+        });
+        ui.weak("Install a game integration, open it in Buddy, or enable Auto-start.");
+        if self.settings {
+            self.settings_panel(ui, ctx);
+        }
+        let releases = plugins::select_releases(self.available.clone(), self.prefs.prerelease)
+            .unwrap_or_default();
+        let installed = self.installed.clone();
+        let available: Vec<_> = releases
+            .iter()
+            .filter(|r| !installed.iter().any(|p| p.manifest.id == r.id))
+            .cloned()
+            .collect();
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Installed");
+                    ui.weak(installed.len().to_string());
+                });
+                if installed.is_empty() {
+                    ui.weak("Install your first game from the catalog below.");
+                }
+                let columns = if ui.available_width() >= 700. { 2 } else { 1 };
+                for row in installed.chunks(columns) {
+                    ui.columns(columns, |cols| {
+                        for (col, p) in cols.iter_mut().zip(row) {
+                            let release = releases.iter().find(|r| r.id == p.manifest.id);
+                            installed_card(
+                                col,
+                                p,
+                                release,
+                                self.busy,
+                                self.prefs.prerelease,
+                                self.preview.as_ref().is_some_and(|v| {
+                                    v.id == p.manifest.id && v.version == p.manifest.version
+                                }),
+                                self.prefs.autostart.contains(&p.manifest.id),
+                                self.active_games.contains(&p.manifest.id),
+                                &self.plugin_dir(),
+                                &mut action,
+                            );
+                        }
+                    });
+                }
+                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    ui.heading("Available games");
+                    ui.weak(available.len().to_string());
+                });
+                if available.is_empty() {
+                    ui.weak(if self.available.is_empty() {
+                        "Catalog will appear after the first successful refresh."
+                    } else {
+                        "All compatible games are installed."
+                    });
+                }
+                for row in available.chunks(columns) {
+                    ui.columns(columns, |cols| {
+                        for (col, r) in cols.iter_mut().zip(row) {
+                            available_card(col, r, self.busy, self.prefs.prerelease, &mut action);
+                        }
+                    });
+                }
+            });
+        if let Some(action) = action {
+            self.apply(action, ctx);
         }
     }
 }
+fn preview_release(r: &plugins::Release) -> bool {
+    r.prerelease || semver::Version::parse(&r.version).is_ok_and(|v| !v.pre.is_empty())
+}
+// Tiny, distinctive painted integration marks, not font glyphs which
+// depend on the selected plugin's custom font atlas.
+fn game_icon(ctx: &egui::Context, id: &str) -> egui::TextureHandle {
+    let key = egui::Id::new(("buddy-game-mark", id));
+    if let Some(icon) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return icon;
+    }
+    let mut pixels = Vec::with_capacity(24 * 24);
+    for y in 0i32..24 {
+        for x in 0i32..24 {
+            let pixel = match id {
+                "dota2" => {
+                    let slash = (x - y).abs() < 3 && x > 3 && x < 20;
+                    let dot = (x > 14 && y > 3 && y < 9) || (x < 10 && y > 14 && y < 21);
+                    if x < 2 || y < 2 || x > 21 || y > 21 || slash || dot {
+                        egui::Color32::TRANSPARENT
+                    } else {
+                        egui::Color32::from_rgb(218, 85, 68)
+                    }
+                }
+                "ravenswatch" => {
+                    let dx = (x - 11).abs();
+                    let wing = dx > 3 && dx < 11 && (y - (17 - dx)).abs() < 2;
+                    let diamond = dx + (y - 14).abs() <= 5 && dx + (y - 14).abs() >= 3;
+                    if wing || diamond {
+                        egui::Color32::from_rgb(235, 187, 103)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    }
+                }
+                _ => {
+                    if (x - 11).pow(2) + (y - 11).pow(2) < 75 {
+                        ACCENT
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    }
+                }
+            };
+            pixels.push(pixel);
+        }
+    }
+    let icon = ctx.load_texture(
+        format!("buddy-mark-{id}"),
+        egui::ColorImage::new([24, 24], pixels),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(key, icon.clone()));
+    icon
+}
+fn game_button<'a>(icon: &'a egui::TextureHandle, name: &str) -> egui::Button<'a> {
+    egui::Button::image_and_text(
+        egui::Image::from_texture((icon.id(), egui::vec2(16., 16.))),
+        name.to_owned(),
+    )
+}
+fn card_heading(ui: &mut egui::Ui, id: &str, name: &str, version: &str, status: &str) {
+    ui.horizontal(|ui| {
+        let icon = game_icon(ui.ctx(), id);
+        ui.add(egui::Image::from_texture((icon.id(), egui::vec2(38., 38.))));
+        ui.vertical(|ui| {
+            ui.strong(egui::RichText::new(name).size(18.));
+            ui.horizontal(|ui| {
+                ui.weak(format!("v{version}"));
+                ui.colored_label(ACCENT, status);
+            });
+        });
+    });
+}
+fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(ui.visuals().widgets.noninteractive.bg_fill)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(10)
+        .inner_margin(12)
+}
+fn installed_card(
+    ui: &mut egui::Ui,
+    p: &plugins::Installed,
+    release: Option<&plugins::Release>,
+    busy: bool,
+    previews: bool,
+    active_view: bool,
+    mut enabled: bool,
+    running: bool,
+    dir: &Path,
+    action: &mut Option<CardAction>,
+) {
+    let width = ui.available_width();
+    card_frame(ui).show(ui, |ui| {
+        ui.set_min_width((width - 26.).max(80.));
+        ui.set_min_height(126.);
+        card_heading(
+            ui,
+            &p.manifest.id,
+            &p.manifest.name,
+            &p.manifest.version,
+            if running {
+                "Game detected"
+            } else {
+                "Installed"
+            },
+        );
+        ui.label(&p.manifest.description);
+        ui.add_space(5.);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_sized([92., 30.], egui::Button::new("Open"))
+                .clicked()
+            {
+                *action = Some(CardAction::Open(p.clone()));
+            }
+            if let Some(r) = release.filter(|r| {
+                let new = semver::Version::parse(&r.version);
+                let old = semver::Version::parse(&p.manifest.version);
+                matches!((new,old),(Ok(n),Ok(o)) if n>o || (n==o && !plugins::installed_matches_release(p,r)))
+            }) {
+                if ui
+                    .add_enabled(
+                        !busy && (previews || !preview_release(r)) && !(active_view && r.version == p.manifest.version),
+                        egui::Button::new(if preview_release(r) && !previews {
+                            "Enable previews"
+                        } else if r.version == p.manifest.version {
+                            "Repair"
+                        } else if preview_release(r) {
+                            "Update preview"
+                        } else {
+                            "Update"
+                        }),
+                    )
+                    .clicked()
+                {
+                    *action = Some(CardAction::Install(r.clone()));
+                }
+            }
+            if let Ok(versions) = plugins::versions(dir, &p.manifest.id) {
+                if versions.len() > 1 {
+                    ui.menu_button("Versions", |ui| {
+                        for v in versions {
+                            if ui
+                                .add_enabled(
+                                    !busy && v.manifest.version != p.manifest.version,
+                                    egui::Button::new(&v.manifest.version),
+                                )
+                                .clicked()
+                            {
+                                *action = Some(CardAction::Activate(v));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+            if ui
+                .add_enabled(
+                    !game_watch::names(p).is_empty(),
+                    egui::Checkbox::new(&mut enabled, "Auto-start"),
+                )
+                .on_hover_text(if game_watch::names(p).is_empty() {
+                    "This integration has not declared its game executable."
+                } else {
+                    "Open inside Buddy when this game starts."
+                })
+                .changed()
+            {
+                *action = Some(CardAction::Autostart(p.manifest.id.clone(), enabled));
+            }
+        });
+    });
+}
+fn available_card(
+    ui: &mut egui::Ui,
+    r: &plugins::Release,
+    busy: bool,
+    previews: bool,
+    action: &mut Option<CardAction>,
+) {
+    let width = ui.available_width();
+    card_frame(ui).show(ui, |ui| {
+        ui.set_min_width((width - 26.).max(80.));
+        ui.set_min_height(126.);
+        let preview = preview_release(r);
+        card_heading(
+            ui,
+            &r.id,
+            &r.name,
+            &r.version,
+            if preview { "Preview" } else { "Available" },
+        );
+        ui.label(&r.description);
+        ui.add_space(5.);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !busy && (previews || !preview),
+                    egui::Button::new(if preview && !previews {
+                        "Enable previews"
+                    } else if preview {
+                        "Install preview"
+                    } else {
+                        "Install"
+                    }),
+                )
+                .clicked()
+            {
+                *action = Some(CardAction::Install(r.clone()));
+            }
+            if !r.author.is_empty() {
+                ui.weak(&r.author);
+            }
+            if r.homepage.starts_with("https://") {
+                ui.hyperlink_to("Project", &r.homepage);
+            }
+        });
+    });
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if !self.initialized {
+            self.initialized = true;
+            self.refresh(ctx);
+        }
         if let Some(plugin) = self.initial.take() {
-            self.embed(ctx, &plugin);
+            self.open(&plugin, ctx);
         }
-        while let Ok(done) = self.rx.try_recv() {
-            self.busy = false;
-            match done {
-                Done::Catalog(Ok(v)) => {
-                    self.message = format!("{} compatible games", v.len());
-                    self.available = v;
-                }
-                Done::Install(Ok(p)) => {
-                    self.message = format!(
-                        "{} {} installed. {}",
-                        p.manifest.name,
-                        p.manifest.version,
-                        if self.running.contains_key(&p.manifest.id) {
-                            "Close its current window to use the update."
-                        } else {
-                            "Ready to open."
-                        }
-                    )
-                }
-                Done::Catalog(Err(e)) | Done::Install(Err(e)) => self.message = format!("{e:#}"),
-            }
-        }
-        self.running
-            .retain(|_, child| child.try_wait().ok().flatten().is_none());
-        if !self.running.is_empty() {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
+        self.receive(ctx);
+        self.watch(ctx);
         let general = buddy_plugin_api::General {
             scale_step: self.prefs.scale_step,
             prerelease: self.prefs.prerelease,
         };
-        let fit = self.preview.as_ref().and_then(|v| v.fit);
-        if let Some([w, h]) = fit {
-            let size = ctx.content_rect().size() * ctx.zoom_factor();
-            let scale = viewer_scale(
-                size,
-                [w, h],
-                ctx.native_pixels_per_point().unwrap_or(1.),
-                gamescope(),
-            );
-            let scale = (scale * general.percent() as f32 / 100.)
-                .min(size.x / w)
-                .min(size.y / h)
-                .max(0.25);
-            if (scale - ctx.zoom_factor()).abs() > 0.001 {
-                ctx.set_zoom_factor(scale);
-            }
-        }
         if !self.manager
             && let Some(view) = &mut self.preview
         {
+            // One compact switcher in the independently reserved footer.
+            // Never paint a second Games row over a plugin's own header.
+            let mut switch = None;
+            let mut manage = false;
+            let popup_was_open = egui::Popup::is_any_open(ctx);
+            egui::TopBottomPanel::bottom("embedded-platform-status")
+                .exact_height(20.)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak("Buddy");
+                        let icon = game_icon(ctx, &view.id);
+                        let select = ui.add(game_button(&icon, &view.name));
+                        egui::Popup::menu(&select).show(|ui| {
+                            ui.set_min_width(158.);
+                            for game in &self.installed {
+                                let icon = game_icon(ctx, &game.manifest.id);
+                                if ui
+                                    .add(
+                                        game_button(&icon, &game.manifest.name)
+                                            .selected(game.manifest.id == view.id),
+                                    )
+                                    .clicked()
+                                {
+                                    switch = Some(game.clone());
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Plugin Manager").clicked() {
+                                manage = true;
+                                ui.close();
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.weak(format!(
+                                "v{} · API {}",
+                                env!("CARGO_PKG_VERSION"),
+                                plugins::API
+                            ));
+                        });
+                    });
+                });
+            let popup_active =
+                popup_was_open || egui::Popup::is_any_open(ctx) || switch.is_some() || manage;
+            if let Some([w, h]) = view.fit {
+                let size = ctx.available_rect().size() * ctx.zoom_factor();
+                let scale = viewer_scale(
+                    size,
+                    [w, h],
+                    ctx.native_pixels_per_point().unwrap_or(1.),
+                    gamescope(),
+                );
+                let scale = (scale * general.percent() as f32 / 100.)
+                    .min(size.x / w)
+                    .min(size.y / h)
+                    .max(0.25);
+                if (scale - ctx.zoom_factor()).abs() > 0.001 && switch.is_none() && !manage {
+                    ctx.set_zoom_factor(scale);
+                    // Do not send an intermediate undersized viewport to a
+                    // game with its own legacy fit logic. Eguis new scale is
+                    // applied on the next frame.
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(19, 18, 24)))
-                .show(ctx, |ui| view.draw(ui, self.multiple, general));
+                .show(ctx, |ui| {
+                    view.draw(ui, self.multiple, general, !popup_active)
+                });
             let change = view.change.take();
+            if manage {
+                self.manager = true;
+                ctx.request_repaint();
+            }
             if view.failed {
                 self.message = format!(
                     "{} stopped responding. Reopen it or choose another version.",
@@ -241,177 +796,78 @@ impl eframe::App for App {
             {
                 self.prefs.scale_step = new.scale_step.clamp(-2, 4);
                 self.prefs.prerelease = new.prerelease;
-                if let Err(e) = App::save(self) {
-                    self.message = e.to_string();
-                }
+                self.save();
                 ctx.request_repaint();
+            }
+            if let Some(game) = switch {
+                self.open(&game, ctx);
             }
             return;
         }
-        let installed = plugins::installed(&self.plugin_dir());
-        self.multiple = installed.len() > 1;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(view) = &self.preview {
-                if ui.button(format!("‹ Back to {}", view.name)).clicked()
-                    || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                {
-                    self.manager = false;
-                    ctx.request_repaint();
+        if (ctx.zoom_factor() - 1.).abs() > 0.001 {
+            ctx.set_zoom_factor(1.);
+        }
+        self.multiple = self.installed.len() > 1;
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(egui::RichText::new("Buddy").color(ACCENT));
+                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                if let Some(view) = &self.preview {
+                    if ui.button(format!("‹ Back to {}", view.name)).clicked()
+                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        self.manager = false;
+                        ctx.request_repaint();
+                    }
                 }
-            }
-            ui.heading("Games");
-            if installed.is_empty() {
-                ui.weak("Install a game integration from Plugins. No games are built into Buddy.");
-            }
-            for p in &installed {
-                ui.horizontal(|ui| {
-                    ui.strong(&p.manifest.name);
-                    ui.weak(&p.manifest.version);
-                    let active = self.running.contains_key(&p.manifest.id);
-                    if ui
-                        .add_enabled(
-                            !active,
-                            egui::Button::new(if active { "Running" } else { "Open" }),
-                        )
-                        .clicked()
-                    {
-                        self.embed(ctx, p);
-                    }
-                    if !active
-                        && !self.preview.as_ref().is_some_and(|v| v.id == p.manifest.id)
-                        && ui.button("Open separately").clicked()
-                    {
-                        self.launch(p);
-                    }
-                    if let Ok(vs) = plugins::versions(&self.plugin_dir(), &p.manifest.id) {
-                        ui.menu_button("Versions ▾", |ui| {
-                            for v in vs {
-                                let current = v.manifest.version == p.manifest.version;
-                                if ui
-                                    .add_enabled(!current, egui::Button::new(&v.manifest.version))
-                                    .clicked()
-                                {
-                                    match plugins::activate(
-                                        &self.plugin_dir(),
-                                        &v.manifest.id,
-                                        &v.manifest.version,
-                                    ) {
-                                        Ok(()) => {
-                                            self.message = format!(
-                                                "Selected {} {}",
-                                                v.manifest.name, v.manifest.version
-                                            )
-                                        }
-                                        Err(e) => self.message = e.to_string(),
-                                    };
-                                    ui.close();
-                                }
-                            }
-                        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(self.settings, "Settings").clicked() {
+                        self.settings = !self.settings;
                     }
                 });
-            }
-            if self.manager {
-                ui.separator();
-                ui.heading("Plugin manager");
-                ui.horizontal(|ui| {
-                    ui.label("Catalog");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.prefs.catalog)
-                            .hint_text("https://organization.github.io/index.json")
-                            .desired_width((ui.available_width() - 100.).max(60.)),
-                    );
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.prefs.catalog.trim().is_empty(),
-                            egui::Button::new("Refresh"),
-                        )
-                        .clicked()
-                    {
-                        self.refresh(ctx);
-                    }
-                });
-                ui.checkbox(&mut self.prefs.prerelease, "Include preview releases (RC)");
-                ui.add_space(8.);
-                let mut action = None;
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for release in &self.available {
-                        let old = installed.iter().find(|p| p.manifest.id == release.id);
-                        let current = old.is_some_and(|p| p.manifest.version == release.version);
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(&release.name);
-                                ui.weak(&release.version);
-                                if release.prerelease {
-                                    ui.colored_label(egui::Color32::YELLOW, "RC");
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !current && !self.busy,
-                                                egui::Button::new(if current {
-                                                    "Installed"
-                                                } else if old.is_some() {
-                                                    "Update"
-                                                } else {
-                                                    "Install"
-                                                }),
-                                            )
-                                            .clicked()
-                                        {
-                                            action = Some(release.clone());
-                                        }
-                                    },
-                                );
-                            });
-                            if !release.description.is_empty() {
-                                ui.label(&release.description);
-                            }
-                            if !release.author.is_empty() {
-                                ui.weak(&release.author);
-                            }
-                            if release.homepage.starts_with("https://") {
-                                ui.hyperlink_to("Project", &release.homepage);
-                            }
-                        });
-                    }
-                });
-                if let Some(action) = action {
-                    self.install(ctx, action);
-                }
-            }
+            });
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if self.busy {
                     ui.spinner();
                 }
-                ui.label(&self.message);
+                ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak(format!(
-                        "Plugin API {} · {}",
+                        "Plugin API {} • {}",
                         plugins::API,
                         plugins::target()
                     ));
                 });
             });
         });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.home(ui, ctx);
+        });
     }
 }
+
 fn main() -> eframe::Result<()> {
-    let root = directories::ProjectDirs::from("io", "Buddy", "Buddy")
-        .expect("local data directory")
-        .data_local_dir()
-        .join("platform-v1");
+    let root = std::env::var_os("BUDDY_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            directories::ProjectDirs::from("io", "Buddy", "Buddy")
+                .expect("local data directory")
+                .data_local_dir()
+                .join("platform-v1")
+        });
     let mut app = App::new(root);
-    let installed = plugins::installed(&app.plugin_dir());
+    let installed = app.installed.clone();
     app.multiple = installed.len() > 1;
-    let initial = choose(&installed, app.prefs.last_game.as_deref(), |p| {
-        &p.manifest.id
-    })
-    .cloned();
+    let initial = (!std::env::args().any(|a| a == "--manager"))
+        .then(|| {
+            choose(&installed, app.prefs.last_game.as_deref(), |p| {
+                &p.manifest.id
+            })
+            .cloned()
+        })
+        .flatten();
     let window = initial.as_ref().and_then(embedded::window);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -456,4 +912,163 @@ fn gamescope_uses_framebuffer_size_once() {
         assert!((deck * dpi - 1280. / 1200.).abs() < 0.001);
         assert_eq!(viewer_scale(egui::vec2(1260., 864.), fit, dpi, false), 1.);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_preferences_and_auto_start_are_compatible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefs: Preferences = serde_json::from_str(
+            r#"{"catalog":"https://example.com/index.json","prerelease":false}"#,
+        )
+        .unwrap();
+        assert!(prefs.autostart.is_empty());
+        let mut prefs = prefs;
+        prefs.autostart.insert("dota2".into());
+        atomic_json(&tmp.path().join("manager.json"), &prefs).unwrap();
+        let saved: Preferences =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("manager.json")).unwrap())
+                .unwrap();
+        assert!(saved.autostart.contains("dota2"));
+    }
+    fn release(id: &str, version: &str, preview: bool) -> plugins::Release {
+        plugins::Release {
+            id: id.into(),
+            name: id.into(),
+            version: version.into(),
+            api: plugins::API,
+            description: "A game integration with a short description.".into(),
+            author: "Buddy".into(),
+            homepage: "https://example.com".into(),
+            prerelease: preview,
+            packages: vec![plugins::Package {
+                target: plugins::target().into(),
+                url: "https://example.com/game.zip".into(),
+                sha256: "a".repeat(64),
+                entrypoint: "plugin.exe".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn catalog_cache_and_preview_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let releases = vec![
+            release("dota2", "0.1.2-rc2", true),
+            release("ravenswatch", "0.4.1", false),
+            release("ravenswatch", "0.5.0-rc1", true),
+        ];
+        let snapshot = CatalogCache {
+            source: DEFAULT_CATALOG.into(),
+            releases,
+        };
+        atomic_json(&tmp.path().join("catalog-cache.json"), &snapshot).unwrap();
+        let cached = load_cache(tmp.path(), DEFAULT_CATALOG);
+        assert_eq!(cached.len(), 3);
+        assert!(load_cache(tmp.path(), "https://other.invalid/catalog.json").is_empty());
+        let stable = plugins::select_releases(cached.clone(), false).unwrap();
+        assert_eq!(
+            stable.iter().find(|r| r.id == "dota2").unwrap().version,
+            "0.1.2-rc2"
+        );
+        assert_eq!(
+            stable
+                .iter()
+                .find(|r| r.id == "ravenswatch")
+                .unwrap()
+                .version,
+            "0.4.1"
+        );
+        assert_eq!(
+            plugins::select_releases(cached.clone(), true)
+                .unwrap()
+                .iter()
+                .find(|r| r.id == "ravenswatch")
+                .unwrap()
+                .version,
+            "0.5.0-rc1"
+        );
+    }
+
+    #[test]
+    fn home_renders_cards_at_both_window_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf());
+        app.available = vec![
+            release("dota2", "0.1.2-rc2", true),
+            release("ravenswatch", "0.4.1", false),
+        ];
+        app.installed.push(plugins::Installed {
+            dir: tmp.path().to_path_buf(),
+            manifest: plugins::Manifest {
+                id: "dota2".into(),
+                name: "Dota 2".into(),
+                version: "0.1.2-rc2".into(),
+                api: plugins::API,
+                target: plugins::target().into(),
+                entrypoint: "dk2b.exe".into(),
+                description: "Game recorder and replay analytics".into(),
+                author: "Buddy".into(),
+                homepage: "https://example.com".into(),
+                game_processes: vec![],
+            },
+        });
+        for size in [[520., 360.], [850., 550.]] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.home(ui, ctx));
+            });
+            assert!(!output.shapes.is_empty());
+        }
+        let processes = BTreeSet::from(["dota2.exe".to_owned()]);
+        assert!(game_watch::active(&app.installed, &BTreeSet::new(), &processes).is_empty());
+        assert_eq!(
+            game_watch::active(
+                &app.installed,
+                &BTreeSet::from(["dota2".to_owned()]),
+                &processes
+            ),
+            BTreeSet::from(["dota2".to_owned()])
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "downloads real official packages into an explicitly provided, new preview profile"]
+fn prepare_live_preview_profile() {
+    let root =
+        PathBuf::from(std::env::var_os("BUDDY_TEST_NEW_PROFILE").expect("set new preview path"));
+    assert!(
+        root.is_absolute() && !root.exists(),
+        "preview path must be new"
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    let releases =
+        plugins::select_releases(plugins::catalog_all(DEFAULT_CATALOG).unwrap(), true).unwrap();
+    for id in ["dota2", "ravenswatch"] {
+        let r = releases.iter().find(|r| r.id == id).unwrap();
+        let p = plugins::install(&root.join("plugins"), r).unwrap();
+        assert!(plugins::installed_matches_release(&p, r));
+        println!("Verified {} {}", p.manifest.name, p.manifest.version);
+    }
+    let prefs = Preferences {
+        prerelease: true,
+        ..Default::default()
+    };
+    atomic_json(&root.join("manager.json"), &prefs).unwrap();
+    atomic_json(
+        &root.join("catalog-cache.json"),
+        &CatalogCache {
+            source: DEFAULT_CATALOG.into(),
+            releases,
+        },
+    )
+    .unwrap();
 }

@@ -48,6 +48,7 @@ pub struct Preview {
 
     pub name: String,
     pub id: String,
+    pub version: String,
     tx: mpsc::Sender<Request>,
     rx: mpsc::Receiver<Result<(WindowFrame, Option<General>), String>>,
     pending: bool,
@@ -67,7 +68,13 @@ impl Preview {
         let config = window(plugin);
         let native = config.is_some();
         let shared = config.as_ref().is_some_and(|w| w.shared_settings);
-        let mut child = Command::new(plugin.dir.join(&plugin.manifest.entrypoint))
+        let mut command = Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command
             .arg("--buddy-plugin-ui")
             .current_dir(&plugin.dir)
             .stdin(Stdio::piped())
@@ -135,7 +142,13 @@ impl Preview {
             native,
             shared,
             change: None,
-            fit: config.and_then(|w| w.fit),
+            // Published API-1 Ravenswatch predates buddy-window.json. Its
+            // standalone view fits itself below 760x520; a host sending an
+            // undersized fixed RawInput causes that zoom to oscillate.
+            // Fit the host first and allow a two-point rounding margin.
+            fit: config.and_then(|w| w.fit).or_else(|| {
+                (!native && plugin.manifest.id == "ravenswatch").then_some([762., 522.])
+            }),
             games: false,
             failed: false,
             closing: false,
@@ -145,6 +158,7 @@ impl Preview {
             last: None,
             name: plugin.manifest.name.clone(),
             id: plugin.manifest.id.clone(),
+            version: plugin.manifest.version.clone(),
             tx,
             rx,
             pending: false,
@@ -155,7 +169,13 @@ impl Preview {
             pointer_down: false,
         })
     }
-    pub fn draw(&mut self, ui: &mut egui::Ui, multiple: bool, general: General) {
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        multiple: bool,
+        general: General,
+        input_enabled: bool,
+    ) {
         if self.native && !self.approved && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -247,7 +267,19 @@ impl Preview {
         let raw = ui.ctx().input(|i| i.raw.clone());
         let offset = rect.min.to_vec2();
         let hovered = response.hovered();
-        for event in raw.events {
+        if !input_enabled {
+            if self.pointer_down {
+                self.events.push(Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: raw.modifiers,
+                });
+            }
+            self.pointer_down = false;
+            self.events.push(Event::PointerGone);
+        }
+        for event in raw.events.into_iter().filter(|_| input_enabled) {
             match event {
                 Event::PointerMoved(pos) => {
                     if rect.contains(pos) || self.pointer_down {
