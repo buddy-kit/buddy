@@ -73,3 +73,7 @@ For the host installation test set `BUDDY_TEST_RAVEN_EXE` to an absolute native
 binary path and `BUDDY_TEST_RAVEN_EXE_VERSION` to the expected plugin version.
 Run `cargo test --locked -p buddy --bins`. The test packages the binary, verifies
 the handshake, installs into temporary storage and checks discovery.
+
+### Desktop plugin artwork
+
+Packages can include a square `buddy-icon.png` next to `buddy-window.json` (up to 1024 × 1024 and 2 MiB). The host uses the active plugin's name for **Buddy · Game** and retains its icon in settings and game management. Missing or invalid icons restore the platform default. macOS updates the running Dock tile only. Other desktops may use launcher artwork instead of the native window icon. Background sync runs inside the existing viewer or game worker without opening a second window.
