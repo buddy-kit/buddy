@@ -40,7 +40,32 @@ fn ids(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+// Hold the existing grant across the pull. A late reply cannot recreate a
+// forgotten grant or confirm a subsequent pairing with the same device.
+fn pending_grant(path: &Path) -> Option<fs::File> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() != 0 {
+        return None;
+    }
+    fs::File::options().write(true).open(path).ok()
+}
+
+fn confirm_grant(grant: Option<fs::File>) {
+    use std::io::Write;
+    if let Some(mut file) = grant {
+        let _ = file.write_all(b"1");
+    }
+}
+
 impl Replica {
+    /// Peers that returned a validated catalog during this pairing.
+    pub fn confirmed_pairs(&self) -> BTreeSet<String> {
+        let dir = self.dir.join("pair");
+        self.paired().into_iter()
+            .filter(|id| dir.join(id).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 1))
+            .collect()
+    }
+
     pub fn new(dir: PathBuf, library: Library) -> Self {
         Self {
             dir,
@@ -131,11 +156,15 @@ impl Replica {
             let net = net.clone();
             let lib = self.library.clone();
             let catalog = self.catalog.filter(|_| self.paired().contains(&peer));
+            let grant = self.dir.join("pair").join(&peer);
             jobs.spawn(async move {
                 let live = recordings::pull_live(&net, &peer, &lib).await;
                 let archives = recordings::pull(&net, &peer, &lib).await;
                 let details = if let Some(c)=catalog {
-                    catalog::pull(&net,&peer,&lib,c).await
+                    let pending = pending_grant(&grant);
+                    let result = catalog::pull(&net,&peer,&lib,c).await;
+                    if result.is_ok() { confirm_grant(pending); }
+                    result
                 } else {Ok(())};
                 (peer,live,archives,details)
             });
@@ -230,10 +259,12 @@ impl Replica {
                         for id in paired {
                             pulls.entry(id.clone()).or_insert_with(|| {
                                 let (net, lib) = (net.clone(), self.library.clone());
+                                let grant = self.dir.join("pair").join(&id);
                                 tokio::spawn(async move {
                                     loop {
+                                        let pending = pending_grant(&grant);
                                         let result = catalog::pull(&net, &id, &lib, c).await;
-                                        let delay = if result.is_ok() { 30 } else { 5 };
+                                        let delay = if result.is_ok() { confirm_grant(pending); 30 } else { 5 };
                                         tokio::time::sleep(Duration::from_secs(delay)).await
                                     }
                                 })
@@ -312,7 +343,17 @@ mod tests {
                 && r.followed().contains(&peer)
                 && r.paired().contains(&peer)
         );
+        let grant = r.dir.join("pair").join(&peer);
+        assert!(r.confirmed_pairs().is_empty());
+        confirm_grant(pending_grant(&grant));
+        assert!(r.confirmed_pairs().contains(&peer));
         r.set(&peer, Access::Forget)?;
+        assert!(!r.configured());
+        r.set(&peer, Access::Pair)?;
+        assert!(r.confirmed_pairs().is_empty());
+        let late = pending_grant(&grant);
+        r.set(&peer, Access::Forget)?;
+        confirm_grant(late);
         assert!(!r.configured());
         Ok(())
     }
