@@ -101,21 +101,27 @@ impl ServerStatus {
 pub enum Event {
     Status(Result<ServerStatus, String>),
     List(u64, Result<Vec<Entry>, String>),
-    Detail(String, Result<Box<Report>, String>),
-    Frame(String, Cursor, Result<Frame, String>),
-    Chat(String, Result<Vec<Message>, String>),
-    Sent(String, Result<(), String>),
-    Icon(String, Option<egui::ColorImage>),
+    Detail(u64, String, Result<Box<Report>, String>),
+    Frame(u64, String, Cursor, Result<Frame, String>),
+    Chat(u64, String, Result<Vec<Message>, String>),
+    Sent(u64, String, Result<(), String>),
+    Icon(String, Result<egui::ColorImage, String>),
     Terrain(Option<egui::ColorImage>),
-    ReviewIndex(String, Result<serde_json::Value, String>),
-    Reference(String, Result<HashMap<String, serde_json::Value>, String>),
+    ReviewIndex(u64, String, Result<serde_json::Value, String>),
+    Reference(u64, String, Result<HashMap<String, serde_json::Value>, String>),
     Defaults(Result<AnalystSettings, String>),
     Deleted(Vec<String>, Result<(), String>),
 }
 pub type Inbox = Rc<RefCell<Vec<Event>>>;
 
+enum IconState {
+    Loading,
+    Ready(TextureHandle),
+    Missing,
+    RetryAt(f64),
+}
 pub struct Icons {
-    entries: HashMap<String, Option<TextureHandle>>,
+    entries: Rc<RefCell<HashMap<String, IconState>>>,
     pub inbox: Inbox,
     pub catalog: Rc<crate::entities::Catalog>,
     pub terrain: Option<TextureHandle>,
@@ -126,7 +132,7 @@ pub struct Icons {
 impl Default for Icons {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: Default::default(),
             inbox: Default::default(),
             terrain: None,
             terrain_requested: false,
@@ -138,12 +144,24 @@ impl Default for Icons {
 }
 impl Icons {
     pub fn get(&mut self, ctx: &Context, kind: &str, key: &str) -> Option<TextureHandle> {
+        if !crate::assets::valid(kind, key) { return None; }
         let path = format!("{kind}/{key}");
-        if crate::assets::valid(kind, key) && !self.entries.contains_key(&path) {
-            self.entries.insert(path.clone(), None);
+        let mut entries = self.entries.borrow_mut();
+        let now = ctx.input(|i| i.time);
+        match entries.get(&path) {
+            Some(IconState::Ready(texture)) => return Some(texture.clone()),
+            Some(IconState::Loading | IconState::Missing) => return None,
+            Some(IconState::RetryAt(at)) if now < *at => return None,
+            _ => {}
+        }
+        // ReviewCatalog clones the cache handle, not the pending entries.
+        // Cap ancillary downloads so frame/list requests are never starved.
+        if entries.values().filter(|v| matches!(v, IconState::Loading)).count() < 6 {
+            entries.insert(path, IconState::Loading);
+            drop(entries);
             net::icon(ctx, &self.inbox, kind, key);
         }
-        self.entries.get(&path).and_then(Clone::clone)
+        None
     }
     pub fn draw(
         &mut self,
@@ -155,18 +173,9 @@ impl Icons {
         label: &str,
     ) {
         self.inbox = inbox.clone();
-        let valid = !key.is_empty()
-            && key.len() <= 120
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        let path = format!("{kind}/{key}");
-        if valid && !self.entries.contains_key(&path) {
-            self.entries.insert(path.clone(), None);
-            net::icon(ui.ctx(), inbox, kind, key);
-        }
+        let texture = self.get(ui.ctx(), kind, key);
         let (r, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-        if let Some(Some(tex)) = self.entries.get(&path) {
+        if let Some(tex) = texture {
             ui.painter().image(
                 tex.id(),
                 r,
@@ -230,9 +239,15 @@ pub struct Reports {
     list_generation: u64,
     next_list_poll: f64,
     selected: String,
+    view_generation: u64,
     last_hash: String,
     detail: Option<Review>,
     detail_loading: bool,
+    detail_retry: crate::recovery::Retry,
+    index_loading: bool,
+    index_retry: crate::recovery::Retry,
+    reference_loading: bool,
+    reference_retry: crate::recovery::Retry,
     draft: String,
     chat: Vec<Message>,
     chat_loading: bool,
@@ -307,9 +322,15 @@ impl Reports {
             list_generation: 0,
             next_list_poll: 0.,
             selected: String::new(),
+            view_generation: 0,
             last_hash: String::new(),
             detail: None,
             detail_loading: false,
+            detail_retry: Default::default(),
+            index_loading: false,
+            index_retry: Default::default(),
+            reference_loading: false,
+            reference_retry: Default::default(),
             draft: String::new(),
             chat: vec![],
             chat_loading: false,
@@ -381,9 +402,15 @@ impl Reports {
         if let Some(d) = web_sys::window().and_then(|w| w.document()) {
             d.set_title(self.lang.text("dk2b · Reports"));
         }
+        self.view_generation = self.view_generation.wrapping_add(1);
         self.selected = id.clone();
         self.detail = None;
         self.detail_error = None;
+        self.detail_retry.reset();
+        self.index_loading = false;
+        self.index_retry.reset();
+        self.reference_loading = false;
+        self.reference_retry.reset();
         self.chat.clear();
         self.chat_loading = false;
         self.chat_reload = false;
@@ -402,28 +429,48 @@ impl Reports {
         // A deep link may point to a newly accepted archive. Wait for the first
         // listing rather than requesting data that the worker has not produced.
         if self.detail_loading && self.list_initialized {
-            let reference_id = id.clone();
-            net::get(
-                ctx,
-                &self.inbox,
-                format!("/api/reference?report={id}"),
-                move |r| Event::Reference(reference_id, r),
-            );
-            net::get(ctx, &self.inbox, format!("/api/reports/{id}"), move |r| {
-                Event::Detail(id, r)
-            });
+            self.load_reference(ctx);
+            self.load_detail(ctx);
         }
+    }
+
+    fn load_detail(&mut self, ctx: &Context) {
+        if self.selected.is_empty() || self.entries.iter().any(|e| e.id == self.selected && !e.ready()) { return; }
+        self.detail_loading = true;
+        self.detail_retry.started();
+        let id = self.selected.clone();
+        let generation = self.view_generation;
+        net::get(ctx, &self.inbox, format!("/api/reports/{id}"), move |r| Event::Detail(generation, id, r));
+    }
+
+    fn load_reference(&mut self, ctx: &Context) {
+        if self.selected.is_empty() || self.reference_loading { return; }
+        self.reference_loading = true;
+        self.reference_retry.started();
+        let id = self.selected.clone();
+        let generation = self.view_generation;
+        net::get(ctx, &self.inbox, format!("/api/reference?report={id}"), move |r| Event::Reference(generation, id, r));
+    }
+
+    fn load_index(&mut self, ctx: &Context) {
+        if self.selected.is_empty() || self.index_loading || self.detail.is_none() { return; }
+        self.index_loading = true;
+        self.index_retry.started();
+        let id = self.selected.clone();
+        let generation = self.view_generation;
+        net::get(ctx, &self.inbox, format!("/api/reports/{id}/review"), move |r| Event::ReviewIndex(generation, id, r));
     }
 
     fn load_chat(&mut self, ctx: &Context) {
         if !self.chat_loading {
             self.chat_loading = true;
             let id = self.selected.clone();
+        let generation = self.view_generation;
             net::get(
                 ctx,
                 &self.inbox,
                 format!("/api/reports/{id}/chat"),
-                move |r| Event::Chat(id, r),
+                move |r| Event::Chat(generation, id, r),
             );
         }
     }
@@ -456,16 +503,22 @@ impl Reports {
                         Err(e) => self.list_error = Some(e),
                     }
                 }
-                Event::Reference(id, result)
-                    if id == self.selected
+                Event::Reference(generation, id, result)
+                    if generation == self.view_generation && id == self.selected
                         && !self.entries.iter().any(|e| e.id == id && !e.ready()) =>
                 {
+                    self.reference_loading = false;
                     match result {
                         Ok(data) if !data.is_empty() => {
                             self.icons.paragraphs.clear();
                             self.icons.catalog =
                                 Rc::new(crate::entities::Catalog::from_datasets(data));
                             self.reference_error = None;
+                            self.reference_retry.reset();
+                        }
+                        Err(e) => {
+                            self.reference_retry.failed(ctx.input(|i| i.time), &e);
+                            self.reference_error = Some(e);
                         }
                         _ => self.reference_error = Some("Reference data unavailable".into()),
                     }
@@ -511,30 +564,33 @@ impl Reports {
                         }
                     }
                 }
-                Event::Detail(id, result)
-                    if self.selected == id
+                Event::Detail(generation, id, result)
+                    if generation == self.view_generation && self.selected == id
                         && !self.entries.iter().any(|e| e.id == id && !e.ready()) =>
                 {
                     self.detail_loading = false;
                     match result.and_then(|report| Review::new(*report)) {
                         Ok(review) => {
                             self.detail = Some(review);
-                            let report_id = id.clone();
-                            net::get(
-                                ctx,
-                                &self.inbox,
-                                format!("/api/reports/{id}/review"),
-                                move |r| Event::ReviewIndex(report_id, r),
-                            );
+                            self.detail_error = None;
+                            self.detail_retry.reset();
+                            self.load_index(ctx);
                         }
-                        Err(e) => self.detail_error = Some(e),
+                        Err(e) => {
+                            self.detail_retry.failed(ctx.input(|i| i.time), &e);
+                            self.detail_error = Some(e);
+                        }
                     }
                 }
-                Event::ReviewIndex(id, result) if self.selected == id => {
+                Event::ReviewIndex(generation, id, result) if generation == self.view_generation && self.selected == id => {
+                    self.index_loading = false;
                     if let Some(review) = self.detail.as_mut() {
                         match result.and_then(|index| crate::plugins::accept_index(review, index)) {
-                            Ok(()) => review.index_error = None,
-                            Err(e) => review.index_error = Some(e),
+                            Ok(()) => { review.index_error = None; self.index_retry.reset(); }
+                            Err(e) => {
+                                self.index_retry.failed(ctx.input(|i| i.time), &e);
+                                review.index_error = Some(e);
+                            }
                         }
                     }
                 }
@@ -547,7 +603,7 @@ impl Reports {
                         ctx.request_repaint_after(Duration::from_secs(60));
                     }
                 }
-                Event::Frame(report_id, cursor, result) if self.selected == report_id => {
+                Event::Frame(generation, report_id, cursor, result) if generation == self.view_generation && self.selected == report_id => {
                     let Some(review) = self.detail.as_mut() else {
                         continue;
                     };
@@ -564,15 +620,15 @@ impl Reports {
                             }
                         });
                         match state {
-                            Ok(value) => review.accept_frame(cursor, value),
+                            Ok(value) => { review.accept_frame(cursor, value); self.detail_error = None; }
                             Err(e) => {
-                                review.failed_frame = true;
+                                review.frame_failed(ctx.input(|i| i.time), &e);
                                 self.detail_error = Some(e);
                             }
                         }
                     }
                 }
-                Event::Chat(id, result) if self.selected == id => {
+                Event::Chat(generation, id, result) if generation == self.view_generation && self.selected == id => {
                     self.chat_loading = false;
                     match result {
                         Ok(chat) => {
@@ -586,7 +642,7 @@ impl Reports {
                         self.load_chat(ctx);
                     }
                 }
-                Event::Sent(id, result) if self.selected == id => {
+                Event::Sent(generation, id, result) if generation == self.view_generation && self.selected == id => {
                     self.sending = false;
                     match result {
                         Ok(()) => {
@@ -601,11 +657,13 @@ impl Reports {
                         Err(e) => self.chat_error = Some(e),
                     }
                 }
-                Event::Icon(path, Some(image)) => {
-                    self.icons.entries.insert(
-                        path.clone(),
-                        Some(ctx.load_texture(path, image, egui::TextureOptions::LINEAR)),
-                    );
+                Event::Icon(path, result) => {
+                    let state = match result {
+                        Ok(image) => IconState::Ready(ctx.load_texture(path.clone(), image, egui::TextureOptions::LINEAR)),
+                        Err(e) if crate::recovery::transient(&e) => IconState::RetryAt(ctx.input(|i| i.time) + 10.),
+                        Err(_) => IconState::Missing,
+                    };
+                    self.icons.entries.borrow_mut().insert(path, state);
                 }
                 _ => {}
             }
@@ -618,8 +676,15 @@ impl eframe::App for Reports {
         self.sync_hash(ctx);
         self.events(ctx);
         let now = ctx.input(|i| i.time);
-        if now >= self.next_list_poll {
-            self.list(ctx);
+        if now >= self.next_list_poll { self.list(ctx); }
+        if self.detail_retry.due(now) && !self.detail_loading && self.detail.is_none() {
+            self.load_detail(ctx);
+        }
+        if self.index_retry.due(now) { self.load_index(ctx); }
+        if self.reference_retry.due(now) && !self.entries.iter().any(|e| e.id == self.selected && !e.ready()) { self.load_reference(ctx); }
+        if self.detail_retry.scheduled() || self.index_retry.scheduled() || self.reference_retry.scheduled()
+            || self.detail.as_ref().is_some_and(|r| r.frame_retry.scheduled()) {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         ctx.request_repaint_after(Duration::from_secs_f64(
             if self.list_loading || self.deleting {
@@ -874,6 +939,7 @@ impl eframe::App for Reports {
         let mut ask = false;
         let mut refresh_chat = false;
         let mut reopen = false;
+        let mut retry_index = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(entry) = self
                 .entries
@@ -895,10 +961,10 @@ impl eframe::App for Reports {
                 return;
             }
             if let Some(err) = &self.detail_error {
-                ui.colored_label(Color32::LIGHT_RED, dk2b_locales::diagnostic(lang, err));
+                ui.colored_label(MUTED, dk2b_locales::diagnostic(lang, err));
                 if ui.button(lang.text("Retry")).clicked() {
                     if let Some(r) = self.detail.as_mut() {
-                        r.failed_frame = false;
+                        r.retry_frame_now();
                         self.detail_error = None;
                     } else {
                         reopen = true;
@@ -911,6 +977,9 @@ impl eframe::App for Reports {
                 }
                 return;
             };
+            if detail.index_error.is_some() && !self.index_loading && ui.small_button(lang.text("Retry")).on_hover_text("Reload match index").clicked() {
+                retry_index = true;
+            }
             if crate::plugins::full_view(&detail.report.game_id) {
                 crate::plugins::snapshot(ui, detail, lang, &mut self.icons, &self.inbox);
                 return;
@@ -958,18 +1027,23 @@ impl eframe::App for Reports {
         if reopen {
             self.open(ctx, self.selected.clone());
         }
+        if retry_index {
+            self.index_retry.reset();
+            self.load_index(ctx);
+        }
         if let Some(r) = self.detail.as_mut() {
-            if r.needs_frame() {
-                self.detail_error = None;
+            if r.needs_frame_at(now) {
+                r.frame_retry.started();
                 let cursor = r.cursor;
                 let id = self.selected.clone();
+                let generation = self.view_generation;
                 let query = cursor
                     .requested_clock
                     .map(|c| format!("?clock={c}"))
                     .unwrap_or_default();
                 let url = format!("/api/reports/{id}/packets/{}{query}", cursor.packet_id);
                 r.loading = Some(cursor);
-                net::get(ctx, &self.inbox, url, move |v| Event::Frame(id, cursor, v));
+                net::get(ctx, &self.inbox, url, move |v| Event::Frame(generation, id, cursor, v));
             }
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 let title = format!(
@@ -998,7 +1072,7 @@ impl eframe::App for Reports {
                 let body = json!({"question":self.draft.trim(),"packet_id":r.cursor.packet_id,
                     "requested_clock":r.clock(),"language":lang.code(),"ai":self.ai})
                 .to_string();
-                net::ask(ctx, &self.inbox, self.selected.clone(), body);
+                net::ask(ctx, &self.inbox, self.view_generation, self.selected.clone(), body);
             }
         }
         let pending = self.tab == Tab::Analyst && self.chat.iter().any(Message::pending);
@@ -1129,8 +1203,8 @@ impl Reports {
                 if self.reference_error.is_some() {
                     ui.weak(lang.text("Reference data unavailable"));
                     if ui.button(lang.text("Reload reference")).clicked() {
-                        let id=self.selected.clone();
-                        net::get(ctx,&self.inbox,format!("/api/reference?report={id}"),move |r|Event::Reference(id,r));
+                        self.reference_retry.reset();
+                        self.load_reference(ctx);
                     }
                 }
                 if ui.button(lang.text("Save settings")).clicked() {
