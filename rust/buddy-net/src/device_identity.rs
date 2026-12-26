@@ -24,7 +24,12 @@ pub fn normalize(name: &str) -> Result<String> {
     Ok(name.into())
 }
 pub fn default_name() -> String {
-    normalize(&gethostname::gethostname().to_string_lossy()).unwrap_or_else(|_| "Device".into())
+    short_hostname(&gethostname::gethostname().to_string_lossy())
+}
+
+fn short_hostname(host: &str) -> String {
+    let label = host.split_once('.').map_or(host, |(first, _)| first);
+    normalize(label).unwrap_or_else(|_| "Device".into())
 }
 pub fn encode(name: &str) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&Wire {
@@ -50,6 +55,14 @@ pub async fn exchange(net: &crate::Transport, peer: &str, name: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_default_names_drop_domain_suffixes() {
+        assert_eq!(short_hostname("deck.home.lan."), "deck");
+        assert_eq!(short_hostname("Game-PC"), "Game-PC");
+        assert_eq!(short_hostname(".local"), "Device");
+        assert_eq!(normalize("Studio.2").unwrap(), "Studio.2");
+    }
+
     #[test]
     fn validates_names_and_does_not_consume_archive_requests() {
         assert_eq!(
