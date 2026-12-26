@@ -13,6 +13,8 @@ struct Preferences {
     catalog: String,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    last_game: Option<String>,
 }
 enum Done {
     Catalog(anyhow::Result<Vec<plugins::Release>>),
@@ -27,6 +29,7 @@ struct App {
     rx: mpsc::Receiver<Done>,
     busy: bool,
     message: String,
+    multiple: bool,
     manager: bool,
     preview: Option<embedded::Preview>,
 }
@@ -38,6 +41,7 @@ impl App {
             .unwrap_or_else(|| Preferences {
                 catalog: DEFAULT_CATALOG.into(),
                 prerelease: false,
+                last_game: None,
             });
         let (tx, rx) = mpsc::channel();
         Self {
@@ -49,6 +53,7 @@ impl App {
             rx,
             busy: false,
             message: String::new(),
+            multiple: false,
             manager: true,
             preview: None,
         }
@@ -97,6 +102,29 @@ impl App {
             ctx.request_repaint();
         });
     }
+    fn embed(&mut self, ctx: &egui::Context, p: &plugins::Installed) {
+        if !self
+            .preview
+            .as_ref()
+            .is_some_and(|v| v.id == p.manifest.id && !v.failed)
+        {
+            match embedded::Preview::spawn(p, ctx) {
+                Ok(view) => self.preview = Some(view),
+                Err(e) => {
+                    self.message = format!("Could not open {}: {e}", p.manifest.name);
+                    return;
+                }
+            }
+        }
+        self.manager = false;
+        self.prefs.last_game = Some(p.manifest.id.clone());
+        if let Err(e) = self.save() {
+            self.message = e.to_string();
+        }
+        let title = embedded::window(p).map_or_else(|| p.manifest.name.clone(), |w| w.title);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        ctx.request_repaint();
+    }
     fn launch(&mut self, p: &plugins::Installed) {
         if self.running.contains_key(&p.manifest.id) {
             self.message = "Plugin is already running.".into();
@@ -140,37 +168,39 @@ impl eframe::App for App {
         if !self.running.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        let installed = plugins::installed(&self.plugin_dir());
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(
-                    egui::RichText::new("Buddy").color(egui::Color32::from_rgb(233, 190, 129)),
+        if !self.manager
+            && let Some(view) = &mut self.preview
+        {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(19, 18, 24)))
+                .show(ctx, |ui| view.draw(ui, self.multiple));
+            if view.failed {
+                self.message = format!(
+                    "{} stopped responding. Reopen it or choose another version.",
+                    view.name
                 );
-                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
-                if let Some(preview) = &self.preview {
-                    let name = preview.name.clone();
-                    if ui.button("‹ Games").clicked() {
-                        self.preview = None;
-                    } else {
-                        ui.strong(name);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.manager, "⚙ Plugins").clicked() {
-                        if self.preview.is_some() {
-                            self.preview = None;
-                            self.manager = true;
-                        } else {
-                            self.manager = !self.manager;
-                        }
-                    }
-                });
-            });
-        });
+                self.preview = None;
+                self.manager = true;
+                ctx.request_repaint();
+            } else if std::mem::take(&mut view.games)
+                || (ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma))
+                    && !view.native)
+            {
+                self.manager = true;
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let installed = plugins::installed(&self.plugin_dir());
+        self.multiple = installed.len() > 1;
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(preview) = &mut self.preview {
-                preview.draw(ui);
-                return;
+            if let Some(view) = &self.preview {
+                if ui.button(format!("‹ Back to {}", view.name)).clicked()
+                    || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    self.manager = false;
+                    ctx.request_repaint();
+                }
             }
             ui.heading("Games");
             if installed.is_empty() {
@@ -188,21 +218,14 @@ impl eframe::App for App {
                         )
                         .clicked()
                     {
+                        self.embed(ctx, p);
+                    }
+                    if !active
+                        && !self.preview.as_ref().is_some_and(|v| v.id == p.manifest.id)
+                        && ui.button("Open separately").clicked()
+                    {
                         self.launch(p);
                     }
-                    if ui
-                        .add_enabled(!active, egui::Button::new("Embed (preview)"))
-                        .clicked()
-                    {
-                        match embedded::Preview::spawn(p, ctx) {
-                            Ok(preview) => {
-                                self.preview = Some(preview);
-                                self.manager = false;
-                            }
-                            Err(e) => self.message = format!("{e:#}"),
-                        }
-                    }
-
                     if let Ok(vs) = plugins::versions(&self.plugin_dir(), &p.manifest.id) {
                         ui.menu_button("Versions ▾", |ui| {
                             for v in vs {
@@ -325,15 +348,40 @@ fn main() -> eframe::Result<()> {
         .expect("local data directory")
         .data_local_dir()
         .join("platform-v1");
+    let mut app = App::new(root);
+    let installed = plugins::installed(&app.plugin_dir());
+    app.multiple = installed.len() > 1;
+    let initial = installed
+        .iter()
+        .find(|p| Some(&p.manifest.id) == app.prefs.last_game.as_ref())
+        .or_else(|| installed.first())
+        .cloned();
+    let window = initial.as_ref().and_then(embedded::window);
+    let title = window
+        .as_ref()
+        .map_or_else(
+            || {
+                initial
+                    .as_ref()
+                    .map_or("Buddy", |p| p.manifest.name.as_str())
+            },
+            |w| w.title.as_str(),
+        )
+        .to_owned();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([850., 550.])
-            .with_min_inner_size([520., 360.]),
+            .with_inner_size(window.as_ref().map_or([850., 550.], |w| w.size))
+            .with_min_inner_size(window.as_ref().map_or([520., 360.], |w| w.minimum)),
         ..Default::default()
     };
     eframe::run_native(
-        "Buddy",
+        &title,
         options,
-        Box::new(move |_| Ok(Box::new(App::new(root)))),
+        Box::new(move |cc| {
+            if let Some(plugin) = initial.as_ref() {
+                app.embed(&cc.egui_ctx, plugin);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
