@@ -33,6 +33,22 @@ struct App {
     manager: bool,
     preview: Option<embedded::Preview>,
 }
+fn gamescope() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+}
+
+fn viewer_scale(size: egui::Vec2, fit: [f32; 2], native: f32, gaming: bool) -> f32 {
+    let pixels = if gaming { size * native } else { size };
+    let scale = (pixels.x / fit[0]).min(pixels.y / fit[1]).clamp(0.5, 1.);
+    if !gaming {
+        return scale;
+    }
+    // Gamescope presents a physical framebuffer plus an independent X11 DPI.
+    let handheld = (pixels.x / 1200.).min(pixels.y / 675.).clamp(1., 1.08);
+    let large = (pixels.x / 1570.).min(pixels.y / 885.).clamp(handheld, 3.);
+    (if scale < 1. { scale } else { large }) / native
+}
+
 impl App {
     fn new(root: PathBuf) -> Self {
         let prefs = std::fs::read(root.join("manager.json"))
@@ -171,7 +187,12 @@ impl eframe::App for App {
         let fit = self.preview.as_ref().and_then(|v| v.fit);
         if let Some([w, h]) = fit {
             let size = ctx.content_rect().size() * ctx.zoom_factor();
-            let scale = (size.x / w).min(size.y / h).clamp(0.5, 1.0);
+            let scale = viewer_scale(
+                size,
+                [w, h],
+                ctx.native_pixels_per_point().unwrap_or(1.),
+                gamescope(),
+            );
             if (scale - ctx.zoom_factor()).abs() > 0.001 {
                 ctx.set_zoom_factor(scale);
             }
@@ -377,6 +398,7 @@ fn main() -> eframe::Result<()> {
         .to_owned();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_fullscreen(gamescope())
             .with_inner_size(window.as_ref().map_or([850., 550.], |w| w.size))
             .with_min_inner_size(window.as_ref().map_or([520., 360.], |w| w.minimum)),
         ..Default::default()
@@ -406,4 +428,16 @@ fn startup_resumes_an_installed_game_and_recovers_after_removal() {
     assert_eq!(choose(&games, Some("removed"), |s| *s), Some(&"one"));
     assert_eq!(choose(&games[..1], None, |s| *s), Some(&"one"));
     assert_eq!(choose(&games[..0], None, |s| *s), None);
+}
+
+#[test]
+fn gamescope_uses_framebuffer_size_once() {
+    for dpi in [1., 1.4167, 2.17] {
+        let fit = [760., 520.];
+        let tv = viewer_scale(egui::vec2(3840., 2160.) / dpi, fit, dpi, true);
+        assert!((tv * dpi - 2160. / 885.).abs() < 0.001);
+        let deck = viewer_scale(egui::vec2(1280., 800.) / dpi, fit, dpi, true);
+        assert!((deck * dpi - 1280. / 1200.).abs() < 0.001);
+        assert_eq!(viewer_scale(egui::vec2(1260., 864.), fit, dpi, false), 1.);
+    }
 }
