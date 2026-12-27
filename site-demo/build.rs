@@ -1,5 +1,18 @@
 use std::{env,fs,path::PathBuf};
 fn main() {
+    // Keep reviewable JSON in Git and only the compressed fixtures in the WASM.
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for name in ["ravenswatch-sun-wukong", "ravenswatch-snow-queen"] {
+        let path = format!("fixtures/{name}.json");
+        println!("cargo:rerun-if-changed={path}");
+        let mut reader = flate2::read::GzEncoder::new(
+            fs::File::open(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut file = fs::File::create(out.join(format!("{name}.json.gz"))).unwrap();
+        std::io::copy(&mut reader, &mut file).unwrap();
+    }
+
     println!("cargo:rerun-if-env-changed=BUDDY_DEMO_ASSETS");
     let mut arms = String::new();
     let mut terrain = "None".to_owned();

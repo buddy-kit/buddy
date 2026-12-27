@@ -57,13 +57,17 @@ impl eframe::App for Demo {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("BUDDY  /  DEMO").strong().color(Color32::from_rgb(234,187,110)));
                 ui.separator();
-                ui.label(egui::RichText::new("Anonymized replay | AI & social examples | local only").small().color(Color32::from_rgb(145,204,182)));
+                if self.game == Game::Ravenswatch {
+                    self.raven.picker(ui);
+                } else {
+                    ui.label(egui::RichText::new("Anonymized replay | AI & social examples | local only").small().color(Color32::from_rgb(145,204,182)));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     for (game,title,icon) in [(Game::Ravenswatch,"Ravenswatch",&self.raven_icon),(Game::Dota,"Dota 2",&self.dota_icon)] {
                         if ui.add(egui::Button::image_and_text(egui::Image::new(icon).fit_to_exact_size(egui::vec2(22.,22.)),title).selected(self.game==game)).clicked() { self.game=game; }
                     }
                     if ui.small_button("Reset").on_hover_text("Reset the review to its default time").clicked() {
-                        match self.game { Game::Dota => self.dota=Default::default(), Game::Ravenswatch => self.raven=Default::default() }
+                        match self.game { Game::Dota => self.dota=Default::default(), Game::Ravenswatch => self.raven.reset() }
                     }
                     ui.toggle_value(&mut self.show_overlay,"HUD").on_hover_text("Show the live overlay preview");
                 });
@@ -119,6 +123,8 @@ impl eframe::App for Demo {
                     }),
                 };
             });
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = overlay_clock;
         #[cfg(target_arch = "wasm32")]
         if let Some(canvas) = &self.surface {
             let (game, clock) = match self.game {
