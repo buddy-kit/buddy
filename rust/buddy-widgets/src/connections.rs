@@ -131,6 +131,18 @@ fn detect() -> Device {
 mod tests {
     use super::*;
     #[test]
+    fn atlas_has_one_visible_mask_per_icon() {
+        let atlas = include_bytes!("../icons/connections.alpha");
+        assert_eq!(Device::Unknown as usize + 1, 9);
+        for i in 0..12 {
+            assert!(
+                atlas
+                    .chunks_exact(1152)
+                    .any(|line| line[i * 96..(i + 1) * 96].contains(&255))
+            );
+        }
+    }
+    #[test]
     fn shared_os_distinct_hardware() {
         assert_eq!(linux("ID=steamos", "Jupiter\n", ""), Device::SteamHandheld);
         assert_eq!(
