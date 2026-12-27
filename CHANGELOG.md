@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shared device and connection action icons for plugin settings, with local platform and hardware detection.
+
 ## [0.2.0] - 2026-12-27
 
 Buddy now follows the active game’s branding and lets you manage games with a controller. Existing plugin API 1 packages remain compatible.
