@@ -4,7 +4,21 @@
 
 ### Added
 
+- Plugins can fetch missing artwork from confirmed personal devices into one shared cache. Existing valid files and locally installed assets are reused.
+- Choose background, desktop-only or disabled networking per computer. Windows recommends desktop-only. Compatible plugins can keep syncing at sign-in without opening a window.
+- Launch a supported game through its active Bridge and manage local sync from the command line.
 - Shared device and connection action icons for plugin settings, with local platform and hardware detection.
+
+### Changed
+
+- **Website** — Switch between Sun Wukong and The Snow Queen in the [Ravenswatch demo](https://buddy-kit.github.io/demo/index.html?game=ravenswatch). Both victories include the full timeline and HUD.
+
+### Fixed
+
+- **Website** — The Ravenswatch HUD and replay panel now show the same whole damage total.
+- Keep rapid changes to shared settings in sync with the embedded plugin.
+- Show which version resumes when the running game plugin differs from the selected version.
+- Publish the legacy plugin catalog from main so SDK tags avoid blocked Pages deployments.
 
 ## [0.2.0] - 2026-12-27
 

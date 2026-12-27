@@ -13,6 +13,10 @@ use std::{
 pub struct Window {
     #[serde(default)]
     pub shared_settings: bool,
+    #[serde(default)]
+    pub network_host_v1: bool,
+    #[serde(default)]
+    pub bridge_v1: bool,
     pub title: String,
     pub size: [f32; 2],
     pub minimum: [f32; 2],
@@ -36,6 +40,8 @@ pub fn window(plugin: &Installed) -> Option<Window> {
 pub struct Preview {
     pub native: bool,
     shared: bool,
+    network: bool,
+    pub open_network: bool,
     pub change: Option<General>,
     pub fit: Option<[f32; 2]>,
     pub games: bool,
@@ -44,13 +50,13 @@ pub struct Preview {
     close_sent: bool,
     pub approved: bool,
     due: Instant,
-    last: Option<(egui::Vec2, f32, bool)>,
+    last: Option<(egui::Vec2, f32, bool, Option<General>)>,
 
     pub name: String,
     pub id: String,
     pub version: String,
     tx: mpsc::Sender<Request>,
-    rx: mpsc::Receiver<Result<(WindowFrame, Option<General>), String>>,
+    rx: mpsc::Receiver<Result<(WindowFrame, Option<General>, bool), String>>,
     pending: bool,
     events: Vec<Event>,
     textures: BTreeMap<TextureId, TextureHandle>,
@@ -68,11 +74,15 @@ impl Preview {
         let config = window(plugin);
         let native = config.is_some();
         let shared = config.as_ref().is_some_and(|w| w.shared_settings);
+        let network = shared && config.as_ref().is_some_and(|w| w.network_host_v1);
         let mut command = Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
+        }
+        if network {
+            command.env("BUDDY_NETWORK_HOST", "1");
         }
         let mut child = command
             .arg("--buddy-plugin-ui")
@@ -99,11 +109,14 @@ impl Preview {
                     if exit {
                         Ok(None)
                     } else {
-                        if shared {
-                            buddy_plugin_api::receive_settings(&mut output).map(Some)
+                        if network {
+                            buddy_plugin_api::receive_network(&mut output).map(Some)
+                        } else if shared {
+                            buddy_plugin_api::receive_settings(&mut output)
+                                .map(|(f, c)| Some((f, c, false)))
                         } else if native {
                             buddy_plugin_api::receive_window(&mut output)
-                                .map(|frame| Some((frame, None)))
+                                .map(|frame| Some((frame, None, false)))
                         } else {
                             buddy_plugin_api::receive(&mut output).map(|frame| {
                                 Some((
@@ -115,6 +128,7 @@ impl Preview {
                                         close_allowed: false,
                                     },
                                     None,
+                                    false,
                                 ))
                             })
                         }
@@ -141,6 +155,8 @@ impl Preview {
         Ok(Self {
             native,
             shared,
+            network,
+            open_network: false,
             change: None,
             // Published API-1 Ravenswatch predates buddy-window.json. Its
             // standalone view fits itself below 760x520; a host sending an
@@ -174,6 +190,7 @@ impl Preview {
         ui: &mut egui::Ui,
         multiple: bool,
         general: General,
+        mode: buddy_plugin_api::NetworkMode,
         input_enabled: bool,
     ) {
         if self.native && !self.approved && ui.input(|i| i.viewport().close_requested()) {
@@ -198,7 +215,8 @@ impl Preview {
                     self.failed = true;
                     ui.ctx().request_repaint();
                 }
-                Ok((output, change)) => {
+                Ok((output, change, open)) => {
+                    self.open_network |= open;
                     self.change = change;
                     if self.close_sent {
                         self.approved = output.close_allowed;
@@ -324,7 +342,15 @@ impl Preview {
         if self.events.len() > 1024 {
             self.events.drain(..self.events.len() - 1024);
         }
-        let state = (rect.size(), ui.ctx().pixels_per_point(), raw.focused);
+        // The reply and the next input can share a host frame. The parent
+        // persists changes after draw, so forward the acknowledged value now.
+        let general = self.change.unwrap_or(general);
+        let state = (
+            rect.size(),
+            ui.ctx().pixels_per_point(),
+            raw.focused,
+            self.shared.then_some(general),
+        );
         let now = Instant::now();
         if !self.pending
             && self.error.is_none()
@@ -352,7 +378,16 @@ impl Preview {
                 .tx
                 .send(if self.native {
                     self.close_sent = self.closing;
-                    if self.shared {
+                    if self.network {
+                        Request::NetworkWindow {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                            closing: self.closing,
+                            multiple,
+                            general,
+                            mode,
+                        }
+                    } else if self.shared {
                         Request::SettingsWindow {
                             protocol: buddy_plugin_api::PROTOCOL,
                             input,

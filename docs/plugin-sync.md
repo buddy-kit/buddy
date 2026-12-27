@@ -11,3 +11,58 @@ The existing `buddy/ravenswatch/recordings/1` ALPN and legacy `List` / `Read` re
 Dota Party exchange, departure and TeamSync now use the same typed `buddy-net::request_json` API with unchanged `Call` / `Answer` wire values and existing authenticated membership, visibility, and contact checks. Dota's game-specific telemetry projection and SQLite match history remain unchanged. Private own-device Dota history is **not** exported by this release.
 
 A complete SQLite adapter should use `Store::read_only` (no migrations or recovery on the writer), cursor on `gsi_packets.id`, and export stable origin + `matches.id` + `capture_sessions.id`/`run_id` identities. Sessions with `ended_at` can be immutable; a match can have multiple sessions, so an interrupted session must not imply permanent match completion. Keep `Store::sanitize` applied and omit AI/chat, account secrets, configuration and unrelated tables. Reconstruct a separate, validated read-only peer cache or a dedicated remote match source; do not copy the active SQLite database/WAL or insert remote IDs into the local match table. The viewer's current `MatchSelection` addresses local IDs, so source-aware selection/import must accompany the exporter. The host currently picks one recording library and scopes its trust file by protocol. Multiplex a registry of game library adapters through the same personal-device identity and reciprocal allowlist before adding a second own-device history source. Dota Party's single writer currently lives behind `daemon.lock` and the existing daemon IPC endpoint; extracting social presence into the platform requires migrating that single owner, not starting a second Party writer beside it.
+
+## Network hosting v1
+
+The SDK stores the local choice in `platform-v1/network-v1.json`. The desktop
+owns the chooser. A plugin can request it through `open_network(ctx)` but cannot
+set a mode via the UI protocol. Old window messages remain unchanged.
+
+A game opts into the NetworkWindow request and headless lifecycle with
+`"shared_settings": true, "network_host_v1": true` in buddy-window.json.
+The host supplies BUDDY_NETWORK_HOST=1 to the UI. Do not start a second listener.
+Use buddy_net::local::Client with the game’s private control directory for
+pairing and settings. The headless entry point `--buddy-network-v1` runs
+`buddy_net::local::adapter` using the existing Replica and the same directory.
+It reserves stdin for owner lifetime and stdout for health checks. Loss of
+the pipe stops the adapter. Keep UI, gameplay hooks and rendering out of it.
+The SDK supervises active versions using the same loop in both hosting modes.
+Adapters run as the signed-in user and inherit that user's permissions.
+
+The control protocol uses length-limited versioned JSON over a private Unix
+socket or local Windows named pipe. Its per-launch secret stays local. Remote
+calls still use the game's existing Iroh protocol and paired-device permissions.
+A successful local health check does not imply a particular peer is online.
+A separate opt-in, `"bridge_v1": true`, maps `buddy --bridge --game ID -- ...`
+to the active plugin's `play -- ...` command.
+
+The scope is private device sync for participating games. Older plugins still
+own their networking. A shared DeviceStore still serializes Replica listeners.
+Concurrent games using the same identity need a multi-protocol Iroh endpoint
+before a second Replica adapter can serve that identity simultaneously. Social
+grants in Ravenswatch remain in the interactive session.
+
+## Private game assets
+
+Add `Replica::with_assets(discover)` alongside `with_catalog`. The discovery
+callback runs on a blocking worker. Return `buddy_net::assets::Assets::new`
+with a dedicated cache directory shared by all of this plugin's devices, a
+per-file byte limit and a format validator. Register each wanted logical name
+with an optional original file from the local installation. Use an allowlist,
+reject paths outside the installation and never register a downloaded copy as
+an original. A viewer without a game registers the same names with `None`.
+
+Read from the installation first, then `cache.join(Assets::cache_name(name))`.
+Names are stable across different local filenames. Change the name if old
+bytes become incompatible. Files arrive individually by atomic replacement.
+Watch the directory or refresh on a library scan. Deleting a device leaves the
+shared cache available to other devices.
+
+Only catalog-confirmed device pairs participate. Sharing a replay, following
+a device and adding a friend grant no asset access. The empty archive cursor
+(`{"List":""}`) probes support. Legacy workers return an empty list. A ready
+peer answers `assets-v1:`. The receiver queries only missing logical IDs, up
+to 512 at a time, and serializes pulls across peers. Pages carry a length and
+content digest, with 30 KiB of payload at most. Each plugin can register up to
+4096 names and must accept at most 4 MiB per file. Interrupted transfers retry
+on later scans. Asset failures are independent of replay and save sync.

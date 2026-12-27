@@ -2,7 +2,13 @@ name: Publish Buddy website and plugin catalog
 
 on:
   push:
-    tags: ['v[0-9]*']
+    branches: [main]
+    paths:
+      - '.github/workflows/pages.yml'
+      - 'catalog-plugins.json'
+      - 'scripts/**'
+      - 'site/**'
+      - 'site-demo/**'
   workflow_dispatch:
   schedule:
     - cron: '17,47 * * * *'
@@ -19,6 +25,7 @@ concurrency:
 jobs:
   build:
     name: Build site
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -136,7 +143,7 @@ jobs:
             mkdir -p public/demo
             cp -r .demo-cache/. public/demo/
             printf '{"schema":1,"demo":true}\n' > public/demo/ready.json
-            printf '### Interactive demo\n\nReal egui demo included. All data is synthetic.\n' >> "$GITHUB_STEP_SUMMARY"
+            printf '### Interactive demo\n\nInteractive egui demo included with anonymized recordings.\n' >> "$GITHUB_STEP_SUMMARY"
           else
             echo '::warning::Interactive demo unavailable; publishing the static landing and catalog with its labeled illustration.'
             printf '### Interactive demo unavailable\n\nThe static landing and catalog are still valid. Check the two plugin source pins and the optional WASM build.\n' >> "$GITHUB_STEP_SUMMARY"

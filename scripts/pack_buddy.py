@@ -15,6 +15,16 @@ def package(args):
         with tempfile.TemporaryDirectory() as work:
             folder=pathlib.Path(work);app=folder/'Buddy.app/Contents';macos=app/'MacOS';macos.mkdir(parents=True);shutil.copy2(binary,macos/'buddy');(macos/'buddy').chmod(0o755)
             (app/'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'buddy','CFBundleIdentifier':'io.dk2b.Buddy','CFBundleName':'Buddy','CFBundlePackageType':'APPL','CFBundleShortVersionString':version,'CFBundleVersion':version,'NSHighResolutionCapable':True}))
+            agents=app/'Library'/'LaunchAgents'
+            agents.mkdir(parents=True)
+            label='io.dk2b.Buddy.network'
+            (agents/(label+'.plist')).write_bytes(plistlib.dumps({
+                'Label':label,'BundleProgram':'Contents/MacOS/buddy',
+                'ProgramArguments':['buddy','--network'],'RunAtLoad':True,
+                'KeepAlive':{'SuccessfulExit':False},'ProcessType':'Background',
+            }))
+            subprocess.run(['codesign','--force','--sign',os.environ.get('BUDDY_SIGN_IDENTITY','-'),str(app.parent)],check=True)
+            subprocess.run(['codesign','--verify','--strict',str(app.parent)],check=True)
             (folder/'Applications').symlink_to('/Applications');subprocess.run(['hdiutil','create','-volname','Buddy','-srcfolder',str(folder),'-ov','-format','UDZO',str(out/f'buddy-{version}-{args.target}.dmg')],check=True)
     if 'linux' in args.target:
         with tempfile.TemporaryDirectory() as work:

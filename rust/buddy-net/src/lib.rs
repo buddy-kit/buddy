@@ -21,10 +21,12 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+pub mod assets;
 pub mod device_identity;
 pub mod invites;
 pub mod recordings;
 pub mod replica;
+pub mod local;
 
 /// Outbound-only, ephemeral endpoint for a user-requested health check.
 pub async fn probe_endpoint() -> Result<Endpoint> {
