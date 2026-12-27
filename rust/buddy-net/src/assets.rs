@@ -55,6 +55,11 @@ impl Assets {
         Ok(())
     }
 
+    /// Filename under the shared cache directory, also usable by a separate viewer.
+    pub fn cache_name(name: &str) -> String {
+        blake3::hash(name.as_bytes()).to_hex().to_string()
+    }
+
     fn path(&self, id: &Id) -> PathBuf {
         self.cache
             .join(blake3::Hash::from_bytes(*id).to_hex().as_str())
@@ -103,7 +108,9 @@ impl Assets {
         match kind {
             QUERY if (32..=32 * PAGE).contains(&body.len()) && body.len().is_multiple_of(32) => {
                 Some(
-                    body.chunks_exact(32)
+                    body.as_chunks::<32>()
+                        .0
+                        .iter()
                         .map(|id| u8::from(matches!(self.entries.get(id), Some(Some(_)))))
                         .collect(),
                 )
@@ -173,7 +180,10 @@ impl Assets {
         F: Fn(Vec<u8>) -> Fut,
         Fut: Future<Output = Result<Vec<u8>>>,
     {
-        if missing.is_empty() || request(PROBE.to_vec()).await? != PREFIX {
+        if missing.is_empty()
+            || tokio::time::timeout(Duration::from_secs(4), request(PROBE.to_vec())).await??
+                != PREFIX
+        {
             return Ok(());
         }
         for ids in missing.chunks(PAGE) {
@@ -311,3 +321,7 @@ impl Worker {
             .spawn(async move { source.sync(&replica, &net).await });
     }
 }
+
+#[cfg(test)]
+#[path = "asset_tests.rs"]
+mod tests;
