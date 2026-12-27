@@ -5,6 +5,8 @@ mod identity;
 mod pad;
 mod plugins;
 mod theme;
+#[cfg(windows)]
+mod taskbar;
 
 use eframe::egui;
 use std::{
@@ -128,6 +130,8 @@ enum CardAction {
 
 struct App {
     root: PathBuf,
+    #[cfg(windows)]
+    taskbar: taskbar::TaskbarIdentity,
     prefs: Preferences,
     available: Vec<plugins::Release>,
     installed: Vec<plugins::Installed>,
@@ -187,6 +191,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         Self {
             root,
+            #[cfg(windows)]
+            taskbar: Default::default(),
             prefs,
             available,
             installed,
@@ -896,7 +902,7 @@ impl eframe::App for App {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initialized {
             self.initialized = true;
             self.refresh(ctx);
@@ -904,6 +910,8 @@ impl eframe::App for App {
         if let Some(plugin) = self.initial.take() {
             self.open(&plugin, ctx);
         }
+        #[cfg(windows)]
+        self.taskbar.sync(_frame, &self.root, self.installed.iter().find(|p| Some(p.manifest.id.as_str()) == self.prefs.last_game.as_deref()));
         self.receive(ctx);
         self.watch(ctx);
         let general = buddy_plugin_api::General {
