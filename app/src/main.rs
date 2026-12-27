@@ -80,8 +80,44 @@ fn atomic_json(path: &Path, data: &impl serde::Serialize) -> anyhow::Result<()> 
 
 enum Done {
     Catalog(String, anyhow::Result<Vec<plugins::Release>>),
+    InstallProgress(plugins::InstallProgress),
     Install(anyhow::Result<plugins::Installed>),
     Processes(std::io::Result<BTreeSet<String>>),
+}
+struct Transfer {
+    name: String,
+    version: String,
+    phase: plugins::InstallProgress,
+}
+impl Transfer {
+    fn details(&self) -> (String, Option<f32>) {
+        use plugins::InstallProgress::*;
+        let prefix = format!("{} {}", self.name, self.version);
+        let mib = |bytes: u64| bytes as f64 / (1024. * 1024.);
+        match self.phase {
+            Downloading {
+                received,
+                expected: Some(total),
+            } if total > 0 => {
+                let fraction = (received as f64 / total as f64).clamp(0., 1.);
+                (
+                    format!(
+                        "Downloading {prefix} | {:.1}/{:.1} MiB ({:.0}%)",
+                        mib(received),
+                        mib(total),
+                        fraction * 100.
+                    ),
+                    Some(fraction as f32),
+                )
+            }
+            Downloading { received, .. } => (
+                format!("Downloading {prefix} | {:.1} MiB", mib(received)),
+                None,
+            ),
+            Verifying => (format!("Verifying {prefix}"), None),
+            Installing => (format!("Installing {prefix}"), None),
+        }
+    }
 }
 enum CardAction {
     Open(plugins::Installed),
@@ -98,6 +134,7 @@ struct App {
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
     busy: bool,
+    transfer: Option<Transfer>,
     message: String,
     initialized: bool,
     catalog_state: &'static str,
@@ -156,6 +193,7 @@ impl App {
             tx,
             rx,
             busy: false,
+            transfer: None,
             message: String::new(),
             initialized: false,
             catalog_state,
@@ -214,7 +252,11 @@ impl App {
         let dir = self.plugin_dir();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Done::Install(plugins::install(&dir, &release)));
+            let result = plugins::install_with_progress(&dir, &release, |progress| {
+                let _ = tx.send(Done::InstallProgress(progress));
+                ctx.request_repaint();
+            });
+            let _ = tx.send(Done::Install(result));
             ctx.request_repaint();
         });
     }
@@ -293,8 +335,14 @@ impl App {
                         }
                     }
                 }
+                Done::InstallProgress(progress) => {
+                    if let Some(transfer) = &mut self.transfer {
+                        transfer.phase = progress;
+                    }
+                }
                 Done::Install(result) => {
                     self.busy = false;
+                    self.transfer = None;
                     match result {
                         Ok(p) => {
                             self.installed = plugins::installed(&self.plugin_dir());
@@ -386,9 +434,13 @@ impl App {
         });
     }
     fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.spacing_mut().item_spacing.y = 9.;
+        ui.spacing_mut().item_spacing.y = 7.;
         ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new("Your games").size(28.));
+            ui.heading(
+                egui::RichText::new("Your games")
+                    .size(24.)
+                    .color(ui.visuals().strong_text_color()),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Refresh"))
@@ -402,7 +454,18 @@ impl App {
                 ui.weak(self.catalog_state);
             });
         });
-        ui.weak("Install a game integration, open it in Buddy, or enable Auto-start.");
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Choose a game to play or manage its version.");
+            if ui
+                .checkbox(&mut self.prefs.prerelease, "Preview builds")
+                .on_hover_text(
+                    "Allow RC installations and prefer the newest preview release when available.",
+                )
+                .changed()
+            {
+                self.save();
+            }
+        });
         let releases = plugins::select_releases(self.available.clone(), self.prefs.prerelease)
             .unwrap_or_default();
         let installed = self.installed.clone();
@@ -419,58 +482,63 @@ impl App {
                     self.settings_panel(ui, ctx);
                 }
                 ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new("Installed").color(ui.visuals().hyperlink_color),
+                    ui.colored_label(
+                        ui.visuals().hyperlink_color,
+                        format!("Installed {}", installed.len()),
                     );
-                    ui.weak(installed.len().to_string());
+                    ui.separator();
+                    ui.colored_label(
+                        ui.visuals().hyperlink_color,
+                        format!("Available {}", available.len()),
+                    );
                     ui.add(egui::Separator::default().horizontal());
                 });
-                if installed.is_empty() {
-                    ui.weak("Install your first game from the catalog below.");
+                enum GameCard<'a> {
+                    Installed(&'a plugins::Installed),
+                    Available(&'a plugins::Release),
                 }
-                let columns = if ui.available_width() >= 700. { 2 } else { 1 };
-                for row in installed.chunks(columns) {
+                let cards: Vec<_> = installed
+                    .iter()
+                    .map(GameCard::Installed)
+                    .chain(available.iter().map(GameCard::Available))
+                    .collect();
+                if cards.is_empty() {
+                    ui.weak("Games will appear after the first successful catalog refresh.");
+                }
+                let columns = if ui.available_width() >= 650. { 2 } else { 1 };
+                let dir = self.plugin_dir();
+                for row in cards.chunks(columns) {
                     ui.columns(columns, |cols| {
-                        for (col, p) in cols.iter_mut().zip(row) {
-                            let release = releases.iter().find(|r| r.id == p.manifest.id);
-                            installed_card(
-                                col,
-                                p,
-                                release,
-                                self.busy,
-                                self.prefs.prerelease,
-                                self.preview.as_ref().is_some_and(|v| {
-                                    v.id == p.manifest.id && v.version == p.manifest.version
-                                }),
-                                self.prefs.autostart.contains(&p.manifest.id),
-                                self.active_games.contains(&p.manifest.id),
-                                &self.plugin_dir(),
-                                &mut action,
-                            );
-                        }
-                    });
-                }
-                if available.is_empty() && !self.available.is_empty() {
-                    return;
-                }
-                ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new("Available games").color(ui.visuals().hyperlink_color),
-                    );
-                    ui.weak(available.len().to_string());
-                });
-                if available.is_empty() {
-                    ui.weak(if self.available.is_empty() {
-                        "Catalog will appear after the first successful refresh."
-                    } else {
-                        "All compatible games are installed."
-                    });
-                }
-                for row in available.chunks(columns) {
-                    ui.columns(columns, |cols| {
-                        for (col, r) in cols.iter_mut().zip(row) {
-                            available_card(col, r, self.busy, self.prefs.prerelease, &mut action);
+                        for (col, card) in cols.iter_mut().zip(row) {
+                            match card {
+                                GameCard::Installed(p) => {
+                                    let release = releases.iter().find(|r| r.id == p.manifest.id);
+                                    installed_card(
+                                        col,
+                                        p,
+                                        release,
+                                        self.busy,
+                                        self.prefs.prerelease,
+                                        self.preview.as_ref().is_some_and(|v| {
+                                            v.id == p.manifest.id && v.version == p.manifest.version
+                                        }),
+                                        self.prefs.autostart.contains(&p.manifest.id),
+                                        self.active_games.contains(&p.manifest.id),
+                                        &self.available,
+                                        &dir,
+                                        &mut action,
+                                    );
+                                }
+                                GameCard::Available(r) => available_card(
+                                    col,
+                                    r,
+                                    self.busy,
+                                    self.prefs.prerelease,
+                                    &self.available,
+                                    &dir,
+                                    &mut action,
+                                ),
+                            }
                         }
                     });
                 }
@@ -485,7 +553,44 @@ fn preview_release(r: &plugins::Release) -> bool {
 }
 // Tiny, distinctive painted integration marks, not font glyphs which
 // depend on the selected plugin's custom font atlas.
-fn game_icon(ctx: &egui::Context, id: &str) -> egui::TextureHandle {
+#[cfg(target_os = "windows")]
+fn game_icon(
+    ctx: &egui::Context,
+    id: &str,
+    plugin: Option<&plugins::Installed>,
+) -> egui::TextureHandle {
+    // Version/path/mtime distinguish upgrades and same-version repairs while
+    // keeping image decoding off the per-frame path.
+    let artwork = plugin.map(|p| {
+        let path = p.dir.join("buddy-icon.png");
+        let stamp = path
+            .symlink_metadata()
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        (path, p.manifest.version.as_str(), stamp)
+    });
+    let key = egui::Id::new(("windows-game-art", id, artwork));
+    if let Some(icon) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return icon;
+    }
+    let icon = identity::windows_icon(Some(id), plugin);
+    let icon = ctx.load_texture(
+        format!("game-art-{id}"),
+        egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        ),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(key, icon.clone()));
+    icon
+}
+#[cfg(not(target_os = "windows"))]
+fn game_icon(
+    ctx: &egui::Context,
+    id: &str,
+    _plugin: Option<&plugins::Installed>,
+) -> egui::TextureHandle {
     let key = egui::Id::new(("buddy-game-mark", id));
     if let Some(icon) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return icon;
@@ -538,16 +643,23 @@ fn game_button<'a>(icon: &'a egui::TextureHandle, name: &str) -> egui::Button<'a
         name.to_owned(),
     )
 }
-fn card_heading(ui: &mut egui::Ui, id: &str, name: &str, version: &str, status: &str) {
+fn card_heading(
+    ui: &mut egui::Ui,
+    id: &str,
+    name: &str,
+    status: &str,
+    plugin: Option<&plugins::Installed>,
+) {
     ui.horizontal(|ui| {
-        let icon = game_icon(ui.ctx(), id);
-        ui.add(egui::Image::from_texture((icon.id(), egui::vec2(38., 38.))));
+        let icon = game_icon(ui.ctx(), id, plugin);
+        ui.add(egui::Image::from_texture((icon.id(), egui::vec2(34., 34.))));
         ui.vertical(|ui| {
-            ui.heading(name);
-            ui.horizontal(|ui| {
-                ui.weak(format!("v{version}"));
-                ui.colored_label(ui.visuals().hyperlink_color, status);
-            });
+            ui.heading(
+                egui::RichText::new(name)
+                    .size(16.)
+                    .color(ui.visuals().strong_text_color()),
+            );
+            ui.colored_label(ui.visuals().hyperlink_color, status);
         });
     });
 }
@@ -555,8 +667,98 @@ fn card_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(ui.visuals().widgets.noninteractive.bg_fill)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(10)
-        .inner_margin(12)
+        .corner_radius(8)
+        .inner_margin(8)
+}
+fn description(ui: &mut egui::Ui, text: &str) {
+    if !text.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(text).small()).truncate())
+            .on_hover_text(text);
+    }
+}
+fn catalog_versions<'a>(all: &'a [plugins::Release], id: &str) -> Vec<&'a plugins::Release> {
+    let mut releases: Vec<_> = all.iter().filter(|r| r.id == id).collect();
+    releases.sort_by(|a, b| {
+        semver::Version::parse(&b.version)
+            .ok()
+            .cmp(&semver::Version::parse(&a.version).ok())
+    });
+    releases.dedup_by(|a, b| a.version == b.version);
+    releases
+}
+/// Every valid cached version can be activated offline. Every compatible
+/// catalog version can be explicitly downloaded, with the existing RC opt-in.
+fn versions_menu(
+    ui: &mut egui::Ui,
+    id: &str,
+    active: Option<&plugins::Installed>,
+    active_view: bool,
+    busy: bool,
+    previews: bool,
+    all: &[plugins::Release],
+    dir: &Path,
+    action: &mut Option<CardAction>,
+) {
+    ui.menu_button("Versions", |ui| {
+        ui.set_min_width(190.);
+        let installed = plugins::versions(dir, id).unwrap_or_default();
+        if !installed.is_empty() {
+            ui.weak("Installed versions");
+            for v in &installed {
+                let selected = active.is_some_and(|p| p.manifest.version == v.manifest.version);
+                let text = if selected {
+                    format!("v{} (active)", v.manifest.version)
+                } else {
+                    format!("Activate v{}", v.manifest.version)
+                };
+                if ui
+                    .add_enabled(!busy && !selected, egui::Button::new(text))
+                    .clicked()
+                {
+                    *action = Some(CardAction::Activate(v.clone()));
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        let releases = catalog_versions(all, id);
+        if releases.is_empty() {
+            ui.weak("No catalog versions available");
+        } else {
+            ui.weak("Catalog versions");
+            for r in releases {
+                let local = installed.iter().find(|p| p.manifest.version == r.version);
+                let exact = local.is_some_and(|p| plugins::installed_matches_release(p, r));
+                // Repair/replace an unverified package only after the same
+                // version's currently embedded process has stopped.
+                let replacing_active =
+                    active_view && active.is_some_and(|p| p.manifest.version == r.version);
+                let label = if exact {
+                    format!("v{} (installed)", r.version)
+                } else if local.is_some() {
+                    format!("Repair v{}", r.version)
+                } else {
+                    format!("Download v{}", r.version)
+                };
+                let allowed =
+                    !busy && !exact && !replacing_active && (previews || !preview_release(r));
+                let button = ui.add_enabled(allowed, egui::Button::new(label));
+                if button
+                    .on_disabled_hover_text(if !previews && preview_release(r) {
+                        "Enable Preview builds to install an RC."
+                    } else if replacing_active {
+                        "Close this game before repairing its active version."
+                    } else {
+                        "Already installed or another operation is running."
+                    })
+                    .clicked()
+                {
+                    *action = Some(CardAction::Install(r.clone()));
+                    ui.close();
+                }
+            }
+        }
+    });
 }
 fn installed_card(
     ui: &mut egui::Ui,
@@ -567,6 +769,7 @@ fn installed_card(
     active_view: bool,
     mut enabled: bool,
     running: bool,
+    all: &[plugins::Release],
     dir: &Path,
     action: &mut Option<CardAction>,
 ) {
@@ -576,26 +779,21 @@ fn installed_card(
         frame = frame.stroke(egui::Stroke::new(1.0_f32, ui.visuals().hyperlink_color));
     }
     frame.show(ui, |ui| {
-        ui.set_min_width((width - 26.).max(80.));
-        ui.set_min_height(126.);
-        card_heading(
-            ui,
-            &p.manifest.id,
-            &p.manifest.name,
-            &p.manifest.version,
-            if running {
-                "Game detected"
-            } else {
-                "Installed"
-            },
-        );
-        ui.label(&p.manifest.description);
-        ui.add_space(5.);
+        ui.set_min_width((width - 18.).max(80.));
+        ui.set_min_height(100.);
+        card_heading(ui, &p.manifest.id, &p.manifest.name, if running { "Game detected" } else if active_view { "Open in Buddy" } else { "Installed" }, Some(p));
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_sized([92., 30.], egui::Button::new("Open"))
-                .clicked()
-            {
+            ui.weak("Installed");
+            ui.monospace(format!("v{}",p.manifest.version));
+            if let Some(r) = release {
+                ui.separator();
+                ui.weak("Available");
+                ui.monospace(format!("v{}",r.version));
+            }
+        });
+        description(ui, &p.manifest.description);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_sized([74., 26.], egui::Button::new("Open")).clicked() {
                 *action = Some(CardAction::Open(p.clone()));
             }
             if let Some(r) = release.filter(|r| {
@@ -603,54 +801,14 @@ fn installed_card(
                 let old = semver::Version::parse(&p.manifest.version);
                 matches!((new,old),(Ok(n),Ok(o)) if n>o || (n==o && !plugins::installed_matches_release(p,r)))
             }) {
-                if ui
-                    .add_enabled(
-                        !busy && (previews || !preview_release(r)) && !(active_view && r.version == p.manifest.version),
-                        egui::Button::new(if preview_release(r) && !previews {
-                            "Enable previews"
-                        } else if r.version == p.manifest.version {
-                            "Repair"
-                        } else if preview_release(r) {
-                            "Update preview"
-                        } else {
-                            "Update"
-                        }),
-                    )
-                    .clicked()
-                {
+                let label = if preview_release(r) && !previews { "Enable previews" } else if r.version == p.manifest.version { "Repair" } else { "Update" };
+                if ui.add_enabled(!busy && (previews || !preview_release(r)) && !(active_view && r.version == p.manifest.version), egui::Button::new(label)).clicked() {
                     *action = Some(CardAction::Install(r.clone()));
                 }
             }
-            if let Ok(versions) = plugins::versions(dir, &p.manifest.id) {
-                if versions.len() > 1 {
-                    ui.menu_button("Versions", |ui| {
-                        for v in versions {
-                            if ui
-                                .add_enabled(
-                                    !busy && v.manifest.version != p.manifest.version,
-                                    egui::Button::new(&v.manifest.version),
-                                )
-                                .clicked()
-                            {
-                                *action = Some(CardAction::Activate(v));
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-            }
-            if ui
-                .add_enabled(
-                    !game_watch::names(p).is_empty(),
-                    egui::Checkbox::new(&mut enabled, "Auto-start"),
-                )
-                .on_hover_text(if game_watch::names(p).is_empty() {
-                    "This integration has not declared its game executable."
-                } else {
-                    "Open inside Buddy when this game starts."
-                })
-                .changed()
-            {
+            versions_menu(ui, &p.manifest.id, Some(p), active_view, busy, previews, all, dir, action);
+            if ui.add_enabled(!game_watch::names(p).is_empty(), egui::Checkbox::new(&mut enabled, "Auto-start"))
+                .on_hover_text(if game_watch::names(p).is_empty() { "This integration has not declared its game executable." } else { "Open inside Buddy when this game starts." }).changed() {
                 *action = Some(CardAction::Autostart(p.manifest.id.clone(), enabled));
             }
         });
@@ -661,22 +819,31 @@ fn available_card(
     r: &plugins::Release,
     busy: bool,
     previews: bool,
+    all: &[plugins::Release],
+    dir: &Path,
     action: &mut Option<CardAction>,
 ) {
     let width = ui.available_width();
     card_frame(ui).show(ui, |ui| {
-        ui.set_min_width((width - 26.).max(80.));
-        ui.set_min_height(126.);
+        ui.set_min_width((width - 18.).max(80.));
+        ui.set_min_height(100.);
         let preview = preview_release(r);
         card_heading(
             ui,
             &r.id,
             &r.name,
-            &r.version,
             if preview { "Preview" } else { "Available" },
+            None,
         );
-        ui.label(&r.description);
-        ui.add_space(5.);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Available");
+            ui.monospace(format!("v{}", r.version));
+            if !r.author.is_empty() {
+                ui.separator();
+                ui.weak(&r.author);
+            }
+        });
+        description(ui, &r.description);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -687,15 +854,14 @@ fn available_card(
                         "Install preview"
                     } else {
                         "Install"
-                    }),
+                    })
+                    .min_size(egui::vec2(74., 26.)),
                 )
                 .clicked()
             {
                 *action = Some(CardAction::Install(r.clone()));
             }
-            if !r.author.is_empty() {
-                ui.weak(&r.author);
-            }
+            versions_menu(ui, &r.id, None, false, busy, previews, all, dir, action);
             if r.homepage.starts_with("https://") {
                 ui.hyperlink_to("Project", &r.homepage);
             }
@@ -757,7 +923,13 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.weak("Buddy");
-                        let icon = game_icon(ctx, &view.id);
+                        let icon = game_icon(
+                            ctx,
+                            &view.id,
+                            self.installed.iter().find(|p| {
+                                p.manifest.id == view.id && p.manifest.version == view.version
+                            }),
+                        );
                         let select = ui.add(game_button(&icon, &view.name));
                         if self.pad.switch {
                             egui::Popup::open_id(ctx, egui::Popup::default_response_id(&select));
@@ -766,7 +938,7 @@ impl eframe::App for App {
                             self.theme.apply(ui);
                             ui.set_min_width(158.);
                             for game in &self.installed {
-                                let icon = game_icon(ctx, &game.manifest.id);
+                                let icon = game_icon(ctx, &game.manifest.id, Some(game));
                                 let button = ui.add(
                                     game_button(&icon, &game.manifest.name)
                                         .selected(game.manifest.id == view.id),
@@ -836,6 +1008,14 @@ impl eframe::App for App {
                     view.name
                 );
                 self.preview = None;
+                #[cfg(target_os = "windows")]
+                identity::apply(
+                    ctx,
+                    self.installed
+                        .iter()
+                        .find(|p| Some(p.manifest.id.as_str()) == self.prefs.last_game.as_deref()),
+                );
+                #[cfg(not(target_os = "windows"))]
                 identity::apply(ctx, None);
                 self.theme = Default::default();
                 ctx.set_fonts(Default::default());
@@ -898,10 +1078,27 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 self.theme.apply(ui);
                 ui.horizontal(|ui| {
-                    if self.busy {
-                        ui.spinner();
+                    if let Some(transfer) = &self.transfer {
+                        let (details, fraction) = transfer.details();
+                        if let Some(fraction) = fraction {
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .desired_width(80.)
+                                    .desired_height(7.),
+                            );
+                        } else {
+                            ui.spinner();
+                        }
+                        ui.add(egui::Label::new(details).truncate());
+                    } else {
+                        if self.busy {
+                            ui.spinner();
+                        }
+                        ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
                     }
-                    ui.label(self.scan_status.as_deref().unwrap_or(&self.message));
+                    if self.transfer.is_some() && ctx.content_rect().width() < 800. {
+                        return;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(hint) = self.pad.family {
                             ui.weak(hint);
@@ -948,9 +1145,20 @@ fn main() -> eframe::Result<()> {
         })
         .flatten();
     let window = initial.as_ref().and_then(embedded::window);
+    #[cfg(target_os = "windows")]
+    let startup_icon = {
+        let selected = initial.as_ref().or_else(|| {
+            installed
+                .iter()
+                .find(|p| Some(p.manifest.id.as_str()) == app.prefs.last_game.as_deref())
+        });
+        identity::windows_icon(selected.map(|p| p.manifest.id.as_str()), selected)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let startup_icon = egui::IconData::default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_icon(egui::IconData::default())
+            .with_icon(startup_icon)
             .with_fullscreen(gamescope())
             .with_inner_size(window.as_ref().map_or([850., 550.], |w| w.size))
             .with_min_inner_size(window.as_ref().map_or([520., 360.], |w| w.minimum)),
@@ -1031,6 +1239,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transfer_uses_real_bytes_and_never_guesses_a_total() {
+        let mut t = Transfer {
+            name: "Dota 2".into(),
+            version: "1.0.0".into(),
+            phase: plugins::InstallProgress::Downloading {
+                received: 3 * 1024 * 1024,
+                expected: Some(8 * 1024 * 1024),
+            },
+        };
+        let (text, percent) = t.details();
+        assert!(text.contains("3.0/8.0 MiB (38%)"));
+        assert_eq!(percent, Some(0.375));
+        t.phase = plugins::InstallProgress::Downloading {
+            received: 3 * 1024 * 1024,
+            expected: None,
+        };
+        assert!(t.details().0.ends_with("3.0 MiB"));
+        assert_eq!(t.details().1, None);
+        t.phase = plugins::InstallProgress::Verifying;
+        assert!(t.details().0.starts_with("Verifying"));
+        t.phase = plugins::InstallProgress::Installing;
+        assert!(t.details().0.starts_with("Installing"));
+    }
+    #[test]
+    fn game_version_menu_keeps_distinct_older_compatible_releases() {
+        let releases = vec![
+            release("dota2", "1.2.0", false),
+            release("dota2", "1.3.0-rc1", true),
+            release("dota2", "1.0.0", false),
+            release("dota2", "1.2.0", false),
+            release("ravenswatch", "1.0.0", false),
+        ];
+        assert_eq!(
+            catalog_versions(&releases, "dota2")
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1.3.0-rc1", "1.2.0", "1.0.0"]
+        );
+    }
     #[test]
     fn catalog_cache_and_preview_selection() {
         let tmp = tempfile::tempdir().unwrap();

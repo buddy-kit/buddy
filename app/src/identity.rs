@@ -19,8 +19,11 @@ fn load(dir: &Path) -> Option<egui::IconData> {
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    decode(&bytes)
+}
+
+fn decode(bytes: &[u8]) -> Option<egui::IconData> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(1024);
     limits.max_image_height = Some(1024);
@@ -35,16 +38,35 @@ fn load(dir: &Path) -> Option<egui::IconData> {
     })
 }
 
+// Windows uses an explicit nonempty icon even on a fresh install, and
+// old game packages without valid artwork get the appropriate known fallback.
+#[cfg(target_os = "windows")]
+pub fn windows_icon(id: Option<&str>, plugin: Option<&crate::plugins::Installed>) -> egui::IconData {
+    plugin.filter(|p| Some(p.manifest.id.as_str()) == id).and_then(|p| load(&p.dir))
+        .or_else(|| match id {
+            Some("dota2") => decode(include_bytes!("../assets/dota2-fallback.png")),
+            Some("ravenswatch") => decode(include_bytes!("../assets/ravenswatch-fallback.png")),
+            _ => None,
+        })
+        .unwrap_or_else(|| decode(include_bytes!("../assets/buddy.png")).expect("embedded Buddy PNG"))
+}
+
 pub fn apply(ctx: &egui::Context, plugin: Option<&crate::plugins::Installed>) {
     let title = plugin.map_or_else(
         || "Buddy".into(),
         |p| format!("Buddy · {}", p.manifest.name),
     );
     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    #[cfg(target_os = "windows")]
+    {
+        let icon = windows_icon(plugin.map(|p| p.manifest.id.as_str()),plugin);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
+    }
+    #[cfg(not(target_os = "windows"))]
     let icon = plugin.and_then(|p| load(&p.dir));
     #[cfg(target_os = "macos")]
     dock(icon);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     ctx.send_viewport_cmd(egui::ViewportCommand::Icon(icon.map(Into::into)));
 }
 
@@ -86,6 +108,24 @@ fn dock(icon: Option<egui::IconData>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_icons_have_real_default_and_distinct_game_fallbacks() {
+        let default = windows_icon(None,None);
+        let dota = windows_icon(Some("dota2"),None);
+        let raven = windows_icon(Some("ravenswatch"),None);
+        assert!(default.width > 1 && default.rgba.iter().any(|n| *n != 0));
+        assert_ne!(default.rgba,dota.rgba);
+        assert_ne!(dota.rgba,raven.rgba);
+        assert_eq!(default.rgba,windows_icon(Some("unknown-game"),None).rgba);
+        let temp=tempfile::tempdir().unwrap();
+        let p=crate::plugins::Installed {dir:temp.path().into(), manifest:serde_json::from_value(serde_json::json!({"id":"dota2","name":"Dota","version":"1.0.0","api":1,"target":crate::plugins::target(),"entrypoint":"plugin.exe"})).unwrap()};
+        let custom=image::RgbaImage::from_pixel(16,16,image::Rgba([19,30,41,255]));
+        custom.save(p.dir.join("buddy-icon.png")).unwrap();
+        assert_eq!(windows_icon(Some("dota2"),Some(&p)).rgba, custom.into_raw());
+        std::fs::write(p.dir.join("buddy-icon.png"), b"bad image").unwrap();
+        assert_eq!(windows_icon(Some("dota2"),Some(&p)).rgba,dota.rgba);
+    }
     #[test]
     fn switch_icons_and_fall_back_for_broken_or_missing_art() {
         let temp = tempfile::tempdir().unwrap();
