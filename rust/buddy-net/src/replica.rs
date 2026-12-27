@@ -92,6 +92,10 @@ fn confirm_grant(grant: Option<fs::File>) {
 }
 
 impl Replica {
+    pub(crate) async fn local_request(&self, id: &str, body: &[u8]) -> Result<Vec<u8>> {
+        self.service.ok_or_else(|| anyhow::anyhow!("No service"))?
+            .request(self, id, body).await
+    }
     /// Peers that returned a validated catalog during this pairing.
     pub fn confirmed_pairs(&self) -> BTreeSet<String> {
         let dir = self.dir.join("pair");

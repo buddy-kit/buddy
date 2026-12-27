@@ -17,6 +17,26 @@ Choose the Windows setup executable, Linux x64 ZIP or Arch package, or the DMG f
 
 Open **Your games**, select **Refresh**, then install and open a game. Buddy reopens your last game on startup. Use the bottom game menu to switch games or return to **Plugin Manager**. Press both sticks together to open the menu with a controller. Use the D-pad to move, shoulders to cycle focus, the south button to select and east to go back. Text fields still require text input. See [controller and theme support](docs/plugin-ui.md#optional-game-picker-theme).
 
+## Networking
+
+Choose once on first desktop launch. Change it in **Settings → General → Networking**
+in supported games or **Plugin Manager → Settings**. This choice stays on this
+computer. It does not erase pairings or cached recordings.
+
+- **Always available** starts at user sign-in and keeps syncing after Buddy quits.
+  SteamOS and Linux use a systemd user unit. macOS 13+ uses a signed app bundle
+  and an SMAppService login agent. Install Buddy.app in Applications and enable
+  Buddy in Login Items & Extensions if requested. Windows uses a per-user startup entry.
+- **While Buddy is open** runs the supervisor inside the desktop app. Recommended
+  on Windows and when background registration is unavailable.
+- **Disabled** stops SDK-managed sync. Local recording and playback continue.
+  Plugin updates and older plugins with their own networking are independent.
+
+Run `buddy --status` to check the local owner. Use `buddy --network-mode standalone`,
+`embedded` or `disabled` to change it explicitly. `buddy --shutdown` disables sync.
+The service manager runs `buddy --network`. Before manually removing Buddy, turn
+networking off to remove its login entry. See [plugin integration](docs/plugin-sync.md).
+
 ## How Buddy loads games
 
 The new **Buddy** executable builds independently, with no Dota or Ravenswatch library linked into it. It installs versioned packages in per-user storage after validating the exact platform/API, archive paths and SHA-256 from the trusted catalog. A local `--buddy-plugin-info` probe verifies identity/version/API before activation. A failed install does not replace the active version; prior versions remain available for rollback. A running plugin can continue using its old directory until it closes. **Open** displays the game inside Buddy while the integration runs in its own process. Plugins can supply an icon and [picker theme](docs/plugin-ui.md). Plugin API 1 remains compatible. Games manage their own data and permissions. See [device sync](docs/plugin-sync.md) and [the Linux Vulkan layer](rust/vulkan-layer/README.md).
@@ -83,7 +103,7 @@ the handshake, installs into temporary storage and checks discovery.
 
 ### Desktop plugin artwork
 
-Packages can include a square `buddy-icon.png` next to `buddy-window.json` (up to 1024 × 1024 and 2 MiB). The host uses the active plugin's name for **Buddy · Game** and retains its icon in settings and game management. Missing or invalid icons restore the platform default. macOS updates the running Dock tile only. Other desktops may use launcher artwork instead of the native window icon. Background sync runs inside the existing viewer or game worker without opening a second window.
+Packages can include a square `buddy-icon.png` next to `buddy-window.json` (up to 1024 × 1024 and 2 MiB). The host uses the active plugin's name for **Buddy · Game** and retains its icon in settings and game management. Missing or invalid icons restore the platform default. macOS updates the running Dock tile only. Other desktops may use launcher artwork instead of the native window icon. Participating plugins can sync without a visible window.
 
 Linux plugin runtime: Dota needs GTK 3 (`gtk3` on Arch; the distro GTK3 package on other Linux distributions). The v0.1.2-rc2 Linux release was linked on Ubuntu to `libxdo.so.3`, while current Arch xdotool supplies `libxdo.so.4`. Do not symlink incompatible SONAMEs. Use a newer Dota release built without the unused tray libxdo feature; the existing RC2 archive remains unchanged. The manager now reports the executable loader's diagnostic if a runtime dependency is missing.
 

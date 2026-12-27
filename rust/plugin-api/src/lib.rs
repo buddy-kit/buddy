@@ -26,6 +26,15 @@ pub enum Request {
         multiple: bool,
         general: General,
     },
+    // Sent only after a plugin explicitly opts in to network_host_v1.
+    NetworkWindow {
+        protocol: u32,
+        input: RawInput,
+        closing: bool,
+        multiple: bool,
+        general: General,
+        mode: NetworkMode,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Frame {
@@ -55,6 +64,34 @@ impl General {
     pub fn percent(self) -> i32 {
         100 + i32::from(self.scale_step.clamp(-2, 4)) * 5
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    Standalone,
+    Embedded,
+    Disabled,
+}
+impl NetworkMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standalone => "Always available",
+            Self::Embedded => "While Buddy is open",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+pub fn network_mode(ctx: &egui::Context) -> Option<NetworkMode> {
+    ctx.data(|d| d.get_temp(egui::Id::new("buddy.network.mode")))
+}
+pub fn open_network(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.network.open"), true));
+}
+pub fn receive_network(input: &mut impl Read) -> io::Result<(WindowFrame, Option<General>, bool)> {
+    let output: (WindowFrame, Option<General>, bool) = dk2b_overlay_wire::read(input)?;
+    validate(&output.0.frame)?;
+    Ok(output)
 }
 
 pub fn general(ctx: &egui::Context) -> Option<General> {
@@ -170,6 +207,27 @@ pub fn run_with_input(
 ) -> io::Result<()> {
     loop {
         let request = dk2b_overlay_wire::read::<Request>(&mut input);
+        let network = matches!(request, Ok(Request::NetworkWindow { .. }));
+        let request = match request {
+            Ok(Request::NetworkWindow {
+                protocol,
+                input,
+                closing,
+                multiple,
+                general,
+                mode,
+            }) => {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.network.mode"), mode));
+                Ok(Request::SettingsWindow {
+                    protocol,
+                    input,
+                    closing,
+                    multiple,
+                    general,
+                })
+            }
+            req => req,
+        };
         let shared = matches!(request, Ok(Request::SettingsWindow { .. }));
         if let Ok(Request::SettingsWindow { general, .. }) = &request {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.general"), *general));
@@ -208,7 +266,16 @@ pub fn run_with_input(
                     let change = ctx.data_mut(|d| {
                         d.remove_temp::<General>(egui::Id::new("buddy.general.change"))
                     });
-                    dk2b_overlay_wire::write(&mut output, &(frame, change))?;
+                    if network {
+                        let open = ctx
+                            .data_mut(|d| {
+                                d.remove_temp::<bool>(egui::Id::new("buddy.network.open"))
+                            })
+                            .unwrap_or_default();
+                        dk2b_overlay_wire::write(&mut output, &(frame, change, open))?;
+                    } else {
+                        dk2b_overlay_wire::write(&mut output, &(frame, change))?;
+                    }
                 } else {
                     dk2b_overlay_wire::write(&mut output, &frame)?;
                 }
@@ -336,4 +403,42 @@ fn shared_preferences_round_trip_only_on_opted_in_windows() {
     let prefs = change.unwrap();
     assert!(prefs.prerelease);
     assert_eq!(prefs.percent(), 120);
+}
+
+#[test]
+fn network_window_only_requests_the_host_chooser() {
+    let ctx = egui::Context::default();
+    let mut requests = vec![];
+    for mode in [
+        NetworkMode::Standalone,
+        NetworkMode::Embedded,
+        NetworkMode::Disabled,
+    ] {
+        request(
+            &mut requests,
+            &Request::NetworkWindow {
+                protocol: PROTOCOL,
+                input: Default::default(),
+                closing: false,
+                multiple: false,
+                general: General::default(),
+                mode,
+            },
+        )
+        .unwrap();
+    }
+    request(&mut requests, &Request::Exit).unwrap();
+    let mut bytes = vec![];
+    run(&ctx, &requests[..], &mut bytes, |ctx| {
+        if network_mode(ctx) == Some(NetworkMode::Embedded) {
+            open_network(ctx);
+        }
+    })
+    .unwrap();
+    let mut input = &bytes[..];
+    for expected in [false, true, false] {
+        let (_, prefs, open) = receive_network(&mut input).unwrap();
+        assert_eq!(open, expected);
+        assert!(prefs.is_none());
+    }
 }

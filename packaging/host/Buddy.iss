@@ -21,3 +21,6 @@ Source: "{#Binary}"; DestDir: "{app}"; DestName: "buddy.exe"; Flags: ignoreversi
 Name: "{group}\Buddy"; Filename: "{app}\buddy.exe"
 [Run]
 Filename: "{app}\buddy.exe"; Description: "Open Buddy"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\buddy.exe"; Parameters: "--shutdown"; Flags: runhidden waituntilterminated skipifdoesntexist
