@@ -5,7 +5,7 @@ use anyhow::{Result, bail, ensure};
 use std::time::Duration;
 
 pub(super) const PREFIX: &[u8] = b"buddy-device-request/1:";
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PairRequest {
     pub id: String,
     pub name: String,
