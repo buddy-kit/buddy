@@ -31,4 +31,5 @@ objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std"
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSGeometry"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+raw-window-handle = "0.6"

@@ -4,6 +4,8 @@
 
 ### Added
 
+- Follow plugin downloads by byte count, then watch verification and installation progress.
+- On Windows, Buddy uses the selected game’s icon for its window and taskbar entry. Pinned shortcuts keep their existing icons.
 - Plugins can fetch missing artwork from confirmed personal devices into one shared cache. Existing valid files and locally installed assets are reused.
 - Choose background, desktop-only or disabled networking per computer. Windows recommends desktop-only. Compatible plugins can keep syncing at sign-in without opening a window.
 - Launch a supported game through its active Bridge and manage local sync from the command line.
@@ -11,6 +13,7 @@
 
 ### Changed
 
+- Compare installed and available versions, update, repair or switch versions from a single game card. [#8](https://github.com/buddy-kit/buddy/pull/8)
 - **Website** — Switch between Sun Wukong and The Snow Queen in the [Ravenswatch demo](https://buddy-kit.github.io/demo/index.html?game=ravenswatch). Both victories include the full timeline and HUD.
 
 ### Fixed

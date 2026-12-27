@@ -450,7 +450,28 @@ fn handshake(in_dir: &Path, m: &Manifest) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallProgress {
+    Downloading {
+        received: u64,
+        expected: Option<u64>,
+    },
+    Verifying,
+    Installing,
+}
+
+#[cfg(test)]
 pub fn install(base: &Path, r: &Release) -> Result<Installed> {
+    install_with_progress(base, r, |_| {})
+}
+
+/// Reports real transfer bytes and actual installer phases. The caller owns UI
+/// state; this worker continues checksumming and extracting the exact archive.
+pub fn install_with_progress(
+    base: &Path,
+    r: &Release,
+    mut progress: impl FnMut(InstallProgress),
+) -> Result<Installed> {
     check_release(r)?;
     ensure!(r.api == API, "incompatible plugin API");
     let p = r
@@ -459,7 +480,9 @@ pub fn install(base: &Path, r: &Release) -> Result<Installed> {
         .find(|p| p.target == target())
         .context("no package for this platform")?;
     if let Ok(old) = read_version(base, &r.id, &r.version) {
+        progress(InstallProgress::Verifying);
         if matches_package(&old, p) {
+            progress(InstallProgress::Installing);
             activate(base, &r.id, &r.version).context("activate verified cached package")?;
             return Ok(old);
         }
@@ -470,6 +493,10 @@ pub fn install(base: &Path, r: &Release) -> Result<Installed> {
     fs::create_dir_all(&plugin_dir).context("create plugin install directory")?;
     let mut work =
         tempfile::NamedTempFile::new_in(&plugin_dir).context("create temporary download file")?;
+    progress(InstallProgress::Downloading {
+        received: 0,
+        expected: None,
+    });
     let mut res = http()?
         .get(&p.url)
         .send()
@@ -477,9 +504,19 @@ pub fn install(base: &Path, r: &Release) -> Result<Installed> {
         .error_for_status()
         .context("plugin archive HTTP status")?;
     ensure!(res.url().scheme() == "https", "insecure redirect");
+    let expected = res.content_length();
+    ensure!(
+        expected.is_none_or(|n| n <= MAX_PACKAGE),
+        "package too large"
+    );
+    progress(InstallProgress::Downloading {
+        received: 0,
+        expected,
+    });
     let mut h = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut total = 0;
+    let mut last_update = std::time::Instant::now();
     loop {
         let n = res
             .read(&mut buf)
@@ -492,7 +529,20 @@ pub fn install(base: &Path, r: &Release) -> Result<Installed> {
         h.update(&buf[..n]);
         work.write_all(&buf[..n])
             .context("write temporary plugin archive")?;
+        // Bound the UI event queue even on a very fast connection.
+        if last_update.elapsed() >= Duration::from_millis(100) {
+            progress(InstallProgress::Downloading {
+                received: total,
+                expected,
+            });
+            last_update = std::time::Instant::now();
+        }
     }
+    progress(InstallProgress::Downloading {
+        received: total,
+        expected,
+    });
+    progress(InstallProgress::Verifying);
     ensure!(
         format!("{:x}", h.finalize()).eq_ignore_ascii_case(&p.sha256),
         "package checksum mismatch"
@@ -500,6 +550,7 @@ pub fn install(base: &Path, r: &Release) -> Result<Installed> {
     work.as_file()
         .sync_all()
         .context("flush verified plugin archive")?;
+    progress(InstallProgress::Installing);
     install_verified_archive(base, r, p, work.path())
         .with_context(|| format!("install plugin {} {}", r.id, r.version))
 }
@@ -583,6 +634,34 @@ fn install_verified_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "downloads one real public plugin into a fresh temporary directory"]
+    fn published_install_reports_progress() {
+        let temp = tempfile::tempdir().unwrap();
+        let releases = select_releases(catalog_all(OFFICIAL_CATALOG).unwrap(), true).unwrap();
+        let release = releases.iter().find(|r| r.id == "dota2").unwrap();
+        let mut events = Vec::new();
+        let installed = install_with_progress(temp.path(), release, |p| events.push(p)).unwrap();
+        assert!(installed_matches_release(&installed, release));
+        let downloaded: Vec<_> = events
+            .iter()
+            .filter_map(|p| match p {
+                InstallProgress::Downloading { received, expected } => Some((*received, *expected)),
+                _ => None,
+            })
+            .collect();
+        assert!(downloaded.windows(2).all(|w| w[0].0 <= w[1].0));
+        let (bytes, expected) = downloaded.last().copied().unwrap();
+        assert!(bytes > 0);
+        if let Some(expected) = expected {
+            assert_eq!(bytes, expected);
+        }
+        assert!(events.ends_with(&[InstallProgress::Verifying, InstallProgress::Installing]));
+        println!(
+            "Verified real package transfer of {bytes} bytes (Content-Length {expected:?}), {} progress events",
+            events.len()
+        );
+    }
     /// Uses only the public organization catalog and a newly-created temp dir.
     /// Run manually; the normal offline suite never downloads or runs releases.
     #[test]
