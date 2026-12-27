@@ -41,3 +41,28 @@ own their networking. A shared DeviceStore still serializes Replica listeners.
 Concurrent games using the same identity need a multi-protocol Iroh endpoint
 before a second Replica adapter can serve that identity simultaneously. Social
 grants in Ravenswatch remain in the interactive session.
+
+## Private game assets
+
+Add `Replica::with_assets(discover)` alongside `with_catalog`. The discovery
+callback runs on a blocking worker. Return `buddy_net::assets::Assets::new`
+with a dedicated cache directory shared by all of this plugin's devices, a
+per-file byte limit and a format validator. Register each wanted logical name
+with an optional original file from the local installation. Use an allowlist,
+reject paths outside the installation and never register a downloaded copy as
+an original. A viewer without a game registers the same names with `None`.
+
+Read from the installation first, then `cache.join(Assets::cache_name(name))`.
+Names are stable across different local filenames. Change the name if old
+bytes become incompatible. Files arrive individually by atomic replacement.
+Watch the directory or refresh on a library scan. Deleting a device leaves the
+shared cache available to other devices.
+
+Only catalog-confirmed device pairs participate. Sharing a replay, following
+a device and adding a friend grant no asset access. The empty archive cursor
+(`{"List":""}`) probes support. Legacy workers return an empty list. A ready
+peer answers `assets-v1:`. The receiver queries only missing logical IDs, up
+to 512 at a time, and serializes pulls across peers. Pages carry a length and
+content digest, with 30 KiB of payload at most. Each plugin can register up to
+4096 names and must accept at most 4 MiB per file. Interrupted transfers retry
+on later scans. Asset failures are independent of replay and save sync.
