@@ -8,6 +8,10 @@
 - Launch a supported game through its active Bridge and manage local sync from the command line.
 - Shared device and connection action icons for plugin settings, with local platform and hardware detection.
 
+### Changed
+
+- **Website** — Switch between Sun Wukong and The Snow Queen in the [Ravenswatch demo](https://buddy-kit.github.io/demo/index.html?game=ravenswatch). Both victories include the full timeline and HUD.
+
 ### Fixed
 
 - Keep rapid changes to shared settings in sync with the embedded plugin.
