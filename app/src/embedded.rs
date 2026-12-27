@@ -44,7 +44,7 @@ pub struct Preview {
     close_sent: bool,
     pub approved: bool,
     due: Instant,
-    last: Option<(egui::Vec2, f32, bool)>,
+    last: Option<(egui::Vec2, f32, bool, Option<General>)>,
 
     pub name: String,
     pub id: String,
@@ -324,7 +324,15 @@ impl Preview {
         if self.events.len() > 1024 {
             self.events.drain(..self.events.len() - 1024);
         }
-        let state = (rect.size(), ui.ctx().pixels_per_point(), raw.focused);
+        // The reply and the next input can share a host frame. The parent
+        // persists changes after draw, so forward the acknowledged value now.
+        let general = self.change.unwrap_or(general);
+        let state = (
+            rect.size(),
+            ui.ctx().pixels_per_point(),
+            raw.focused,
+            self.shared.then_some(general),
+        );
         let now = Instant::now();
         if !self.pending
             && self.error.is_none()
