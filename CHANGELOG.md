@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- **Website** — The Ravenswatch HUD and replay panel now show the same whole damage total.
 - Keep rapid changes to shared settings in sync with the embedded plugin.
 - Show which version resumes when the running game plugin differs from the selected version.
 - Publish the legacy plugin catalog from main so SDK tags avoid blocked Pages deployments.
