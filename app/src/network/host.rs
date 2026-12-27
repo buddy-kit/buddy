@@ -93,10 +93,17 @@ pub(super) fn run(root: &Path, mode: Mode, stop: mpsc::Receiver<()>) -> anyhow::
     let mut workers = BTreeMap::<String, Worker>::new();
     let mut retry = BTreeMap::new();
     let mut guard = None;
+    let started = Instant::now();
     let ready = root.join("network.ready");
     while read(root) == Some(mode) {
         if guard.is_none() {
             guard = lock(root)?;
+            if guard.is_none()
+                && mode == Mode::Standalone
+                && started.elapsed() > Duration::from_secs(6)
+            {
+                return Ok(());
+            }
         }
         if guard.is_some() {
             let desired: BTreeMap<_, _> = plugins::installed(&root.join("plugins"))
@@ -128,7 +135,12 @@ pub(super) fn run(root: &Path, mode: Mode, stop: mpsc::Receiver<()>) -> anyhow::
                     .values()
                     .all(|w| w.seen.is_some_and(|t| t.elapsed() < Duration::from_secs(7)))
             {
-                fs::write(&ready, b"v1")?;
+                let stamp = File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&ready)?;
+                stamp.set_modified(std::time::SystemTime::now())?;
             } else {
                 let _ = fs::remove_file(&ready);
             }

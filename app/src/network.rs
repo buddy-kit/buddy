@@ -59,6 +59,16 @@ pub fn command(root: &Path) -> Result<bool> {
             host::run(root, Mode::Standalone, rx)?;
         }
         Some("--shutdown") => apply(root, Mode::Disabled)?,
+        Some("--network-mode") => {
+            let mode = match args.next().as_deref().and_then(|a| a.to_str()) {
+                Some("standalone") => Mode::Standalone,
+                Some("embedded") => Mode::Embedded,
+                Some("disabled") => Mode::Disabled,
+                _ => anyhow::bail!("Expected standalone, embedded or disabled"),
+            };
+            ensure!(args.next().is_none(), "Unexpected network arguments");
+            apply(root, mode)?;
+        }
         Some("--status") => println!(
             "{} · {}",
             read(root).map_or("Not configured", Mode::label),
@@ -117,6 +127,7 @@ pub struct Settings {
     embedded: Option<host::Embedded>,
     check: Instant,
     running: bool,
+    since: Instant,
 }
 impl Settings {
     pub fn new(root: &Path) -> Self {
@@ -132,13 +143,24 @@ impl Settings {
             embedded: None,
             check: Instant::now(),
             running: false,
+            since: Instant::now(),
         }
     }
     pub fn mode(&self) -> Mode {
         self.current.unwrap_or(Mode::Disabled)
     }
+    pub fn needs_attention(&self) -> bool {
+        self.mode() != Mode::Disabled
+            && !self.running
+            && self.since.elapsed() > Duration::from_secs(12)
+    }
     fn refresh(&mut self, root: &Path) {
-        self.current = read(root);
+        let next = read(root);
+        if self.current != next {
+            self.since = Instant::now();
+            self.choice = next.unwrap_or(Mode::Disabled);
+        }
+        self.current = next;
         if self.current == Some(Mode::Embedded) {
             self.embedded
                 .get_or_insert_with(|| host::Embedded::start(root.to_owned()));
@@ -146,6 +168,9 @@ impl Settings {
             self.embedded = None;
         }
         self.running = host::live(root);
+        if self.running {
+            self.since = Instant::now();
+        }
         self.check = Instant::now() + Duration::from_secs(2);
     }
     pub fn show(&mut self, ctx: &egui::Context, root: &Path) -> bool {
@@ -172,7 +197,13 @@ impl Settings {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.set_max_width(490.);
-                        ui.add_space(((ui.available_height() - 350.) / 2.).clamp(0., 100.));
+                        ui.add_space(((ctx.content_rect().height() - 350.) / 2.).clamp(0., 100.));
+                        ui.visuals_mut().selection.bg_fill = egui::Color32::from_rgb(82, 61, 44);
+                        ui.visuals_mut().selection.stroke = egui::Stroke::new(1.5_f32, ACCENT);
+                        ui.visuals_mut().widgets.inactive.bg_fill =
+                            egui::Color32::from_rgb(39, 36, 39);
+                        ui.visuals_mut().widgets.hovered.bg_stroke =
+                            egui::Stroke::new(1.5_f32, ACCENT);
                         ui.heading(
                             egui::RichText::new(if self.current.is_none() {
                                 "Welcome to Buddy"
@@ -204,6 +235,12 @@ impl Settings {
                             .selected(selected)
                             .min_size(egui::vec2(ui.available_width(), 51.));
                             let response = ui.add_enabled(enabled, button);
+                            if selected
+                                && ctx.memory(|m| m.focused().is_none())
+                                && response.enabled()
+                            {
+                                response.request_focus();
+                            }
                             if response.clicked() {
                                 self.choice = mode;
                             }
@@ -226,10 +263,14 @@ impl Settings {
                             ui.colored_label(ACCENT, &self.warning);
                         }
                         #[cfg(target_os = "macos")]
-                        if service::approval()
-                            && ui.button("Open Login Items & Extensions").clicked()
-                        {
-                            service::open_settings();
+                        if service::approval() {
+                            ui.colored_label(
+                                ACCENT,
+                                "Allow Buddy to run in the background, then apply again.",
+                            );
+                            if ui.button("Open Login Items & Extensions").clicked() {
+                                service::open_settings();
+                            }
                         }
                         ui.add_space(8.);
                         ui.horizontal(|ui| {

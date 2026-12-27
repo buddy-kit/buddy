@@ -404,3 +404,41 @@ fn shared_preferences_round_trip_only_on_opted_in_windows() {
     assert!(prefs.prerelease);
     assert_eq!(prefs.percent(), 120);
 }
+
+#[test]
+fn network_window_only_requests_the_host_chooser() {
+    let ctx = egui::Context::default();
+    let mut requests = vec![];
+    for mode in [
+        NetworkMode::Standalone,
+        NetworkMode::Embedded,
+        NetworkMode::Disabled,
+    ] {
+        request(
+            &mut requests,
+            &Request::NetworkWindow {
+                protocol: PROTOCOL,
+                input: Default::default(),
+                closing: false,
+                multiple: false,
+                general: General::default(),
+                mode,
+            },
+        )
+        .unwrap();
+    }
+    request(&mut requests, &Request::Exit).unwrap();
+    let mut bytes = vec![];
+    run(&ctx, &requests[..], &mut bytes, |ctx| {
+        if network_mode(ctx) == Some(NetworkMode::Embedded) {
+            open_network(ctx);
+        }
+    })
+    .unwrap();
+    let mut input = &bytes[..];
+    for expected in [false, true, false] {
+        let (_, prefs, open) = receive_network(&mut input).unwrap();
+        assert_eq!(open, expected);
+        assert!(prefs.is_none());
+    }
+}

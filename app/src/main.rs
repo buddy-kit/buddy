@@ -803,6 +803,12 @@ impl eframe::App for App {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.network.needs_attention()
+                                && ui.button("Networking stopped · Review").clicked()
+                            {
+                                self.network.open = true;
+                                ctx.request_repaint();
+                            }
                             ui.weak(format!(
                                 "v{} · API {}",
                                 env!("CARGO_PKG_VERSION"),

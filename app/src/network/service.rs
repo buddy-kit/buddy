@@ -1,10 +1,16 @@
 use anyhow::{Result, ensure};
-#[cfg(not(target_os="macos"))]
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
 
 #[cfg(not(target_os = "macos"))]
 fn invoke(program: &str, args: &[&str]) -> Result<()> {
-    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    let program = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("No system directory"))?,
+    )
+    .join("System32")
+    .join(program);
+    let mut cmd = Command::new(&program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -13,7 +19,7 @@ fn invoke(program: &str, args: &[&str]) -> Result<()> {
     let output = cmd.args(args).output()?;
     ensure!(
         output.status.success(),
-        "{program}: {}",
+        "{program:?}: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
@@ -48,7 +54,7 @@ mod platform {
             .replace('%', "%%")
             .replace('$', "$$");
         Ok(format!(
-            "{MARK}\n[Unit]\nDescription=Buddy Networking\n[Service]\nExecStart=\"{escaped}\" --network\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n"
+            "{MARK}\n[Unit]\nDescription=Buddy Networking\n[Service]\nExecStart=\"{escaped}\" --network\nKillMode=mixed\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n"
         ))
     }
     pub fn set(enabled: bool) -> Result<()> {
@@ -77,7 +83,8 @@ mod platform {
             )?;
             file.persist(path)?;
             system(&["daemon-reload"])?;
-            system(&["enable", "--now", UNIT])
+            system(&["enable", UNIT])?;
+            system(&["restart", UNIT])
         } else {
             system(&["disable", "--now", UNIT])?;
             std::fs::remove_file(path)?;
