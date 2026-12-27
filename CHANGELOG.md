@@ -4,6 +4,7 @@
 
 ### Added
 
+- Plugins can fetch missing artwork from confirmed personal devices into one shared cache. Existing valid files and locally installed assets are reused.
 - Choose background, desktop-only or disabled networking per computer. Windows recommends desktop-only. Compatible plugins can keep syncing at sign-in without opening a window.
 - Launch a supported game through its active Bridge and manage local sync from the command line.
 - Shared device and connection action icons for plugin settings, with local platform and hardware detection.
