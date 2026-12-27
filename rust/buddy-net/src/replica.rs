@@ -9,7 +9,7 @@ mod devices;
 pub use devices::DeviceStore;
 pub use pairing::PairRequest;
 use crate::{
-    Transport, canonical_id,
+    Transport, assets, canonical_id,
     recordings::{self, Library},
 };
 use anyhow::{Result, ensure};
@@ -35,6 +35,7 @@ pub struct Replica {
     devices: Option<DeviceStore>,
     library: Library,
     catalog: Option<Catalog>,
+    assets: Option<assets::Factory>,
     service: Option<&'static PeerService>,
     local_name: Option<fn() -> String>,
 }
@@ -96,6 +97,13 @@ impl Replica {
         self.service.ok_or_else(|| anyhow::anyhow!("No service"))?
             .request(self, id, body).await
     }
+    pub(crate) fn asset_grant(&self, id: &str) -> bool {
+        canonical_id(id).is_ok_and(|id| {
+            self.dir.join("pair").join(id).symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 1)
+        })
+    }
+
     /// Peers that returned a validated catalog during this pairing.
     pub fn confirmed_pairs(&self) -> BTreeSet<String> {
         let dir = self.dir.join("pair");
@@ -110,6 +118,7 @@ impl Replica {
             devices: None,
             library,
             catalog: None,
+            assets: None,
             service: None,
             local_name: None,
         }
@@ -158,6 +167,14 @@ impl Replica {
         self.service = Some(service);
         self
     }
+    /// Enable missing-only asset sync after reciprocal catalog confirmation.
+    pub fn with_assets(
+        mut self, discover: impl Fn() -> Result<assets::Assets> + Send + Sync + 'static,
+    ) -> Self {
+        self.assets = Some(std::sync::Arc::new(discover));
+        self
+    }
+
     pub fn with_catalog(mut self, catalog: Catalog) -> Self {
         self.catalog = Some(catalog);
         self
@@ -275,6 +292,12 @@ impl Replica {
                 }
             }
         }
+        if let Some(load) = self.assets.clone()
+            && !self.confirmed_pairs().is_empty()
+            && let Ok(Ok(assets)) = tokio::task::spawn_blocking(move || load()).await
+        {
+            let _ = std::sync::Arc::new(assets).sync(self, &net).await;
+        }
         net.close().await;
         ensure!(
             failures.is_empty(),
@@ -305,6 +328,7 @@ impl Replica {
             *service.active.lock().unwrap() = Some(net.clone());
         }
         let mut jobs = HashMap::<String, tokio::task::JoinHandle<()>>::new();
+        let mut artwork = assets::Worker::default();
         let mut refresh_at = tokio::time::Instant::now();
         let (send, mut updates) = tokio::sync::mpsc::channel(1);
         let mut snapshot: Option<catalog::Snapshot> = None;
@@ -323,6 +347,10 @@ impl Replica {
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
+                    if msg.bytes.starts_with(assets::PREFIX) || msg.bytes == assets::PROBE {
+                        artwork.respond(self, msg);
+                        continue;
+                    }
                     if let Some(body) = msg.bytes.strip_prefix(pairing::PREFIX) {
                         if let Some(service) = self.service {
                             let reply = service.pairing.lock().unwrap().receive(self, &msg.peer, body);
@@ -362,6 +390,9 @@ impl Replica {
                     }
                 }
                 _ = tick.tick() => {
+                    if let Some(load) = &self.assets {
+                        artwork.tick(self, &net, load);
+                    }
                     if let Some(c) = self.catalog {
                         let paired = self.paired();
                         if !generating && !paired.is_empty() && tokio::time::Instant::now() >= refresh_at {
