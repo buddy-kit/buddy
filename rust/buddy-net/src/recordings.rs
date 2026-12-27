@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(fs::read(cache.join("match.live"))?, b"{\"i\":1}\n");
         assert_eq!(pull_live(&client, &host_id, &lib).await?, 0);
         client.close().await;
-        let (client, _) = loopback::open(key, routes.clone()).await?;
+        let (client, _) = loopback::open(key.clone(), routes.clone()).await?;
         assert_eq!(client.local_id(), client_id);
         let mut data = fs::OpenOptions::new().append(true).open(&path)?;
         data.write_all(b"}\n{\"i\":3}\n")?;
@@ -437,10 +437,22 @@ mod tests {
         assert_eq!(pull_live(&client, &host_id, &lib).await?, 1);
         let complete = fs::read(&path)?;
         assert_eq!(fs::read(cache.join("match.live"))?, complete);
+        // The game can exit before the last live poll. On reconnect the
+        // first history pull must replace the prefix including the final row.
+        client.close().await;
+        let mut final_data = complete.clone();
+        final_data.extend_from_slice(b"{\"i\":4}\n");
+        fs::write(&path, &final_data)?;
         fs::rename(&path, lib.originals.join("match.archive"))?;
+        let (client, _) = loopback::open(key, routes.clone()).await?;
+        assert_eq!(pull(&client, &host_id, &lib).await?, 1);
+        assert_eq!(fs::read(cache.join("match.archive"))?, final_data);
+        assert!(!cache.join("match.live").exists());
+        fs::remove_file(cache.join("match.archive"))?;
+        fs::write(cache.join("match.live"), &complete)?;
         assert_eq!(pull_live(&client, &host_id, &lib).await?, 1);
         assert!(!cache.join("match.live").exists());
-        assert_eq!(fs::read(cache.join("match.archive"))?, complete);
+        assert_eq!(fs::read(cache.join("match.archive"))?, final_data);
         assert_eq!(fs::read_dir(&cache)?.count(), 1);
         let (stranger, _) = loopback::open(SecretKey::generate(), routes).await?;
         assert!(

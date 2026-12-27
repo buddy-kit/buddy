@@ -6,8 +6,13 @@
 
 - Choose background, desktop-only or disabled networking per computer. Windows recommends desktop-only. Compatible plugins can keep syncing at sign-in without opening a window.
 - Launch a supported game through its active Bridge and manage local sync from the command line.
-
 - Shared device and connection action icons for plugin settings, with local platform and hardware detection.
+
+### Fixed
+
+- Keep rapid changes to shared settings in sync with the embedded plugin.
+- Show which version resumes when the running game plugin differs from the selected version.
+- Publish the legacy plugin catalog from main so SDK tags avoid blocked Pages deployments.
 
 ## [0.2.0] - 2026-12-27
 

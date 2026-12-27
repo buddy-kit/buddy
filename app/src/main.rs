@@ -909,7 +909,13 @@ impl eframe::App for App {
                     ui.heading(egui::RichText::new("Buddy").color(ACCENT));
                     ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
                     if let Some(view) = &self.preview {
-                        if ui.button(format!("‹ Back to {}", view.name)).clicked()
+                        let active = self
+                            .installed
+                            .iter()
+                            .find(|p| p.manifest.id == view.id)
+                            .map(|p| p.manifest.version.as_str());
+                        let label = resume_label(&view.name, &view.version, active);
+                        if ui.button(label).clicked()
                             || ctx.input(|i| i.key_pressed(egui::Key::Escape))
                         {
                             self.manager = false;
@@ -958,6 +964,28 @@ impl eframe::App for App {
                 self.home(ui, ctx);
             });
     }
+}
+
+// Keep the running view and its edits until the user explicitly opens the new version.
+fn resume_label(name: &str, running: &str, active: Option<&str>) -> String {
+    if active.is_some_and(|version| version != running) {
+        format!("‹ Resume {name} v{running}")
+    } else {
+        format!("‹ Back to {name}")
+    }
+}
+
+#[test]
+fn returning_to_a_running_plugin_identifies_outdated_views() {
+    assert_eq!(resume_label("Game", "1.0", Some("1.0")), "‹ Back to Game");
+    assert_eq!(
+        resume_label("Game", "1.0", Some("1.1")),
+        "‹ Resume Game v1.0"
+    );
+    assert_eq!(
+        resume_label("Game", "1.1", Some("1.0")),
+        "‹ Resume Game v1.1"
+    );
 }
 
 fn main() -> eframe::Result<()> {
