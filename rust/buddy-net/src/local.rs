@@ -139,7 +139,31 @@ async fn handle(
     Ok(())
 }
 
-/// The host owns the adapter's lifetime via its stdin pipe.
+/// Keep the adapter alive only while its SDK parent holds the control pipe.
+/// A successful ping verifies the same local endpoint used by desktop clients.
+pub async fn adapter(peer: Replica, dir: &Path) -> Result<()> {
+    use std::io::Read;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+        let _ = tx.send(());
+    });
+    async fn heartbeat(client: Client) -> Result<()> {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            client.ping().await?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"ok\n")?;
+            out.flush()?;
+        }
+    }
+    tokio::select! {
+        _=rx=>Ok(()),
+        result=serve(peer,dir)=>result,
+        result=heartbeat(Client::new(dir))=>result,
+    }
+}
+
 pub async fn serve(peer: Replica, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let guard = std::fs::File::options()

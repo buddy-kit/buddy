@@ -2,6 +2,7 @@
 mod embedded;
 mod game_watch;
 mod identity;
+mod network;
 mod pad;
 mod plugins;
 mod theme;
@@ -91,6 +92,7 @@ enum CardAction {
 }
 
 struct App {
+    network: network::Settings,
     root: PathBuf,
     prefs: Preferences,
     available: Vec<plugins::Release>,
@@ -149,6 +151,7 @@ impl App {
         let installed = plugins::installed(&root.join("plugins"));
         let (tx, rx) = mpsc::channel();
         Self {
+            network: network::Settings::new(&root),
             root,
             prefs,
             available,
@@ -359,6 +362,13 @@ impl App {
         }
     }
     fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui
+            .button(format!("Networking · {}", self.network.mode().label()))
+            .clicked()
+        {
+            self.network.open = true;
+            ctx.request_repaint();
+        }
         ui.group(|ui| {
             ui.label("Catalog source");
             ui.add(
@@ -706,7 +716,11 @@ fn available_card(
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let popup = egui::Popup::is_any_open(ctx);
-        self.pad.poll(ctx, input, self.manager || popup);
+        self.pad
+            .poll(ctx, input, self.manager || popup || self.network.open);
+        if self.network.open {
+            return;
+        }
         if self.pad.back
             && (popup || self.settings || ctx.memory(|m| m.has_focus(egui::Id::new("catalog-url"))))
         {
@@ -731,6 +745,9 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.network.show(ctx, &self.root) {
+            return;
+        }
         if !self.initialized {
             self.initialized = true;
             self.refresh(ctx);
@@ -823,8 +840,18 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(19, 18, 24)))
                 .show(ctx, |ui| {
-                    view.draw(ui, self.multiple, general, !popup_active && !self.pad.held)
+                    view.draw(
+                        ui,
+                        self.multiple,
+                        general,
+                        self.network.mode(),
+                        !popup_active && !self.pad.held,
+                    )
                 });
+            if std::mem::take(&mut view.open_network) {
+                self.network.open = true;
+                ctx.request_repaint();
+            }
             let change = view.change.take();
             if manage {
                 self.manager = true;
@@ -936,14 +963,25 @@ fn main() -> eframe::Result<()> {
                 .data_local_dir()
                 .join("platform-v1")
         });
+    match network::command(&root) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("Buddy: {e}");
+            std::process::exit(1);
+        }
+    }
     let mut app = App::new(root);
     let installed = app.installed.clone();
     app.multiple = installed.len() > 1;
+    let game = std::env::args().skip_while(|a| a != "--game").nth(1);
     let initial = (!std::env::args().any(|a| a == "--manager"))
         .then(|| {
-            choose(&installed, app.prefs.last_game.as_deref(), |p| {
-                &p.manifest.id
-            })
+            choose(
+                &installed,
+                game.as_deref().or(app.prefs.last_game.as_deref()),
+                |p| &p.manifest.id,
+            )
             .cloned()
         })
         .flatten();
