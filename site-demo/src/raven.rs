@@ -21,7 +21,7 @@ struct Hud {
     level: u64,
     hp: f32,
     max_hp: f32,
-    damage: f64,
+    damage: u64,
     shards: f64,
 }
 
@@ -52,7 +52,8 @@ impl RavenDemo {
                     level: p["level"].as_u64().unwrap_or_default(),
                     hp: p["hp"].as_f64().unwrap_or_default() as f32,
                     max_hp: p["max_hp"].as_f64().unwrap_or_default() as f32,
-                    damage: p["damage"].as_f64().unwrap_or_default(),
+                    // The review panel truncates fractional damage for display.
+                    damage: p["damage"].as_f64().unwrap_or_default() as u64,
                     shards: p["shards"].as_f64().unwrap_or_default(),
                 }
             })
@@ -128,7 +129,7 @@ impl RavenDemo {
                         .text(format!("HP {:.0}/{:.0}", hud.hp, hud.max_hp)),
                 );
                 ui.label(format!(
-                    "Damage {:.0}  •  Shards {:.0}",
+                    "Damage {}  •  Shards {:.0}",
                     hud.damage, hud.shards
                 ));
             });
@@ -146,8 +147,8 @@ mod tests {
     #[test]
     fn both_victories_load_and_reset_to_their_own_final_frame() {
         for (i, (hero, end, damage)) in [
-            ("Sun Wukong", 5_249_873, 703_736.),
-            ("The Snow Queen", 3_690_195, 650_649.),
+            ("Sun Wukong", 5_249_873, 703_736),
+            ("The Snow Queen", 3_690_195, 650_648),
         ]
         .into_iter()
         .enumerate()
@@ -167,7 +168,7 @@ mod tests {
             demo.reset();
             assert_eq!(RUNS[demo.selected].0, hero);
             assert_eq!(demo.current().ms, end);
-            assert_eq!(demo.current().damage.round(), damage);
+            assert_eq!(demo.current().damage, damage);
         }
     }
 }
