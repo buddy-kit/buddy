@@ -51,6 +51,21 @@ try {
     if(game==='dota2') assert.equal(await evaluate(`document.getElementById('demo').dataset.kda`),'12/6/20');
     await delay(250);
     const shot=await cdp('Page.captureScreenshot',{format:'png'});await writeFile(path.join(root,`${game}-smoke.png`),Buffer.from(shot.data,'base64'));
+    if(game==='ravenswatch'){
+      assert.equal(original,5249.873,'Sun Wukong must open first');
+      // Both controls are in the header at the fixed 1280px test viewport.
+      for(const [x,end] of [[340,3690.195],[235,5249.873]]){
+        await cdp('Input.dispatchMouseEvent',{type:'mouseMoved',x,y:20});
+        await cdp('Input.dispatchMouseEvent',{type:'mousePressed',x,y:20,button:'left',clickCount:1});
+        await cdp('Input.dispatchMouseEvent',{type:'mouseReleased',x,y:20,button:'left',clickCount:1});
+        for(let i=0;i<50;i++){
+          const clocks=await evaluate("(()=>{const d=document.getElementById('demo').dataset;return [Number(d.clock),Number(d.overlayClock)]})()");
+          if(clocks.every(value=>value===end)) break;
+          if(i===49) assert.deepEqual(clocks,[end,end],'Replay and HUD should switch together');
+          await delay(100);
+        }
+      }
+    }
     // Real canvas interactions: target the visible upper review timeline.
     let after=original;
     for(const [x,y] of game==='dota2'?[[330,64],[500,110],[680,135],[400,152],[620,175]]:[[500,112],[620,140],[420,160],[700,120],[350,195]]){
