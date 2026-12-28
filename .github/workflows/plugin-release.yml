@@ -21,6 +21,10 @@ on:
       build_script:
         type: string
         default: scripts/build-plugin.py
+      installers:
+        description: Run scripts/build-installer.py with the finished ZIP and publish one additional installer per target
+        type: boolean
+        default: false
       publish:
         description: Publish only when this job is triggered by its exact v<VERSION> tag
         type: boolean
@@ -122,11 +126,29 @@ jobs:
         working-directory: ${{ inputs.plugin_dir }}
         run: |
           python ../Buddy/scripts/plugin_release.py build --plugin-id "$PLUGIN_ID" --target "$TARGET" --metadata "$METADATA" --build-script "$BUILD_SCRIPT" --output ../dist
+      - name: Build optional offline installer
+        if: inputs.installers
+        shell: bash
+        working-directory: ${{ inputs.plugin_dir }}
+        run: |
+          set -euo pipefail
+          python scripts/build-installer.py --target "$TARGET" --archive ../dist/*.zip --out ../dist
+          python - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path('../dist')
+          suffix = {'Linux':'.desktop','Windows':'.exe','macOS':'.dmg'}[os.environ['RUNNER_OS']]
+          extra = [p for p in root.iterdir() if p.suffix != '.zip']
+          assert len(extra) == 1, extra
+          p = extra[0]
+          assert p.is_file() and not p.is_symlink() and p.stat().st_size > 0
+          assert p.suffix == suffix and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]+', p.name)
+          assert os.environ["TARGET"] in p.name
+          PY
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
           name: plugin-${{ matrix.target }}
-          path: dist/*.zip
+          path: dist/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -167,6 +189,14 @@ jobs:
       - name: Verify archives
         run: |
           python Buddy/scripts/plugin_release.py collect --plugin-id "$PLUGIN_ID" --assets dist --repository "$GH_REPO" --tag "$TAG" --output dist/plugin-release.json
+      - name: Checksum installer release
+        if: inputs.installers
+        run: |
+          cd dist
+          test "$(find . -maxdepth 1 -name '*.dmg' | wc -l)" = 2
+          test -s ./*.desktop && test -s ./*.exe
+          export LC_ALL=C
+          sha256sum ./*.zip ./*.desktop ./*.exe ./*.dmg plugin-release.json > SHA256SUMS
       - name: Publish release
         shell: bash
         run: |
@@ -184,7 +214,7 @@ jobs:
             fi
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes "${prerelease[@]}"
           fi
-          gh release upload "$TAG" dist/*.zip dist/plugin-release.json --clobber
+          gh release upload "$TAG" dist/* --clobber
           gh release edit "$TAG" --draft=false
       - name: Refresh catalog
         continue-on-error: true
@@ -242,6 +272,12 @@ jobs:
           path: dist
       - name: Verify archives
         run: python Buddy/scripts/plugin_release.py collect --plugin-id "$PLUGIN_ID" --assets dist --repository "$GH_REPO" --tag "$TAG" --output dist/plugin-release.json
+      - name: Checksum installer release
+        if: inputs.installers
+        run: |
+          cd dist
+          export LC_ALL=C
+          sha256sum ./*.zip ./*.desktop ./*.exe ./*.dmg plugin-release.json > SHA256SUMS
       - name: Backup artifacts
         env:
           GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
