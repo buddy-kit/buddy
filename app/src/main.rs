@@ -944,8 +944,10 @@ impl eframe::App for App {
             let mut manage = false;
             let popup_was_open = egui::Popup::is_any_open(ctx);
             egui::TopBottomPanel::bottom("embedded-platform-status")
+                .frame(self.theme.footer_frame(&ctx.style(), true))
                 .exact_height(20.)
                 .show(ctx, |ui| {
+                    self.theme.apply_footer(ui, true);
                     ui.horizontal(|ui| {
                         ui.weak("Buddy");
                         let icon = game_icon(
@@ -1118,12 +1120,9 @@ impl eframe::App for App {
                 });
             });
         egui::TopBottomPanel::bottom("status")
-            .frame(
-                self.theme
-                    .frame(egui::Frame::side_top_panel(&ctx.style()), false),
-            )
+            .frame(self.theme.footer_frame(&ctx.style(), false))
             .show(ctx, |ui| {
-                self.theme.apply(ui);
+                self.theme.apply_footer(ui, false);
                 ui.horizontal(|ui| {
                     if let Some(transfer) = &self.transfer {
                         let (details, fraction) = transfer.details();
