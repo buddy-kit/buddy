@@ -631,6 +631,99 @@ fn install_verified_archive(
     read_version(base, &r.id, &r.version).context("read installed plugin version")
 }
 
+/// Only a host built with a pinned release descriptor can install a sidecar.
+/// A generic Buddy download never looks for packages beside the executable.
+pub fn bundled(root: &Path, explicit: bool) -> Result<Option<String>> {
+    let Some(json) = option_env!("BUDDY_BUNDLED_RELEASE") else {
+        ensure!(!explicit, "No bundled release");
+        return Ok(None);
+    };
+    let release: Release = serde_json::from_str(json)?;
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("missing application directory")?;
+    #[cfg(target_os = "macos")]
+    let dir = dir.parent().context("missing Contents")?.join("Resources");
+    seed(
+        &root.join("plugins"),
+        &release,
+        &dir.join("buddy-plugin.zip"),
+        explicit,
+    )
+}
+
+fn seed(base: &Path, r: &Release, archive: &Path, explicit: bool) -> Result<Option<String>> {
+    check_release(r)?;
+    let [p] = r.packages.as_slice() else {
+        bail!("Expected one bundled package")
+    };
+    ensure!(
+        r.api == API && p.target == target(),
+        "Incompatible bundled package"
+    );
+    let dir = base.join(&r.id);
+    let stamp = dir.join(format!(".included-{}", p.sha256));
+    if !explicit && stamp.try_exists()? {
+        return Ok(None);
+    }
+    if let Ok(active) = fs::read_to_string(dir.join("active"))
+        && let Ok(old) = read_version(base, &r.id, active.trim())
+        && (version(&old.manifest.version)? > version(&r.version)?
+            || installed_matches_release(&old, r))
+    {
+        fs::write(stamp, [])?;
+        return Ok(None);
+    }
+    fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut input = fs::File::open(archive)?.take(MAX_PACKAGE + 1);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    let mut size = 0;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        ensure!(size <= MAX_PACKAGE, "Bundled package too large");
+        hash.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
+    }
+    ensure!(
+        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&p.sha256),
+        "Bundled package checksum mismatch"
+    );
+    tmp.flush()?;
+    install_verified_archive(base, r, p, tmp.path())?;
+    fs::write(stamp, [])?;
+    Ok(Some(r.id.clone()))
+}
+
+#[test]
+fn bundle_requires_exact_platform_and_bytes_and_respects_later_rollbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let archive = base.join("buddy-plugin.zip");
+    fs::write(&archive, b"wrong").unwrap();
+    let mut r: Release = serde_json::from_value(serde_json::json!({
+        "id":"example","name":"Example","api":API,"version":"1.0.0",
+        "packages":[{"target":target(),"entrypoint":"example","url":"https://example.com/game.zip","sha256":"a".repeat(64)}]
+    })).unwrap();
+    assert!(
+        seed(base, &r, &archive, false)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum")
+    );
+    let dir = base.join("example");
+    assert!(!dir.join("active").exists());
+    fs::write(dir.join(format!(".included-{}", r.packages[0].sha256)), []).unwrap();
+    assert!(seed(base, &r, &archive, false).unwrap().is_none());
+    assert!(seed(base, &r, &archive, true).is_err());
+    r.packages[0].target = "other".into();
+    assert!(seed(base, &r, &archive, false).is_err());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

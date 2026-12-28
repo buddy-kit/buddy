@@ -94,6 +94,18 @@ theme. Missing or invalid colors revert the whole palette to host defaults.
 }
 ```
 
+The same rule can opt into compact game and manager footers. Add these declarations inside the existing braces.
+
+```css
+--buddy-footer-background: #1D1D23;
+--buddy-footer-font-size: 13px;
+```
+
+The background enables styling. The size defaults to 13px and accepts 11–14px.
+The footer uses the proportional body font, palette colors and a compact game
+button. The game popup retains its heading font. Without a valid footer block
+Buddy preserves the previous appearance, including the manager progress bar.
+
 Include an optional licensed `buddy-heading.ttf` for headings and buttons.
 Limits are 8 KiB for CSS and 1 MiB for the font. Use regular files.
 Controls, installation decisions and input routing remain in Buddy.

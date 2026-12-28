@@ -27,7 +27,7 @@ jobs:
   plugin:
     uses: buddy-kit/buddy/.github/workflows/plugin-release.yml@v-ci-2
     with:
-      buddy_ref: v0.2.0
+      buddy_ref: v0.3.0
       plugin_id: dota2
       plugin_dir: mod-dota
       publish: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -66,6 +66,27 @@ See the [GitHub-hosted runners reference](https://docs.github.com/en/actions/ref
 A native runner verifies its `rustc` host triple. This is a package/handshake smoke
 check, not a proof of game-overlay functionality on every OS or compositor; plugins
 own functional tests and may impose additional toolchain or SDK requirements.
+
+## Optional combined installers
+
+With the workflow at `v0.3.0` or later, pass `installers: true` to run
+`python scripts/build-installer.py --target TARGET --archive ZIP --out DIST`
+after packaging. The hook must preserve the ZIP and write one installer with
+the target triple in its name (.desktop on Linux, .exe on Windows, .dmg on macOS).
+The release includes checksums. The catalog continues to use the four ZIPs.
+Omit the input for ZIP-only releases.
+
+For a first-launch install, compile the Buddy host with `BUDDY_BUNDLED_RELEASE`
+set to compact release JSON with exactly one package for the host target.
+Use that package's actual SHA-256, entrypoint and HTTPS release URL. Put
+the same archive at `Contents/Resources/buddy-plugin.zip` on macOS or
+beside the executable on Windows. The standard host ignores adjacent files.
+The bundled build verifies the pinned digest and runs the normal installer
+and executable handshake. It skips newer active versions and remembers each
+included package so later launches respect manual version switches.
+Use `buddy --install-bundled` for explicit setup or isolated package tests
+with a temporary `BUDDY_DATA_DIR`. This exits before opening a window.
+Background networking never installs a game.
 
 ## Release and archive formats
 

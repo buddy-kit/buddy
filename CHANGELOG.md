@@ -4,6 +4,9 @@
 
 ### Added
 
+- Plugins can style the game and manager footers with compact body text.
+- Game releases can offer combined installers alongside regular catalog ZIPs. A bundled host can install its included game offline and preserve subsequent version choices.
+
 - Follow plugin downloads by byte count, then watch verification and installation progress.
 - On Windows, Buddy uses the selected game’s icon for its window and taskbar entry. Pinned shortcuts keep their existing icons.
 - Plugins can fetch missing artwork from confirmed personal devices into one shared cache. Existing valid files and locally installed assets are reused.

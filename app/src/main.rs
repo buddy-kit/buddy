@@ -944,8 +944,10 @@ impl eframe::App for App {
             let mut manage = false;
             let popup_was_open = egui::Popup::is_any_open(ctx);
             egui::TopBottomPanel::bottom("embedded-platform-status")
+                .frame(self.theme.footer_frame(&ctx.style(), true))
                 .exact_height(20.)
                 .show(ctx, |ui| {
+                    self.theme.apply_footer(ui, true);
                     ui.horizontal(|ui| {
                         ui.weak("Buddy");
                         let icon = game_icon(
@@ -1118,12 +1120,9 @@ impl eframe::App for App {
                 });
             });
         egui::TopBottomPanel::bottom("status")
-            .frame(
-                self.theme
-                    .frame(egui::Frame::side_top_panel(&ctx.style()), false),
-            )
+            .frame(self.theme.footer_frame(&ctx.style(), false))
             .show(ctx, |ui| {
-                self.theme.apply(ui);
+                self.theme.apply_footer(ui, false);
                 ui.horizontal(|ui| {
                     if let Some(transfer) = &self.transfer {
                         let (details, fraction) = transfer.details();
@@ -1210,7 +1209,20 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     }
+    let setup = std::env::args_os().nth(1).is_some_and(|arg| arg == "--install-bundled");
+    let bundled = plugins::bundled(&root, setup);
+    if setup {
+        if let Err(e) = bundled {
+            eprintln!("Buddy: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let mut app = App::new(root);
+    let included = bundled.unwrap_or_else(|e| {
+        app.message = format!("Could not install included game: {e:#}");
+        None
+    });
     let installed = app.installed.clone();
     app.multiple = installed.len() > 1;
     let game = std::env::args().skip_while(|a| a != "--game").nth(1);
@@ -1218,7 +1230,7 @@ fn main() -> eframe::Result<()> {
         .then(|| {
             choose(
                 &installed,
-                game.as_deref().or(app.prefs.last_game.as_deref()),
+                game.as_deref().or(included.as_deref()).or(app.prefs.last_game.as_deref()),
                 |p| &p.manifest.id,
             )
             .cloned()

@@ -19,7 +19,45 @@ fn asset(path: &Path, limit: u64) -> Option<Vec<u8>> {
 pub struct Theme {
     palette: Option<[Color32; 7]>,
     heading: Option<FontFamily>,
+    footer: Option<Footer>,
 }
+#[derive(Clone, Copy)]
+struct Footer {
+    fill: Color32,
+    size: f32,
+}
+
+// Older themes keep the platform footer. Separate parsing prevents bad
+// optional declarations from invalidating the picker palette.
+fn footer(css: &str) -> Option<Footer> {
+    let (_, body) = css.split_once('{')?;
+    let mut fill = None;
+    let mut size = 13.;
+    for decl in body.trim().strip_suffix('}')?.split(';') {
+        let Some((key, value)) = decl.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "--buddy-footer-background" => {
+                let hex = value.trim().strip_prefix('#')?;
+                if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+                fill = Some(Color32::from_rgb(r, g, b));
+            }
+            "--buddy-footer-font-size" => {
+                size = value.trim().strip_suffix("px")?.parse().ok()?;
+                if !(11.0..=14.0).contains(&size) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Footer { fill: fill?, size })
+}
+
 fn parse(css: &str) -> Option<[Color32; 7]> {
     let body = css
         .trim()
@@ -58,8 +96,13 @@ fn parse(css: &str) -> Option<[Color32; 7]> {
 }
 impl Theme {
     pub fn load(ctx: &egui::Context, dir: &Path) -> Self {
-        let palette = asset(&dir.join("buddy-theme.css"), 8192)
-            .and_then(|b| parse(std::str::from_utf8(&b).ok()?));
+        let css = asset(&dir.join("buddy-theme.css"), 8192);
+        let css = css
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or_default();
+        let palette = parse(css);
+        let footer = palette.and_then(|_| footer(css));
         let mut fonts = egui::FontDefinitions::default();
         let mut heading = None;
         if palette.is_some()
@@ -77,8 +120,43 @@ impl Theme {
             heading = Some(family);
         }
         ctx.set_fonts(fonts);
-        Self { palette, heading }
+        Self {
+            palette,
+            heading,
+            footer,
+        }
     }
+    pub fn footer_frame(&self, style: &egui::Style, embedded: bool) -> egui::Frame {
+        let base = egui::Frame::side_top_panel(style);
+        match self.footer {
+            Some(f) => base
+                .fill(f.fill)
+                .inner_margin(egui::Margin::symmetric(8, 1)),
+            None if embedded => base,
+            None => self.frame(base, false),
+        }
+    }
+
+    pub fn apply_footer(&self, ui: &mut egui::Ui, embedded: bool) {
+        let Some(footer) = self.footer else {
+            if !embedded {
+                self.apply(ui);
+            }
+            return;
+        };
+        self.apply(ui);
+        let style = ui.style_mut();
+        for key in [TextStyle::Body, TextStyle::Button, TextStyle::Small] {
+            style
+                .text_styles
+                .insert(key, FontId::proportional(footer.size));
+        }
+        style.spacing.interact_size.y = 18.;
+        style.spacing.button_padding = egui::vec2(5., 1.);
+        style.spacing.icon_width = 14.;
+        style.visuals.widgets.noninteractive.bg_fill = footer.fill;
+    }
+
     pub fn frame(&self, base: egui::Frame, center: bool) -> egui::Frame {
         match self.palette {
             Some(p) => {
@@ -139,4 +217,40 @@ fn palette_is_atomic() {
     assert_eq!(parse(css).unwrap()[5], Color32::from_rgb(255, 170, 0));
     assert!(parse(&css.replace("#ffaa00", "url(example)")).is_none());
     assert!(parse(":root {}").is_none());
+}
+
+#[test]
+fn footer_is_opt_in_and_keeps_body_type_and_compact_controls() {
+    assert!(footer(":root{}").is_none());
+    let css = ":root{--buddy-footer-background:#211d21;--buddy-footer-font-size:13px;}";
+    for bad in ["20px", "-1px", "NaNpx", "1em"] {
+        assert!(footer(&css.replace("13px", bad)).is_none());
+    }
+    assert!(footer(&css.replace("#211d21", "url(remote)")).is_none());
+    let theme = Theme {
+        palette: Some([Color32::GOLD; 7]),
+        footer: footer(css),
+        heading: None,
+    };
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        for embedded in [false, true] {
+            let frame = theme.footer_frame(&ctx.style(), embedded);
+            assert_eq!(frame.fill, Color32::from_rgb(33, 29, 33));
+            egui::TopBottomPanel::bottom(egui::Id::new(embedded))
+                .frame(frame)
+                .show(ctx, |ui| {
+                    theme.apply_footer(ui, embedded);
+                    assert_eq!(
+                        ui.style().text_styles[&TextStyle::Button],
+                        FontId::proportional(13.)
+                    );
+                    assert_eq!(
+                        ui.style().text_styles[&TextStyle::Body],
+                        FontId::proportional(13.)
+                    );
+                    assert!(ui.button("Ravenswatch").rect.height() <= 20.);
+                });
+        }
+    });
 }
