@@ -63,6 +63,7 @@ impl DeviceStore {
 
     fn games(&self) -> Result<Vec<PathBuf>> {
         let dir = self.0.join("games");
+        ensure!(!dir.is_symlink(), "Invalid game directory");
         if !dir.try_exists()? {
             return Ok(vec![]);
         }
@@ -97,7 +98,31 @@ impl DeviceStore {
     pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
         let dir = self.0.join("trusted");
         ensure!(!dir.is_symlink(), "Invalid trust directory");
-        Ok(ids(&dir))
+        let mut trusted = ids(&dir);
+        // Older workers confirmed pairs after registry adoption without indexing them.
+        for game in self.games()? {
+            let pair = game.join("pair");
+            if pair.is_symlink()
+                || !game
+                    .join("initialized")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            {
+                continue;
+            }
+            for id in ids(&pair) {
+                let grant = pair.join(&id);
+                if !trusted.contains(&id)
+                    && grant
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == 1)
+                    && fs::read(grant).is_ok_and(|v| matches!(v.as_slice(), b"1" | b"W"))
+                {
+                    trusted.insert(id);
+                }
+            }
+        }
+        Ok(trusted)
     }
 
     /// Initialize a shared display name without overwriting a later user rename.
