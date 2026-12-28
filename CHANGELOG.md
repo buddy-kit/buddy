@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+Choose when Buddy syncs, manage versions from one game card and follow download progress. Games can now ship with Buddy in a single installer. Existing plugin API 1 packages remain compatible.
+
 ### Added
 
 - Plugins can style the game and manager footers with compact body text.
@@ -41,5 +45,6 @@ Buddy now follows the active game’s branding and lets you manage games with a 
 
 - Report views recover from transient connection failures. [#2](https://github.com/buddy-kit/buddy/pull/2)
 
-[Unreleased]: https://github.com/buddy-kit/buddy/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/buddy-kit/buddy/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/buddy-kit/buddy/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/buddy-kit/buddy/compare/v0.1.2...v0.2.0
