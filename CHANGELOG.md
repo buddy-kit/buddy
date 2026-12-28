@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A device confirmed in one game now appears in other games’ device lists even when its shared entry is missing. Sharing stays off until you enable it for that game.
+
 ## [0.3.0] - 2026-12-28
 
 Choose when Buddy syncs, manage versions from one game card and follow download progress. Games can now ship with Buddy in a single installer. Existing plugin API 1 packages remain compatible.

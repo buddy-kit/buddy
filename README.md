@@ -86,6 +86,9 @@ keys local. Existing plugins keep their own identity until they opt in.
   requesting ID on screen. Codes expire in five minutes. Friend profiles and
   private device trust are independent.
 - Read `trusted_devices` to offer a previously approved device in another game.
+  The registry also recognizes confirmed pairs in participating games when
+  their shared entry is missing. Pending pairs and directional grants stay
+  local to the game. Discovery leaves the registry unchanged.
   Call `enable_trusted` only after local consent on each end. This skips code
   exchange. Sharing, following, catalog verification and remote editing grants
   remain specific to that game's protocol. Never use a display name as an ID.
