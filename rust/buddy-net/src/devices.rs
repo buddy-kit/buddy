@@ -63,6 +63,7 @@ impl DeviceStore {
 
     fn games(&self) -> Result<Vec<PathBuf>> {
         let dir = self.0.join("games");
+        ensure!(!dir.is_symlink(), "Invalid game directory");
         if !dir.try_exists()? {
             return Ok(vec![]);
         }
@@ -97,7 +98,31 @@ impl DeviceStore {
     pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
         let dir = self.0.join("trusted");
         ensure!(!dir.is_symlink(), "Invalid trust directory");
-        Ok(ids(&dir))
+        let mut trusted = ids(&dir);
+        // Older workers confirmed pairs after registry adoption without indexing them.
+        for game in self.games()? {
+            let pair = game.join("pair");
+            if pair.is_symlink()
+                || !game
+                    .join("initialized")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            {
+                continue;
+            }
+            for id in ids(&pair) {
+                let grant = pair.join(&id);
+                if !trusted.contains(&id)
+                    && grant
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == 1)
+                    && fs::read(grant).is_ok_and(|v| matches!(v.as_slice(), b"1" | b"W"))
+                {
+                    trusted.insert(id);
+                }
+            }
+        }
+        Ok(trusted)
     }
 
     /// Initialize a shared display name without overwriting a later user rename.
@@ -302,6 +327,48 @@ mod tests {
         assert!(again.paired().is_empty());
         assert!(again.trusted_devices()?.is_empty());
         assert!(again.followed().contains(&other));
+        Ok(())
+    }
+
+    #[test]
+    fn discover_confirmed_pairs_missing_from_the_shared_index() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = DeviceStore::at(tmp.path().join("platform"));
+        let first = game(tmp.path(), b"first").with_devices(store.clone())?;
+        let second = game(tmp.path(), b"second").with_devices(store.clone())?;
+        let new_id = || iroh::SecretKey::generate().public().to_string();
+        let peer = new_id();
+        let pending = new_id();
+        let invalid = new_id();
+        first.set(&peer, Access::Pair)?;
+        first.set(&pending, Access::Pair)?;
+        first.set(&invalid, Access::Pair)?;
+        first.set(&new_id(), Access::Share)?;
+        first.set(&new_id(), Access::Follow)?;
+        first.remember(&pending, "Unconfirmed")?;
+        first.remember(&peer, "Deck")?;
+        fs::write(first.dir.join("pair").join(&invalid), b"x")?;
+        assert!(second.trusted_devices()?.is_empty());
+        assert!(second.enable_trusted(&pending).is_err());
+        let grant = first.dir.join("pair").join(&peer);
+        for marker in [b"1", b"W"] {
+            fs::write(&grant, marker)?;
+            assert_eq!(second.trusted_devices()?, BTreeSet::from([peer.clone()]));
+            assert_eq!(second.device_name(&peer).as_deref(), Some("Deck"));
+            assert!(!second.configured());
+            assert!(!store.0.join("trusted").join(&peer).exists());
+        }
+        first.set(&peer, Access::Forget)?;
+        assert!(second.trusted_devices()?.is_empty());
+        assert!(second.enable_trusted(&peer).is_err());
+        first.set(&peer, Access::Pair)?;
+        fs::write(&grant, b"W")?;
+        second.enable_trusted(&peer)?;
+        assert!(second.paired().contains(&peer));
+        assert!(second.settings_editors().is_empty());
+        second.forget_device(&peer)?;
+        assert!(!first.paired().contains(&peer));
+        assert!(second.trusted_devices()?.is_empty());
         Ok(())
     }
 
