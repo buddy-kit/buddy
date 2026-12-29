@@ -9,6 +9,8 @@ mod pad;
 mod plugins;
 mod social_ui;
 mod steam_profile;
+#[cfg(any(windows, target_os = "linux"))]
+mod tray;
 #[cfg(windows)]
 mod taskbar;
 mod theme;
@@ -154,6 +156,16 @@ struct App {
     catalog_draft: String,
     settings: bool,
     preview: Option<embedded::Preview>,
+    // Never spawn another Dota UI while its advertised background child lives.
+    retained_dota: Option<embedded::Preview>,
+    #[cfg(any(windows, target_os = "linux"))]
+    tray: Option<tray::Tray>,
+    #[cfg(any(windows, target_os = "linux"))]
+    close_pending: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    tray_hidden: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    exiting: bool,
     initial: Option<plugins::Installed>,
     pad: pad::Pad,
     theme: theme::Theme,
@@ -218,6 +230,15 @@ impl App {
             catalog_draft,
             settings: false,
             preview: None,
+            retained_dota: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            tray: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            close_pending: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            tray_hidden: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            exiting: false,
             initial: None,
             pad: Default::default(),
             theme: Default::default(),
@@ -286,11 +307,48 @@ impl App {
                 v.id == p.manifest.id && v.version == p.manifest.version && !v.failed
             })
         {
-            match embedded::Preview::spawn(p, ctx, &self.root, share) {
-                Ok(view) => self.preview = Some(view),
-                Err(e) => {
-                    self.message = format!("Could not open {}: {e}", p.manifest.name);
+            // A running Dota owns the singleton Vulkan endpoint and hotkeys.
+            // Upgrade that child on restart rather than racing the old process.
+            if p.manifest.id == "dota2" && [self.preview.as_ref(), self.retained_dota.as_ref()]
+                .into_iter().flatten().any(|v| v.background && v.id == p.manifest.id && v.version != p.manifest.version && !v.failed)
+            {
+                self.message = "Restart Buddy to switch the active Dota version.".into();
+                self.manager = true;
+                ctx.request_repaint();
+                return;
+            }
+            // Shared report links have a startup-only argument. A deliberate share
+            // open may replace the Dota instance, but must first release ownership.
+            if share.is_some() && p.manifest.id == "dota2" {
+                let mut stopped = true;
+                if self.preview.as_ref().is_some_and(|v| v.background && v.id == p.manifest.id) {
+                    stopped &= self.preview.take().unwrap().shutdown();
+                }
+                if let Some(v) = self.retained_dota.take() { stopped &= v.shutdown(); }
+                if !stopped {
+                    self.message = "Dota Buddy is still stopping. Please reopen the shared report.".into();
+                    self.manager = true;
+                    ctx.request_repaint();
                     return;
+                }
+            }
+            let retained_matches = share.is_none() && self.retained_dota.as_ref().is_some_and(|v| {
+                v.id == p.manifest.id && v.version == p.manifest.version && !v.failed
+            });
+            let view = if retained_matches {
+                self.retained_dota.take().expect("matching retained Dota")
+            } else {
+                match embedded::Preview::spawn(p, ctx, &self.root, share) {
+                    Ok(view) => view,
+                    Err(e) => {
+                        self.message = format!("Could not open {}: {e}", p.manifest.name);
+                        return;
+                    }
+                }
+            };
+            if let Some(old) = self.preview.replace(view) {
+                if old.background && !old.failed {
+                    self.retained_dota = Some(old);
                 }
             }
         }
@@ -546,9 +604,10 @@ impl App {
                                         release,
                                         self.busy,
                                         self.prefs.prerelease,
-                                        self.preview.as_ref().is_some_and(|v| {
-                                            v.id == p.manifest.id && v.version == p.manifest.version
-                                        }),
+                                        [self.preview.as_ref(), self.retained_dota.as_ref()]
+                                            .into_iter().flatten().any(|v| {
+                                                v.id == p.manifest.id && v.version == p.manifest.version
+                                            }),
                                         self.prefs.autostart.contains(&p.manifest.id),
                                         self.active_games.contains(&p.manifest.id),
                                         &self.available,
@@ -935,8 +994,47 @@ fn available_card(
     });
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+impl App {
+    fn tray_events(&mut self, ctx: &egui::Context) -> bool {
+        let actions = self.tray.as_ref().map(tray::Tray::actions).unwrap_or_default();
+        for action in actions {
+            match action {
+                tray::Action::Open => { self.tray_hidden = false; tray::restore(ctx); }
+                tray::Action::Lost if self.tray_hidden => { self.tray_hidden = false; tray::restore(ctx); }
+                tray::Action::Lost => {}
+                tray::Action::Exit => {
+                    self.exiting = true;
+                    if let Some(view) = self.preview.take() { view.shutdown(); }
+                    if let Some(view) = self.retained_dota.take() { view.shutdown(); }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return true;
+                }
+            }
+        }
+        if std::mem::take(&mut self.close_pending) && !self.exiting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.tray_hidden = self.tray.as_ref().is_some_and(tray::Tray::reachable);
+            if self.tray_hidden {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                // No usable notification area: keep the taskbar/window accessible.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+        false
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if !self.exiting && let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            // The host owns the close action; do not forward it to a child UI.
+            let before = viewport.events.len();
+            viewport.events.retain(|e| *e != egui::ViewportEvent::Close);
+            self.close_pending |= viewport.events.len() != before;
+        }
         let popup = egui::Popup::is_any_open(ctx);
         let chat = self.social.chat_modal();
         self.pad.chat = chat;
@@ -999,6 +1097,8 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.tray_events(ctx) || self.exiting { return; }
         if self.network.show(ctx, &self.root) {
             return;
         }
@@ -1431,7 +1531,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Buddy",
         options,
-        Box::new(move |_| {
+        Box::new(move |cc| {
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                app.tray = match tray::create(cc) {
+                    Ok(tray) => Some(tray),
+                    Err(e) => { eprintln!("Buddy tray unavailable; closing will minimize: {e}"); None }
+                };
+            }
             app.initial = initial;
             Ok(Box::new(app))
         }),

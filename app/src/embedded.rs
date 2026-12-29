@@ -57,6 +57,8 @@ fn notification_support(plugin: &Installed) -> bool {
 }
 pub struct Preview {
     pub native: bool,
+    /// A Linux Dota child advertises its independent, idle-service lifecycle.
+    pub background: bool,
     shared: bool,
     network: bool,
     notifications: bool,
@@ -76,6 +78,7 @@ pub struct Preview {
     pub id: String,
     pub version: String,
     tx: mpsc::Sender<Request>,
+    exited: mpsc::Receiver<()>,
     rx: mpsc::Receiver<Result<buddy_plugin_api::NotificationFrame, String>>,
     pending: bool,
     events: Vec<Event>,
@@ -90,6 +93,12 @@ impl Drop for Preview {
     }
 }
 impl Preview {
+    /// Explicit tray exit lets the subprocess persist and release its bridge.
+    pub fn shutdown(self) -> bool {
+        let _ = self.tx.send(Request::Exit);
+        self.exited.recv_timeout(Duration::from_secs(2)).is_ok()
+    }
+
     pub fn spawn(
         plugin: &Installed,
         ctx: &egui::Context,
@@ -98,10 +107,20 @@ impl Preview {
     ) -> anyhow::Result<Self> {
         let config = window(plugin);
         let native = config.is_some();
+        let marker = plugin.dir.join("buddy-background-v1");
+        let background = cfg!(target_os = "linux")
+            && plugin.manifest.id == "dota2"
+            && marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 64)
+            && std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "dota-vulkan");
         let shared = config.as_ref().is_some_and(|w| w.shared_settings);
         let network = shared && config.as_ref().is_some_and(|w| w.network_host_v1);
         let notifications = notification_support(plugin);
         let mut command = Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
+        if background {
+            command.env("BUDDY_DOTA_BACKGROUND_V1", "1");
+        } else {
+            command.env_remove("BUDDY_DOTA_BACKGROUND_V1");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -145,6 +164,7 @@ impl Preview {
             .ok_or_else(|| anyhow::anyhow!("no plugin output"))?;
         let (tx, requests) = mpsc::channel();
         let (results, rx) = mpsc::channel();
+        let (finished, exited) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             while let Ok(req) = requests.recv() {
@@ -199,9 +219,11 @@ impl Preview {
             }
             drop(input);
             let _ = child.wait();
+            let _ = finished.send(());
         });
         Ok(Self {
             native,
+            background,
             shared,
             network,
             notifications,
@@ -226,6 +248,7 @@ impl Preview {
             id: plugin.manifest.id.clone(),
             version: plugin.manifest.version.clone(),
             tx,
+            exited,
             rx,
             pending: false,
             events: vec![],
