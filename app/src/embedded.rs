@@ -55,6 +55,25 @@ fn notification_support(plugin: &Installed) -> bool {
         .and_then(|bytes| serde_json::from_slice::<Capability>(&bytes).ok())
         .is_some_and(|c| c.version == 1)
 }
+fn dota_background_support(dir: &std::path::Path, id: &str, linux: bool) -> bool {
+    let marker = dir.join("buddy-background-v1");
+    linux && id == "dota2"
+        && marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 64)
+        && std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "dota-vulkan")
+}
+
+#[test]
+fn background_lifecycle_requires_the_explicit_linux_dota_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!dota_background_support(dir.path(), "dota2", true));
+    std::fs::write(dir.path().join("buddy-background-v1"), "dota-vulkan\n").unwrap();
+    assert!(dota_background_support(dir.path(), "dota2", true));
+    assert!(!dota_background_support(dir.path(), "dota2", false));
+    assert!(!dota_background_support(dir.path(), "ravenswatch", true));
+    std::fs::write(dir.path().join("buddy-background-v1"), "unknown").unwrap();
+    assert!(!dota_background_support(dir.path(), "dota2", true));
+}
+
 pub struct Preview {
     pub native: bool,
     /// A Linux Dota child advertises its independent, idle-service lifecycle.
@@ -107,11 +126,7 @@ impl Preview {
     ) -> anyhow::Result<Self> {
         let config = window(plugin);
         let native = config.is_some();
-        let marker = plugin.dir.join("buddy-background-v1");
-        let background = cfg!(target_os = "linux")
-            && plugin.manifest.id == "dota2"
-            && marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 64)
-            && std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "dota-vulkan");
+        let background = dota_background_support(&plugin.dir, &plugin.manifest.id, cfg!(target_os = "linux"));
         let shared = config.as_ref().is_some_and(|w| w.shared_settings);
         let network = shared && config.as_ref().is_some_and(|w| w.network_host_v1);
         let notifications = notification_support(plugin);

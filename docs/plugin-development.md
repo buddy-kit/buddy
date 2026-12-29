@@ -14,6 +14,10 @@ Bring a permitted data source (for example a public game-state feed, replay pars
 
 The package discovery and install contract (API 1) and experimental local paint protocol are already executable. A Rust native trait object is not a plugin ABI. Process isolation allows independently compiled game UI and analytics to evolve safely. Native window lifecycle, overlay routing, host-owned connection and AI RPC, and independent report viewer adapters will be formalized before the new hosted client is treated as production-ready. Plugin authors should avoid assuming those methods are remotely available until specified. Existing linked reference implementations remain in the compatibility build.
 
+## Linux Dota background lifecycle
+
+The opt-in Dota implementation stages `buddy-background-v1` containing `dota-vulkan`. A supporting Linux Buddy host sets `BUDDY_DOTA_BACKGROUND_V1=1` for that child only. The child services its existing Vulkan bridge with no desktop frames, keeps one owner and never opens a secondary native overlay or tray. Older hosts and offline previews remain UI-only; regular standalone Dota invocation keeps the native integration. A host keeps the running Dota child while switching games and reuses it when reopened. A shared-report startup argument may replace it after an orderly stop; selecting a different Dota version requires restarting Buddy. Closing the main Windows/Linux Buddy window preserves children (hiding in a reachable tray, minimizing otherwise); explicit Exit stops children. This is a Dota-specific transitional capability, not a general plugin ABI.
+
 ## Official publishing
 
 See [Plugin Releases](Plugin-Releases.md) for the ZIP layout, native platform matrix, exact release/SDK tag rules, catalog generation, optional immediate Pages refresh and backup. The GitHub catalog is generated from verified immutable releases; user-defined external catalogs are not part of the current official trust model.

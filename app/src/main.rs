@@ -485,6 +485,11 @@ impl App {
         }
     }
     fn settings_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if ui.button("Exit Buddy").clicked() {
+            self.exit_platform(ctx);
+            return;
+        }
         if ui
             .button(format!("Networking · {}", self.network.mode().label()))
             .clicked()
@@ -996,18 +1001,24 @@ fn available_card(
 
 #[cfg(any(windows, target_os = "linux"))]
 impl App {
+    fn exit_platform(&mut self, ctx: &egui::Context) {
+        self.exiting = true;
+        if let Some(view) = self.preview.take() { view.shutdown(); }
+        if let Some(view) = self.retained_dota.take() { view.shutdown(); }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn tray_events(&mut self, ctx: &egui::Context) -> bool {
         let actions = self.tray.as_ref().map(tray::Tray::actions).unwrap_or_default();
         for action in actions {
             match action {
                 tray::Action::Open => { self.tray_hidden = false; tray::restore(ctx); }
+                #[cfg(target_os = "linux")]
                 tray::Action::Lost if self.tray_hidden => { self.tray_hidden = false; tray::restore(ctx); }
+                #[cfg(target_os = "linux")]
                 tray::Action::Lost => {}
                 tray::Action::Exit => {
-                    self.exiting = true;
-                    if let Some(view) = self.preview.take() { view.shutdown(); }
-                    if let Some(view) = self.retained_dota.take() { view.shutdown(); }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.exit_platform(ctx);
                     return true;
                 }
             }
@@ -1015,12 +1026,7 @@ impl App {
         if std::mem::take(&mut self.close_pending) && !self.exiting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.tray_hidden = self.tray.as_ref().is_some_and(tray::Tray::reachable);
-            if self.tray_hidden {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            } else {
-                // No usable notification area: keep the taskbar/window accessible.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
+            ctx.send_viewport_cmd(tray::close_command(self.tray_hidden));
         }
         false
     }
@@ -1029,11 +1035,8 @@ impl App {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(any(windows, target_os = "linux"))]
-        if !self.exiting && let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
-            // The host owns the close action; do not forward it to a child UI.
-            let before = viewport.events.len();
-            viewport.events.retain(|e| *e != egui::ViewportEvent::Close);
-            self.close_pending |= viewport.events.len() != before;
+        {
+            self.close_pending |= tray::intercept_root_close(input, self.exiting);
         }
         let popup = egui::Popup::is_any_open(ctx);
         let chat = self.social.chat_modal();
