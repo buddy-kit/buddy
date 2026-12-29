@@ -44,6 +44,22 @@ pub(crate) fn width(ctx: &Context) -> f32 {
     (ctx.content_rect().width() - 36.).clamp(220., 410.)
 }
 
+pub(crate) fn back(ui: &mut Ui) -> bool {
+    let r = ui
+        .add_sized([40., 38.], egui::Button::new(""))
+        .on_hover_text("Back");
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Back"));
+    let c = r.rect.center();
+    let stroke = Stroke::new(1.8_f32, ui.visuals().hyperlink_color);
+    let p = ui.painter();
+    p.line_segment([c + vec2(-9., 0.), c + vec2(9., 0.)], stroke);
+    p.add(egui::Shape::line(
+        vec![c + vec2(-2., -7.), c + vec2(-9., 0.), c + vec2(-2., 7.)],
+        stroke,
+    ));
+    r.clicked()
+}
+
 pub(crate) fn title(ui: &mut Ui) {
     let gold = ui.visuals().hyperlink_color;
     let (r, _) = ui.allocate_exact_size(vec2(31., 38.), Sense::hover());
@@ -89,10 +105,12 @@ impl Social {
         }
         if self.roster_active() {
             return match pad {
-                Some("×  Select     ○  Back") => "↑ ↓ Browse    □ Options    × Open    ○ Close",
-                Some("B  Select     A  Back") => "↑ ↓ Browse    Y Options    B Open    A Close",
-                Some(_) => "↑ ↓ Browse    X Options    A Open    B Close",
-                None => "↑ ↓ Browse    F8 Options    Enter Open    Esc Close",
+                Some("×  Select     ○  Back") => {
+                    "D-pad Browse    □ Options    × Open    ○ Close"
+                }
+                Some("B  Select     A  Back") => "D-pad Browse    Y Options    B Open    A Close",
+                Some(_) => "D-pad Browse    X Options    A Open    B Close",
+                None => "D-pad Browse    F8 Options    Enter Open    Esc Close",
             };
         }
         pad.unwrap_or("Enter  Select     Esc  Back")
@@ -145,7 +163,7 @@ impl Social {
             let list = self.drawer.page == Page::List;
             let index = self.tab as usize;
             ui.horizontal(|ui| {
-                if !list && ui.button("←").on_hover_text("Back").clicked() {
+                if !list && back(ui) {
                     self.enter_page(Page::List);
                 }
                 let gold = ui.visuals().hyperlink_color;
@@ -170,11 +188,38 @@ impl Social {
                         &self.cached_name
                     };
                     let font = TextStyle::Heading.resolve(ui.style());
-                    ui.add_sized(
-                        [(ui.available_width() - 50.).clamp(20., 155.), 36.],
-                        egui::Label::new(RichText::new(label).font(font).size(20.))
-                            .truncate()
-                            .selectable(false),
+                    let state = if mode == NetworkMode::Disabled {
+                        "Offline"
+                    } else if self.last_invisible {
+                        "Invisible"
+                    } else {
+                        "Online"
+                    };
+                    let label_w = ui
+                        .painter()
+                        .layout_no_wrap(
+                            label.to_owned(),
+                            FontId::new(20., font.family.clone()),
+                            gold,
+                        )
+                        .size()
+                        .x;
+                    let width = label_w.clamp(72., (ui.available_width() - 50.).clamp(72., 155.));
+                    let (r, _) = ui.allocate_exact_size(vec2(width, 42.), Sense::hover());
+                    let p = ui.painter().with_clip_rect(r);
+                    p.text(
+                        r.left_top(),
+                        Align2::LEFT_TOP,
+                        label,
+                        FontId::new(20., font.family),
+                        ui.visuals().text_color(),
+                    );
+                    p.text(
+                        r.left_bottom(),
+                        Align2::LEFT_BOTTOM,
+                        state,
+                        FontId::proportional(14.),
+                        ui.visuals().weak_text_color(),
                     );
                     if let Some(t) = &self.steam_avatar {
                         ui.add(egui::Image::new((t.id(), vec2(36., 36.))).corner_radius(5));

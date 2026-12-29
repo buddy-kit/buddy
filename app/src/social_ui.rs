@@ -448,7 +448,7 @@ impl Social {
     fn add_contents(&mut self, ui: &mut egui::Ui) {
         let focus = std::mem::take(&mut self.add_focus);
         if self.chat.hint.is_some() {
-            ui.weak("↑ ↓ Letter    → Next    ← Delete");
+            ui.weak("Up/down Letter    Right Next    Left Delete");
         }
         match self.tab {
             Tab::Friends => {

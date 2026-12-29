@@ -347,6 +347,10 @@ impl ChatUi {
         if Instant::now() >= self.next_history {
             self.next_history = Instant::now() + Duration::from_millis(300);
             if let Ok(messages) = c.chat_history(&peer) {
+                if self.inline && self.history.last().map(|m| &m.id) == self.panel.selected.as_ref()
+                {
+                    self.panel.selected = messages.last().map(|m| m.id.clone());
+                }
                 self.history = messages;
             }
         }
@@ -436,7 +440,7 @@ impl ChatUi {
                             egui::Button::new("Send"),
                         )
                         .clicked();
-                    cancel = ui.small_button("Cancel").clicked();
+                    cancel = ui.button("Cancel").clicked();
                 });
             });
             if cancel {
@@ -562,8 +566,12 @@ impl ChatUi {
             - self.reserve()
             - if self.reply_target.is_some() { 22. } else { 0. })
         .max(60.);
+        let follow_latest = !self.inline
+            || self.panel.selected.is_none()
+            || self.history.last().map(|m| &m.id) == self.panel.selected.as_ref();
         egui::ScrollArea::vertical()
-            .stick_to_bottom(self.jump_target.is_none())
+            .id_salt(("friend-history", peer))
+            .stick_to_bottom(follow_latest && self.jump_target.is_none())
             .auto_shrink([false, false])
             .max_height(height)
             .show(ui, |ui| {
@@ -587,7 +595,11 @@ impl ChatUi {
                             ui.scroll_to_rect_animation(
                                 rect,
                                 Some(egui::Align::Center),
-                                egui::style::ScrollAnimation::duration(0.13),
+                                egui::style::ScrollAnimation::duration(if self.inline {
+                                    0.
+                                } else {
+                                    0.13
+                                }),
                             );
                             self.jump_target = None;
                             self.highlighted =
@@ -597,7 +609,7 @@ impl ChatUi {
                     }
                     if action.reply {
                         self.reply_target = Some(m.id.clone());
-                        self.reply_focus = true;
+                        self.reply_focus = !self.inline;
                         ui.ctx().request_repaint();
                     }
                     if let Some(jump) = action.jump {

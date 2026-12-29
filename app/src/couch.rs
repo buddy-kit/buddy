@@ -114,6 +114,11 @@ impl ChatUi {
         } else if let Some(at) = self.panel.chip {
             if dy < 0 {
                 self.panel.chip = None;
+            } else if press(Key::F9) || press(Key::F8) {
+                if press(Key::F8) {
+                    self.reply_target = self.panel.selected.clone();
+                }
+                self.mode(Mode::Quick);
             } else if accept {
                 self.text = chips[at].into();
                 self.mode(Mode::Confirm);
@@ -167,11 +172,7 @@ impl ChatUi {
                 ui.set_width(width);
                 ui.set_height((ctx.content_rect().height() - 105.).clamp(300., 446.));
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_sized([43., 40.], egui::Button::new("←"))
-                        .on_hover_text("Friends")
-                        .clicked()
-                    {
+                    if crate::social_ui::drawer::back(ui) {
                         close = true;
                     }
                     crate::social_ui::drawer::title(ui);
@@ -274,8 +275,8 @@ impl ChatUi {
                                 for i in row * 8..row * 8 + 8 {
                                     let ch = KEYS[i];
                                     let label = match ch {
-                                        ' ' => "␣".into(),
-                                        '⌫' => "←".into(),
+                                        ' ' => "_".into(),
+                                        '⌫' => "<".into(),
                                         _ => ch.to_string(),
                                     };
                                     if tapped(ui, i, &label, width, self.panel.cursor)
