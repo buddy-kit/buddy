@@ -345,6 +345,20 @@ impl Social {
         self.last_pending = pending;
         self.pending_device = device;
     }
+    pub fn open_panel(&mut self) {
+        self.auto_open = true;
+        self.tab = Tab::Friends;
+        self.chat.inline = true;
+    }
+    pub fn hint(&mut self, hint: Option<&'static str>) {
+        self.chat.hint = hint;
+    }
+    pub fn chat_modal(&self) -> bool {
+        self.chat.modal()
+    }
+    pub fn offer_active(&self) -> bool {
+        self.chat.offering()
+    }
     pub fn windows(
         &mut self,
         ctx: &egui::Context,
@@ -371,10 +385,13 @@ impl Social {
                 egui::Button::new(if show_badge { "Social    " } else { "Social" })
                     .min_size(egui::vec2(if show_badge { 86. } else { 65. }, 18.)),
             )
-            .on_hover_text(format!("Friends and devices • {total} unread"));
+            .on_hover_text(format!("Friends and devices • {total} unread • R3 / F7"));
         if show_badge {
             let pos = egui::pos2(response.rect.right() - 11., response.rect.center().y);
             paint_badge(ui, pos, total + pending);
+        }
+        if response.clicked() {
+            self.chat.inline = self.chat.hint.is_some();
         }
         if response.clicked() && total > 0 {
             self.tab = Tab::Friends;
@@ -692,6 +709,9 @@ impl Social {
     }
     fn add_contents(&mut self, ui: &mut egui::Ui) {
         let focus = std::mem::take(&mut self.add_focus);
+        if self.chat.hint.is_some() {
+            ui.weak("↑ ↓ Letter    → Next    ← Delete");
+        }
         match self.tab {
             Tab::Friends => {
                 if let Some(c) = &self.friends {
@@ -734,6 +754,7 @@ impl Social {
                         &s.message,
                     );
                     ui.separator();
+                    ui.weak("Your devices share friends, runs and game settings.");
                     ui.weak("Your other device code");
                     ui.horizontal(|ui| {
                         let enter = code_edit(ui, &mut self.device_code, focus);
@@ -887,8 +908,8 @@ impl Social {
             |ui| {
                 if let Some(req) = s.pending {
                     ui.group(|ui| {
-                        ui.strong(&req.name)
-                            .on_hover_text("Private device access: approve only your own device");
+                        ui.strong(&req.name);
+                        ui.weak("Only pair your own devices. They can see friends, read runs and change settings.");
                         ui.horizontal(|ui| {
                             if ui.small_button("Accept").clicked() {
                                 self.error = err(c.send(DeviceCommand::Answer(req.clone(), true)));
@@ -1111,6 +1132,47 @@ fn steam_toggle(ui: &mut egui::Ui, on: bool) -> egui::Response {
     p.line_segment([joint, c + egui::vec2(-6.3, 0.)], stroke);
     r
 }
+fn code_step(chars: &mut String, key: egui::Key) {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    match key {
+        egui::Key::ArrowLeft => {
+            chars.pop();
+        }
+        egui::Key::ArrowRight if chars.len() < 8 => chars.push('A'),
+        egui::Key::ArrowUp | egui::Key::ArrowDown => {
+            let Some(ch) = chars.pop() else {
+                chars.push('A');
+                return;
+            };
+            let pos = alphabet
+                .iter()
+                .position(|c| *c == ch as u8)
+                .unwrap_or_default();
+            let step = if key == egui::Key::ArrowUp {
+                1
+            } else {
+                alphabet.len() - 1
+            };
+            chars.push(alphabet[(pos + step) % alphabet.len()] as char);
+        }
+        _ => (),
+    }
+}
+#[test]
+fn controller_can_build_and_correct_invitation() {
+    use egui::Key::*;
+    let mut code = String::new();
+    for key in [
+        ArrowRight, ArrowDown, ArrowRight, ArrowUp, ArrowLeft, ArrowRight,
+    ] {
+        code_step(&mut code, key);
+    }
+    assert_eq!(code, "9A");
+    for _ in 0..10 {
+        code_step(&mut code, ArrowRight);
+    }
+    assert_eq!(code.len(), 8);
+}
 fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(194., 28.), egui::Sense::click());
     if r.clicked() || focus {
@@ -1119,9 +1181,23 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     let mut chars: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
     let mut enter = false;
     if r.has_focus() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("buddy-code-input"), true));
         let events = ui.input(|i| i.events.clone());
         for e in events {
             match e {
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } if matches!(
+                    key,
+                    egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                ) =>
+                {
+                    code_step(&mut chars, key);
+                }
                 egui::Event::Text(v) => chars.extend(
                     v.chars()
                         .filter(char::is_ascii_alphanumeric)

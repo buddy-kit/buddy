@@ -919,8 +919,40 @@ fn available_card(
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let popup = egui::Popup::is_any_open(ctx);
-        self.pad
-            .poll(ctx, input, self.manager || popup || self.network.open);
+        let chat = self.social.chat_modal();
+        self.pad.chat = chat;
+        let modal = chat || self.social.offer_active();
+        self.pad.poll(
+            ctx,
+            input,
+            self.manager || popup || self.network.open || modal,
+        );
+        self.social.hint(self.pad.chat_hint);
+        if chat {
+            return;
+        }
+        let social = input.focused
+            && (self.pad.social
+                || input.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::F7,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }));
+        if social && !self.network.open && !modal {
+            if popup {
+                egui::Popup::close_all(ctx)
+            } else {
+                self.social.open_panel();
+            }
+            input.events.clear();
+            return;
+        }
         if self.network.open {
             return;
         }
@@ -970,6 +1002,7 @@ impl eframe::App for App {
         self.watch(ctx);
         self.social
             .update(ctx, &self.root, self.network.mode(), &self.installed);
+        let handling_chat = self.social.chat_modal() || self.social.offer_active();
         if let Some(open) = self
             .social
             .windows(ctx, &self.root, &self.theme, &self.installed)
@@ -1082,7 +1115,11 @@ impl eframe::App for App {
                         });
                     });
                 });
-            let popup_active = self.pad.back
+            let popup_active = handling_chat
+                || self.social.chat_modal()
+                || self.social.offer_active()
+                || self.pad.social
+                || self.pad.back
                 || popup_was_open
                 || egui::Popup::is_any_open(ctx)
                 || switch.is_some()
