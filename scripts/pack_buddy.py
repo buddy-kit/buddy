@@ -2,15 +2,31 @@
 import argparse, os, pathlib, plistlib, shutil, subprocess, tempfile, tomllib, zipfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 
+# Explorer must be able to extract a real icon from the packaged Windows EXE;
+# an in-app window icon alone is not enough for the Windows shell.
+def require_windows_icon(path):
+    import ctypes
+    extract = ctypes.WinDLL('shell32', use_last_error=True).ExtractIconExW
+    extract.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+    extract.restype = ctypes.c_uint
+    count = extract(str(path), -1, None, None, 0)
+    if count in (0, 0xFFFFFFFF):
+        raise RuntimeError(f'Windows package has no extractable icon: {path}')
+
 def package(args):
     version=tomllib.loads((ROOT/'app/Cargo.toml').read_text())['package']['version']
     binary=args.binary.resolve(); out=args.out.resolve(); out.mkdir(parents=True,exist_ok=True)
     exe='buddy.exe' if 'windows' in args.target else 'buddy'
+    if 'windows' in args.target:
+        icon = ROOT/'app/assets/buddy.ico'
+        require_windows_icon(binary)
+        require_windows_icon(icon)
     with zipfile.ZipFile(out/f'buddy-{version}-{args.target}.zip','w',zipfile.ZIP_DEFLATED) as z:
         z.write(binary,exe);z.write(ROOT/'README.md','README.md')
     if 'windows' in args.target:
         iscc=shutil.which('ISCC') or r'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-        subprocess.run([iscc,f'/DVersion={version}',f'/DBinary={binary}',f'/DOutputDir={out}',str(ROOT/'packaging/host/Buddy.iss')],check=True)
+        subprocess.run([iscc,f'/DVersion={version}',f'/DBinary={binary}',f'/DIcon={icon}',f'/DOutputDir={out}',str(ROOT/'packaging/host/Buddy.iss')],check=True)
+        require_windows_icon(out/f'buddy-setup-{version}-x86_64.exe')
     if 'apple-darwin' in args.target:
         with tempfile.TemporaryDirectory() as work:
             folder=pathlib.Path(work);app=folder/'Buddy.app/Contents';macos=app/'MacOS';macos.mkdir(parents=True);shutil.copy2(binary,macos/'buddy');(macos/'buddy').chmod(0o755)

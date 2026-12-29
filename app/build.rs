@@ -30,6 +30,7 @@ fn main() {
         }
     }
     for rc in candidates {
+        let _ = fs::remove_file(&out);
         if Command::new(rc)
             .current_dir(&dir)
             .arg("/nologo")
@@ -44,7 +45,5 @@ fn main() {
             return;
         }
     }
-    println!(
-        "cargo:warning=Windows resource compiler unavailable; runtime Buddy icon is still embedded"
-    );
+    panic!("Could not embed the Windows Buddy icon; install the Windows SDK resource compiler");
 }

@@ -1516,7 +1516,7 @@ fn main() -> eframe::Result<()> {
                 .iter()
                 .find(|p| Some(p.manifest.id.as_str()) == app.prefs.last_game.as_deref())
         });
-        identity::windows_icon(selected.map(|p| p.manifest.id.as_str()), selected)
+        identity::windows_window_icon(selected.map(|p| p.manifest.id.as_str()), selected)
     };
     #[cfg(not(target_os = "windows"))]
     let startup_icon = egui::IconData::default();
