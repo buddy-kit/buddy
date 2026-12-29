@@ -2,20 +2,22 @@
 //! Each directory is private to one game protocol. Legacy follows and shares remain directional.
 #[path = "replica_catalog.rs"]
 mod catalog;
-#[path = "pairing.rs"]
-mod pairing;
 #[path = "devices.rs"]
 mod devices;
+#[path = "pairing.rs"]
+mod pairing;
+#[path = "personal.rs"]
+mod personal;
 #[path = "replica_profile.rs"]
 mod profile_sync;
-pub use devices::DeviceStore;
-pub use pairing::PairRequest;
 use crate::{
     Transport, assets, canonical_id,
     recordings::{self, Library},
 };
 use anyhow::{Result, ensure};
 pub use catalog::Catalog;
+pub use devices::DeviceStore;
+pub use pairing::PairRequest;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -35,6 +37,7 @@ pub enum Access {
 pub struct Replica {
     dir: PathBuf,
     devices: Option<DeviceStore>,
+    personal: bool,
     library: Library,
     catalog: Option<Catalog>,
     assets: Option<assets::Factory>,
@@ -118,6 +121,7 @@ impl Replica {
         Self {
             dir,
             devices: None,
+            personal: false,
             library,
             catalog: None,
             assets: None,
@@ -125,9 +129,17 @@ impl Replica {
             local_name: None,
         }
     }
-    /// Editing requires an explicit grant on this device. Forget removes it.
+    /// Personal groups allow every confirmed device. Legacy replicas require an explicit grant.
     pub fn settings_editors(&self) -> BTreeSet<String> {
-        self.confirmed_pairs().into_iter()
+        if self.personal {
+            return self
+                .confirmed_pairs()
+                .intersection(&self.trusted_devices().unwrap_or_default())
+                .cloned()
+                .collect();
+        }
+        self.confirmed_pairs()
+            .into_iter()
             .filter(|id| fs::read(self.dir.join("pair").join(id)).is_ok_and(|v| v == b"W"))
             .collect()
     }
@@ -354,7 +366,12 @@ impl Replica {
                         artwork.respond(self, msg);
                         continue;
                     }
+                    if let Some(body)=msg.bytes.strip_prefix(personal::PREFIX) {
+                        if let Ok(reply)=self.personal_response(&msg.peer,body){let _=msg.reply.send(reply);}
+                        continue;
+                    }
                     if let Some(body)=msg.bytes.strip_prefix(crate::profile::PREFIX) {
+                        if self.personal { continue; }
                         let reply=self.profile_response(&msg.peer,body);
                         let _=msg.reply.send(reply);
                         continue;
@@ -400,7 +417,7 @@ impl Replica {
                 _ = tick.tick() => {
                     if profile_job.as_ref().is_none_or(|t|t.is_finished()) {
                         let replica=self.clone();let net=net.clone();
-                        profile_job=Some(tokio::spawn(async move{let _=replica.profile_tick(&net).await;}));
+                        profile_job=Some(tokio::spawn(async move{if replica.personal { let _=replica.personal_tick(&net).await; } else {let _=replica.profile_tick(&net).await;}}));
                     }
                     if let Some(load) = &self.assets {
                         artwork.tick(self, &net, load);

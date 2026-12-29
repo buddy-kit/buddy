@@ -139,7 +139,11 @@ impl DeviceStore {
     pub fn forget(&self, id: &str) -> Result<()> {
         let id = canonical_id(id)?;
         let _lock = self.lock()?;
-        remove(&self.0.join("trusted").join(&id))?;
+        self.transition(&id, true)?;
+        self.remove_grants(&id)
+    }
+    fn remove_grants(&self, id: &str) -> Result<()> {
+        remove(&self.0.join("trusted").join(id))?;
         for game in self.games()? {
             for mode in ["pair", "share", "follow"] {
                 remove(&game.join(mode).join(&id))?;
@@ -223,8 +227,10 @@ impl Replica {
         Ok(self)
     }
 
-    pub(super) fn shared_profile(&self)->Option<crate::social::Store>{
-        self.devices.as_ref().and_then(|s|crate::social::Store::from_devices(&s.0))
+    pub(super) fn shared_profile(&self) -> Option<crate::social::Store> {
+        self.devices
+            .as_ref()
+            .and_then(|s| crate::social::Store::from_devices(&s.0))
     }
     pub(super) fn network_dir(&self) -> &Path {
         self.devices.as_ref().map_or(&self.dir, |s| &s.0)
@@ -236,6 +242,7 @@ impl Replica {
         ensure!(id != self.id()?, "Cannot pair this device with itself");
         let _lock = self.devices.as_ref().map(DeviceStore::lock).transpose()?;
         if let Some(store) = &self.devices {
+            store.transition(&id, false)?;
             put(&store.0.join("trusted").join(&id), b"")?;
         }
         self.set_scoped(&id, Access::Pair)
@@ -384,6 +391,75 @@ mod tests {
         assert_ne!(id, legacy.id()?);
         assert!(legacy.with_devices(store.clone()).is_err());
         assert_eq!(id, store.id()?);
+        Ok(())
+    }
+}
+
+type Membership = std::collections::BTreeMap<String, (u64, bool)>;
+
+impl DeviceStore {
+    fn generations(&self) -> Result<Membership> {
+        match fs::read(self.0.join("membership.json")) {
+            Ok(raw) => Ok(serde_json::from_slice(&raw)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Membership::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(super) fn membership(&self) -> Result<Membership> {
+        let _guard = self.lock()?;
+        let mut members = self.generations()?;
+        for peer in self.trusted_devices()? {
+            members.entry(peer).or_insert((0, false));
+        }
+        Ok(members)
+    }
+
+    fn transition(&self, id: &str, removed: bool) -> Result<()> {
+        let mut m = self.generations()?;
+        let value = m.entry(id.to_owned()).or_default();
+        if value.1 != removed {
+            *value = (
+                value.0.checked_add(1).context("Membership overflow")?,
+                removed,
+            );
+            put(&self.0.join("membership.json"), &serde_json::to_vec(&m)?)?;
+        }
+        Ok(())
+    }
+
+    // Caller holds the registry lock. Concurrent removal wins over addition.
+    pub(super) fn merge_members(
+        &self,
+        local: &str,
+        source: &str,
+        incoming: Membership,
+    ) -> Result<()> {
+        let mut known = self.generations()?;
+        let trusted = self.trusted_devices()?;
+        let mut changed = false;
+        for (id, event) in incoming {
+            if id == local || id == source || known.get(&id).is_some_and(|old| *old >= event) {
+                continue;
+            }
+            ensure!(
+                known.len() < 128 || known.contains_key(&id),
+                "Personal device limit"
+            );
+            if event.1 {
+                self.remove_grants(&id)?;
+            } else if !trusted.contains(&id) {
+                put(&self.0.join("trusted").join(&id), b"")?;
+            }
+            known.insert(id, event);
+            changed = true;
+        }
+        if changed {
+            put(
+                &self.0.join("membership.json"),
+                &serde_json::to_vec(&known)?,
+            )?;
+        }
         Ok(())
     }
 }

@@ -27,6 +27,9 @@ impl Replica {
         Ok(Some(s))
     }
     pub(super) fn profile_configured(&self) -> bool {
+        if self.personal {
+            return self.trusted_devices().is_ok_and(|peers| !peers.is_empty());
+        }
         self.profile_store()
             .ok()
             .flatten()
