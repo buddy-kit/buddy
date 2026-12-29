@@ -223,6 +223,9 @@ impl Replica {
         Ok(self)
     }
 
+    pub(super) fn shared_profile(&self)->Option<crate::social::Store>{
+        self.devices.as_ref().and_then(|s|crate::social::Store::from_devices(&s.0))
+    }
     pub(super) fn network_dir(&self) -> &Path {
         self.devices.as_ref().map_or(&self.dir, |s| &s.0)
     }

@@ -1,16 +1,23 @@
 use std::collections::BTreeMap;
 
-pub(crate) fn reporter_key(nickname: Option<&str>) -> String {
-    nickname.unwrap_or_default().trim().to_lowercase()
+pub(crate) fn reporter_key(author_id: Option<&str>, nickname: Option<&str>) -> String {
+    author_id
+        .map(|id| format!("profile:{id}"))
+        .unwrap_or_else(|| nickname.unwrap_or_default().trim().to_lowercase())
 }
 pub(crate) fn reporters<'a>(
-    names: impl Iterator<Item = Option<&'a str>>,
+    names: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for name in names {
+    for (author_id, name) in names {
         let label = name.unwrap_or_default().trim();
-        out.entry(reporter_key(name))
-            .or_insert_with(|| label.to_owned());
+        out.entry(reporter_key(author_id, name)).or_insert_with(|| {
+            if let Some(id) = author_id {
+                format!("{label} · {}", id.chars().take(6).collect::<String>())
+            } else {
+                label.to_owned()
+            }
+        });
     }
     out
 }
@@ -30,6 +37,7 @@ pub(crate) fn game_badge(id: &str) -> (&'static str, [u8; 3]) {
 }
 pub(crate) struct Fields<'a> {
     pub nickname: Option<&'a str>,
+    pub author_id: Option<&'a str>,
     pub hero: &'a str,
     pub game: &'a str,
     pub comment: &'a str,
@@ -44,7 +52,7 @@ pub(crate) fn matches_filter(
     if !game.is_empty() && entry.game != game {
         return false;
     }
-    if reporter.is_some_and(|r| reporter_key(entry.nickname) != r) {
+    if reporter.is_some_and(|r| reporter_key(entry.author_id, entry.nickname) != r) {
         return false;
     }
     let search = search.trim().to_lowercase();
@@ -73,6 +81,7 @@ mod tests {
     fn row<'a>(nickname: Option<&'a str>, game: &'a str) -> Fields<'a> {
         Fields {
             nickname,
+            author_id: None,
             game,
             hero: "npc_dota_hero_witch_doctor",
             comment: "a good win",
@@ -115,6 +124,22 @@ mod tests {
         assert!(matches_filter(row(Some("Ultra"), "dota2"), "", "", None));
     }
     #[test]
+    fn verified_profile_filter_stays_stable_when_renamed() {
+        let mut entry = row(Some("Renamed"), "dota2");
+        entry.author_id = Some("stable-id");
+        assert!(matches_filter(entry, "", "", Some("profile:stable-id")));
+        let names = reporters(
+            [
+                (Some("stable-id"), Some("New name")),
+                (Some("stable-id"), Some("Old name")),
+                (Some("other-id"), Some("New name")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(names.len(), 2);
+        assert_eq!(names["profile:stable-id"], "New name · stable");
+    }
+    #[test]
     fn names_are_deduplicated_and_unknown_remains_selectable() {
         let names = reporters(
             [
@@ -124,7 +149,8 @@ mod tests {
                 Some(" "),
                 Some("Ultra"),
             ]
-            .into_iter(),
+            .into_iter()
+            .map(|name| (None, name)),
         );
         assert_eq!(names.len(), 3);
         assert_eq!(

@@ -27,6 +27,8 @@ pub struct Entry {
     pub comment: String,
     #[serde(default)]
     pub nickname: Option<String>,
+    #[serde(default)]
+    pub author_id: Option<String>,
     pub requested_clock: Option<f64>,
     #[serde(default)]
     pub created_ms: i64,
@@ -57,7 +59,7 @@ pub(crate) use crate::report_filter::game_label;
 
 fn matches_filter(entry: &Entry, search: &str, game: &str, reporter: Option<&str>) -> bool {
     crate::report_filter::matches_filter(crate::report_filter::Fields {
-        nickname: entry.nickname.as_deref(), hero: &entry.hero, game: &entry.game_id,
+        nickname: entry.nickname.as_deref(), author_id: entry.author_id.as_deref(), hero: &entry.hero, game: &entry.game_id,
         comment: &entry.comment, match_id: &entry.match_id,
     }, search, game, reporter)
 }
@@ -777,7 +779,7 @@ impl eframe::App for Reports {
             let mut games: Vec<_> = self.entries.iter().map(|e| e.game_id.as_str()).collect();
             games.sort_unstable();
             games.dedup();
-            let reporters=crate::report_filter::reporters(self.entries.iter().map(|e|e.nickname.as_deref()));
+            let reporters=crate::report_filter::reporters(self.entries.iter().map(|e|(e.author_id.as_deref(),e.nickname.as_deref())));
             if !self.game_filter.is_empty() && !games.contains(&self.game_filter.as_str()) {
                 self.game_filter.clear();
             }

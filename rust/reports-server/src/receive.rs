@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use dk2b_report_wire::{ALPN, MAX_COMPRESSED, Receipt, ReceiptQuery, STATUS_ALPN};
+use dk2b_report_wire::{
+    ALPN, MAX_COMPRESSED, PROFILE_ALPN, Receipt, ReceiptQuery, ReportClaim, ReportRequest,
+    STATUS_ALPN,
+};
 use iroh::{
     Endpoint, SecretKey,
     endpoint::{Connection, presets},
@@ -51,7 +54,11 @@ pub async fn bind(data: &Path) -> Result<Endpoint> {
     };
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(identity)
-        .alpns(vec![ALPN.to_vec(), STATUS_ALPN.to_vec()])
+        .alpns(vec![
+            ALPN.to_vec(),
+            PROFILE_ALPN.to_vec(),
+            STATUS_ALPN.to_vec(),
+        ])
         .bind()
         .await?;
     match MdnsAddressLookup::builder()
@@ -76,6 +83,7 @@ pub async fn serve(endpoint: Endpoint, pool: PgPool) {
             continue;
         };
         let db = pool.clone();
+        let receiver = endpoint.id().to_string();
         let imports = imports.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -109,7 +117,7 @@ pub async fn serve(endpoint: Endpoint, pool: PgPool) {
                 return;
             };
             eprintln!("Report connection accepted sender={sender} remote={remote}");
-            match timeout(Duration::from_secs(310), receive_one(conn, db)).await {
+            match timeout(Duration::from_secs(310), receive_one(conn, db, receiver)).await {
                 Err(_) => eprintln!("Report import timed out sender={sender}"),
                 Ok(Err(error)) => eprintln!("Report upload failed sender={sender}: {error:#}"),
                 Ok(Ok(())) => {}
@@ -146,10 +154,16 @@ async fn receive_status(conn: Connection, db: PgPool) -> Result<()> {
     Ok(())
 }
 
-async fn receive_one(conn: Connection, db: PgPool) -> Result<()> {
+async fn receive_one(conn: Connection, db: PgPool, receiver: String) -> Result<()> {
     let sender = conn.remote_id().to_string();
     let started = Instant::now();
+    let profile_upload = conn.alpn() == PROFILE_ALPN;
     let (mut reply, mut input) = conn.accept_bi().await?;
+    let author: Option<ReportClaim> = if profile_upload {
+        Some(dk2b_report_wire::read_author_header(&mut input).await?)
+    } else {
+        None
+    };
     let bytes = input.read_to_end(MAX_COMPRESSED).await?;
     let size = bytes.len();
     eprintln!(
@@ -173,7 +187,15 @@ async fn receive_one(conn: Connection, db: PgPool) -> Result<()> {
             Ok((header, digest, bytes))
         })
         .await??;
-        let id = crate::db::stage(&db, &sender, &digest, &header, &bytes)
+        if let Some(claim) = &author {
+            claim.verify(&ReportRequest {
+                report_id: header.id.clone(),
+                digest: digest.clone(),
+                receiver: receiver.clone(),
+                uploader: sender.clone(),
+            })?;
+        }
+        let id = crate::db::stage_profile(&db, &sender, &digest, &header, &bytes, author.as_ref())
             .await
             .context("Could not durably accept archive")?;
         eprintln!(
@@ -221,5 +243,133 @@ async fn receive_one(conn: Connection, db: PgPool) -> Result<()> {
         started.elapsed().as_millis()
     );
     let _ = timeout(Duration::from_secs(10), reply.stopped()).await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated DK2B_INBOX_TEST_DATABASE_URL"]
+async fn verified_author_v2_and_legacy_v1_real_receiver() -> Result<()> {
+    use iroh::{EndpointAddr, address_lookup::memory::MemoryLookup};
+    let db = PgPool::connect(&std::env::var("DK2B_INBOX_TEST_DATABASE_URL")?).await?;
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&db)
+        .await?;
+    anyhow::ensure!(name == "dk2b_inbox_test", "Use isolated test database only");
+    crate::db::initialize(&db).await?;
+    let server = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .alpns(vec![
+            ALPN.to_vec(),
+            PROFILE_ALPN.to_vec(),
+            STATUS_ALPN.to_vec(),
+        ])
+        .bind()
+        .await?;
+    let client = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+    let lookup = MemoryLookup::new();
+    lookup
+        .set_endpoint_info(EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]));
+    client.address_lookup()?.add(lookup);
+    let server_job = tokio::spawn(serve(server.clone(), db.clone()));
+    let root = tempfile::tempdir()?;
+    let profile = buddy_net::social::Store::at(root.path().join("social"));
+    profile.rename("Verified demo player")?;
+    let target = dk2b_report_wire::ReportTarget::parse(&server.id().to_string())?;
+    let create_report = |id: &str| -> Result<Vec<u8>> {
+        let report = serde_json::from_value(serde_json::json!({
+          "version":1,"agent_version":"fixture","id":id,"nickname":"UNTRUSTED HOSTNAME",
+          "comment":"synthetic test","created_ms":2,
+          "summary":{"dota_match_id":"123","hero":"sniper","mode":"turbo","result":"Win","first_seen":1,"last_seen":2},
+          "cursor":{"packet_id":1,"requested_clock":40.0},
+          "packets":[{"id":1,"session_id":1,"received_ms":1000,"clock":40.0,"raw":{"hero":{"name":"npc_dota_hero_sniper","level":1},"player":{"gpm":100},"map":{"clock_time":40}}}],
+          "plans":[],"teammates":[],"chat":null,"timeline":{}
+        }))?;
+        dk2b_report_wire::encode(&report)
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let bytes = create_report(&id)?;
+    let request = ReportRequest {
+        report_id: id.clone(),
+        digest: blake3::hash(&bytes).to_hex().to_string(),
+        receiver: server.id().to_string(),
+        uploader: client.id().to_string(),
+    };
+    let claim = profile.authorize_report(request.clone()).await?;
+    target
+        .upload_claim_with_progress(&client, &bytes, &id, claim, |_| {})
+        .await?;
+    assert!(crate::db::has_receipt(&db, &client.id().to_string(), &id, &request.digest).await?);
+    let legacy = uuid::Uuid::new_v4().to_string();
+    target
+        .upload_with_progress(&client, &create_report(&legacy)?, &legacy, |_| {})
+        .await?;
+    let rows = crate::db::listing(&db).await?;
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == id)
+        .context("Profile report missing")?;
+    assert_eq!(row["nickname"], "Verified demo player");
+    assert_eq!(row["author_id"], profile.id()?);
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == legacy)
+        .context("Legacy report missing")?;
+    assert_eq!(row["nickname"], "Legacy report");
+    assert!(row["author_id"].is_null());
+
+    let forged_id = uuid::Uuid::new_v4().to_string();
+    let forged_data = create_report(&forged_id)?;
+    let request = ReportRequest {
+        report_id: forged_id.clone(),
+        digest: blake3::hash(&forged_data).to_hex().to_string(),
+        receiver: server.id().to_string(),
+        uploader: client.id().to_string(),
+    };
+    let mut forged = serde_json::to_value(profile.authorize_report(request).await?)?;
+    forged["name"] = "Pretend victim".into();
+    let header = serde_json::to_vec(&forged)?;
+    let conn = client.connect(server.id(), PROFILE_ALPN).await?;
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_all(&(header.len() as u32).to_be_bytes()).await?;
+    tx.write_all(&header).await?;
+    tx.write_all(&forged_data).await?;
+    tx.finish()?;
+    let result: Receipt = serde_json::from_slice(&rx.read_to_end(4096).await?)?;
+    assert!(result.error.is_some());
+    assert!(
+        !crate::db::listing(&db)
+            .await?
+            .iter()
+            .any(|r| r["id"] == forged_id)
+    );
+    let processor = tokio::spawn(crate::db::process_inbox(db.clone()));
+    let materialized = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(report) = crate::db::manifest(&db, &id).await? {
+                if let Some(old) = crate::db::manifest(&db, &legacy).await? {
+                    break Ok::<_, anyhow::Error>((report, old));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert_eq!(materialized.0.nickname, "Verified demo player");
+    assert_eq!(
+        crate::db::author_id(&db, &id).await?.as_deref(),
+        Some(profile.id()?.as_str())
+    );
+    assert_eq!(materialized.1.nickname, "Legacy report");
+    processor.abort();
+    let _ = processor.await;
+    client.close().await;
+    server.close().await;
+    server_job.await?;
     Ok(())
 }

@@ -290,7 +290,6 @@ impl Raven {
     ) {
         let (send, receive) = mpsc::channel();
         self.report_result = Some(receive);
-        let nickname = self.report_name.clone();
         let wake = ctx.clone();
         crate::platform::toast(ctx, "Preparing Ravenswatch report…", false);
         std::thread::spawn(move || {
@@ -298,7 +297,7 @@ impl Raven {
                 let recording = request
                     .prepare()
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                let report = raven_report(recording, nickname)?;
+                let report = raven_report(recording, String::new())?;
                 let bytes = dk2b::plugin::reports::encode(&report)?;
                 let dir = directories::ProjectDirs::from("io", "Buddy", "Buddy")
                     .ok_or_else(|| anyhow::anyhow!("No local data directory"))?
@@ -310,7 +309,7 @@ impl Raven {
                 runtime.block_on(async {
                     let endpoint = buddy_net::report_endpoint(&dir).await?;
                     let result = target
-                        .upload_with_progress(&endpoint, &bytes, &report.id, |_| {})
+                        .upload_profile_with_progress(&endpoint, &bytes, &report.id, |_| {})
                         .await;
                     endpoint.close().await;
                     result

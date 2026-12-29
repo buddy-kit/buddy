@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-net"
-version = "0.1.0"
+version = "0.2.0-rc1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-plugin-api"
-version = "0.1.0"
+version = "0.2.0-rc1"
 dependencies = [
  "dk2b-overlay-wire",
  "egui",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "dk2b"
-version = "0.1.2-rc2"
+version = "0.2.0-rc1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "dk2b-report-wire"
-version = "0.1.0-rc1"
+version = "0.2.0-rc1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4831,7 +4831,7 @@ dependencies = [
 
 [[package]]
 name = "ravenswatch-buddy"
-version = "0.4.1"
+version = "0.7.0-rc1"
 dependencies = [
  "bcdec_rs",
  "blake3",

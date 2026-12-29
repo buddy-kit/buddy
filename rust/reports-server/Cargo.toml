@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "dk2b-reports"
-version = "0.1.2-rc2"
+version = "0.2.0-rc1"
 edition = "2024"
 
 [features]
@@ -38,4 +38,5 @@ tower-http = {version="0.6",features=["fs"]}
 uuid = {version="1",features=["v4"]}
 
 [dev-dependencies]
+buddy-net = { path = "../buddy-net" }
 zstd = "0.13"

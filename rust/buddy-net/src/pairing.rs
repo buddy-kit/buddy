@@ -137,6 +137,7 @@ impl Replica {
                         b"waiting" => attempts = 0,
                         b"accepted" => {
                             self.approved_pair(id)?;
+                            self.join_profile(&net, id).await?;
                             return Ok(true);
                         }
                         b"declined" => return Ok(false),

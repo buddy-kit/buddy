@@ -37,10 +37,30 @@ pub fn window(plugin: &Installed) -> Option<Window> {
         && !w.title.trim().is_empty())
     .then_some(w)
 }
+/// Capability sidecar is independent of layout/native-window opt-in.
+fn notification_support(plugin: &Installed) -> bool {
+    let path = plugin.dir.join("buddy-notifications.json");
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 1024 {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct Capability {
+        version: u32,
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Capability>(&bytes).ok())
+        .is_some_and(|c| c.version == 1)
+}
 pub struct Preview {
     pub native: bool,
     shared: bool,
     network: bool,
+    notifications: bool,
+    notice_queue: Vec<buddy_plugin_api::notifications::Notice>,
     pub open_network: bool,
     pub change: Option<General>,
     pub fit: Option<[f32; 2]>,
@@ -56,7 +76,7 @@ pub struct Preview {
     pub id: String,
     pub version: String,
     tx: mpsc::Sender<Request>,
-    rx: mpsc::Receiver<Result<(WindowFrame, Option<General>, bool), String>>,
+    rx: mpsc::Receiver<Result<buddy_plugin_api::NotificationFrame, String>>,
     pending: bool,
     events: Vec<Event>,
     textures: BTreeMap<TextureId, TextureHandle>,
@@ -70,11 +90,17 @@ impl Drop for Preview {
     }
 }
 impl Preview {
-    pub fn spawn(plugin: &Installed, ctx: &egui::Context) -> anyhow::Result<Self> {
+    pub fn spawn(
+        plugin: &Installed,
+        ctx: &egui::Context,
+        root: &std::path::Path,
+        shared_path: Option<&std::path::Path>,
+    ) -> anyhow::Result<Self> {
         let config = window(plugin);
         let native = config.is_some();
         let shared = config.as_ref().is_some_and(|w| w.shared_settings);
         let network = shared && config.as_ref().is_some_and(|w| w.network_host_v1);
+        let notifications = notification_support(plugin);
         let mut command = Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
         #[cfg(windows)]
         {
@@ -83,6 +109,22 @@ impl Preview {
         }
         if network {
             command.env("BUDDY_NETWORK_HOST", "1");
+        }
+        command.env("BUDDY_DATA_DIR", root);
+        if crate::chat_ui::capability(plugin).is_some() {
+            command.env(
+                "BUDDY_SHARE_DIR",
+                crate::chat_ui::staging(root, &plugin.manifest.id)?,
+            );
+        }
+        if let Some(path) = shared_path {
+            let path = path.canonicalize()?;
+            anyhow::ensure!(path.is_file(), "Shared recording missing");
+            command.arg("--buddy-open-share").arg(&path).env(
+                "BUDDY_SHARE_INBOX",
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("Missing recording parent"))?,
+            );
         }
         let mut child = command
             .arg("--buddy-plugin-ui")
@@ -109,14 +151,17 @@ impl Preview {
                     if exit {
                         Ok(None)
                     } else {
-                        if network {
-                            buddy_plugin_api::receive_network(&mut output).map(Some)
+                        if notifications {
+                            buddy_plugin_api::receive_notifications(&mut output).map(Some)
+                        } else if network {
+                            buddy_plugin_api::receive_network(&mut output)
+                                .map(|(f, c, o)| Some((f, c, o, vec![])))
                         } else if shared {
                             buddy_plugin_api::receive_settings(&mut output)
-                                .map(|(f, c)| Some((f, c, false)))
+                                .map(|(f, c)| Some((f, c, false, vec![])))
                         } else if native {
                             buddy_plugin_api::receive_window(&mut output)
-                                .map(|frame| Some((frame, None, false)))
+                                .map(|frame| Some((frame, None, false, vec![])))
                         } else {
                             buddy_plugin_api::receive(&mut output).map(|frame| {
                                 Some((
@@ -129,6 +174,7 @@ impl Preview {
                                     },
                                     None,
                                     false,
+                                    vec![],
                                 ))
                             })
                         }
@@ -156,6 +202,8 @@ impl Preview {
             native,
             shared,
             network,
+            notifications,
+            notice_queue: vec![],
             open_network: false,
             change: None,
             // Published API-1 Ravenswatch predates buddy-window.json. Its
@@ -184,6 +232,9 @@ impl Preview {
             error: None,
             pointer_down: false,
         })
+    }
+    pub fn take_notifications(&mut self) -> Vec<buddy_plugin_api::notifications::Notice> {
+        std::mem::take(&mut self.notice_queue)
     }
     pub fn draw(
         &mut self,
@@ -215,7 +266,11 @@ impl Preview {
                     self.failed = true;
                     ui.ctx().request_repaint();
                 }
-                Ok((output, change, open)) => {
+                Ok((output, change, open, notices)) => {
+                    self.notice_queue.extend(notices);
+                    if self.notice_queue.len() > 32 {
+                        self.notice_queue.drain(..self.notice_queue.len() - 32);
+                    }
                     self.open_network |= open;
                     self.change = change;
                     if self.close_sent {
@@ -376,7 +431,24 @@ impl Preview {
                 .native_pixels_per_point = Some(ui.ctx().pixels_per_point());
             if self
                 .tx
-                .send(if self.native {
+                .send(if self.notifications {
+                    if self.native {
+                        self.close_sent = self.closing;
+                        Request::NotifyWindow {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                            closing: self.closing,
+                            multiple,
+                            general: self.shared.then_some(general),
+                            mode: self.network.then_some(mode),
+                        }
+                    } else {
+                        Request::NotifyRender {
+                            protocol: buddy_plugin_api::PROTOCOL,
+                            input,
+                        }
+                    }
+                } else if self.native {
                     self.close_sent = self.closing;
                     if self.network {
                         Request::NetworkWindow {

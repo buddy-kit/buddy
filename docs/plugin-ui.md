@@ -115,3 +115,73 @@ stick to move, shoulders or triggers to cycle focus, the south button to
 select and east to go back. The right stick scrolls. Custom catalog URLs
 require text input. Linux uses SDL2 when available, Windows uses XInput
 and macOS uses Game Controller.
+
+### Host social menu (0.4 RC1)
+
+Buddy renders the Friends and Devices tabs in its own footer for the manager and hosted games. Friends require explicit bilateral acceptance; the friend-only protocol is not a private device grant. Plugins read the shared friend roster from the SDK and register their own game peer identity. They may keep game-specific consent controls; they must never automatically grant telemetry or recording access. The same palette/font tokens as the game chooser theme the social popup; layout and interaction sizes remain fixed. The device tab controls a compatible SDK network worker via its local control endpoint. No plugin should render a second generic contacts menu in the embedded view.
+
+
+### Sharing one recording through Buddy (0.4 RC1)
+
+An opted-in plugin ships a regular `buddy-share.json` containing the SDK
+`Capability { version: 1, format }`. The host provides `BUDDY_SHARE_DIR`,
+and the plugin calls `buddy_plugin_api::share::new_export` then `offer` with
+a selected, bounded portable recording. The sender chooses a friend in Buddy
+and confirms Send. The plugin supplies title, stats, up to seven compact cells
+(with optional bounded PNG icons and tooltip), optional color accent and up
+to two series of 64 measured points (elapsed milliseconds, integer values).
+No executable content, URLs, full recording or private device details belong
+in chat metadata.
+
+Buddy renders metadata even when the recipient does not have the plugin.
+View is disabled until an installed plugin supports the card format. Explicit
+View verifies an existing cache entry or downloads the authorized file in
+bounded chunks and verifies BLAKE3; a normal message never downloads the file.
+The host invokes the installed native plugin with `--buddy-open-share PATH`
+and optional `--buddy-share-at MS`, with `BUDDY_SHARE_INBOX` set to the
+validated cache directory. The plugin must validate the archive and show only a
+read-only single-recording viewer, not the normal library or destructive actions.
+
+### Profile authority and presence (0.4 RC1)
+
+Friends see one signed stable profile identifier and display name, independent
+of a machine's private membership. Paired devices have distinct keys; the
+controlling device authenticates authorized members and signs profile changes.
+A planned authority handoff preserves profile identity and roster while
+revoking old device access. Authenticated recent reachability determines
+online presence, and private members receive short-lived presence metadata.
+A reachable controlling device is required for secondary actions and planned
+handoff; concurrent offline recovery is not implemented. Secondary text and
+name updates are forwarded privately. Uncached recording downloads and new
+recording stages still require the controlling device. Chat-history metadata
+sync does not grant or mirror recording bytes.
+
+
+### Host-owned notifications (optional capability v1)
+
+A plugin that implements the extended frame protocol ships
+`buddy-notifications.json` with `{"version":1}` adjacent to its executable.
+Older packages and their Render/Window/NetworkWindow wire format remain
+compatible; do not add the capability sidecar to an older binary.
+
+Use `buddy_plugin_api::notifications::send(ctx, Notice::new(Kind::Info, text))`
+for an event. A true return means Buddy owns presentation; false means the
+plugin should retain its standalone/native rendering. The SDK supports Info,
+Success, Warning, and Error, bounds messages to 512 UTF-8 bytes, and carries a
+maximum eight deduplicated notices per render reply. The host collects only
+the negotiated response and renders a compact themed overlay over the focused
+Buddy UI. When no Buddy window is focused the host asynchronously delegates
+to the OS notification center using notify-rust. Native text is intentionally
+generic, excluding all player/chat/diagnostic content. No notification
+produces network read receipts. OS notification display depends on platform
+permissions and the installed app identity; Windows uses Buddy’s registered
+Start-menu executable-path AppID, macOS uses the Buddy bundle identifier.
+
+
+### Compact chat and replies
+
+The card body uses bounded typed metadata and a fixed-height host layout, not executable plugin markup.
+One Hero cell and up to six inventory/talent cells are supported (per-icon and total PNG limits apply).
+Charts carry recorded values only; names and values are painted inside distinct bounded plots.
+A reply carries only the target chat message ID and new message text. The receiver resolves the excerpt from the same authorized conversation; it never receives quoted private text or a new file grant.
+The review branches use the minor-version RC convention for new capabilities. Native API 1 remains negotiated with older packages; full social-profile/chat support requires updated Buddy peers.

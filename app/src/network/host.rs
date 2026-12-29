@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -20,6 +21,31 @@ fn lock(root: &Path) -> anyhow::Result<Option<File>> {
     }
 }
 
+/// Keep local adapter discovery beneath the current platform profile.
+/// Reject path-like plugin IDs and links in the control directory.
+pub(super) fn control_dir(root: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        id.len() <= 64
+            && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "Invalid plugin ID"
+    );
+    let parent = root.join("network-control");
+    let dir = parent.join(id);
+    for path in [&parent, &dir] {
+        ensure!(!path.is_symlink(), "Linked network control directory");
+        fs::create_dir_all(path)?;
+        ensure!(!path.is_symlink(), "Linked network control directory");
+    }
+    ensure!(
+        dir.canonicalize()?.starts_with(root.canonicalize()?),
+        "Network adapter outside Buddy profile"
+    );
+    Ok(dir)
+}
+
 struct Worker {
     path: PathBuf,
     child: Child,
@@ -28,8 +54,9 @@ struct Worker {
     seen: Option<Instant>,
 }
 impl Worker {
-    fn start(path: PathBuf) -> anyhow::Result<Self> {
+    fn start(root: &Path, id: &str, path: PathBuf) -> anyhow::Result<Self> {
         use std::io::{BufReader, Read};
+        let control = control_dir(root, id)?;
         let mut cmd = Command::new(&path);
         #[cfg(windows)]
         {
@@ -38,7 +65,9 @@ impl Worker {
         }
         let mut child = cmd
             .arg("--buddy-network-v1")
-            .current_dir(path.parent().unwrap())
+            .env("BUDDY_NETWORK_HOST", "1")
+            .env("BUDDY_NETWORK_CONTROL_DIR", control)
+            .current_dir(path.parent().context("Plugin path has no parent")?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -123,7 +152,7 @@ pub(super) fn run(root: &Path, mode: Mode, stop: mpsc::Receiver<()>) -> anyhow::
                     continue;
                 }
                 retry.insert(id.clone(), Instant::now());
-                match Worker::start(path.clone()) {
+                match Worker::start(root, id, path.clone()) {
                     Ok(w) => {
                         workers.insert(id.clone(), w);
                     }
@@ -206,4 +235,16 @@ fn single_owner_releases_on_shutdown() {
     drop(owner);
     assert!(!live(p));
     assert!(lock(p).unwrap().is_some());
+}
+
+#[test]
+fn control_directory_is_profile_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        control_dir(tmp.path(), "ravenswatch").unwrap(),
+        tmp.path().join("network-control/ravenswatch")
+    );
+    for bad in ["..", "../a", "a/b", "C:other", "a\\b", ""] {
+        assert!(control_dir(tmp.path(), bad).is_err());
+    }
 }

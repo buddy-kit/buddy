@@ -6,6 +6,8 @@ mod catalog;
 mod pairing;
 #[path = "devices.rs"]
 mod devices;
+#[path = "replica_profile.rs"]
+mod profile_sync;
 pub use devices::DeviceStore;
 pub use pairing::PairRequest;
 use crate::{
@@ -193,7 +195,7 @@ impl Replica {
         crate::invites::publish(crate::invites::Scope::Device, &identity).await
     }
     pub fn configured(&self) -> bool {
-        !self.followed().is_empty() || !self.readers().is_empty()
+        !self.followed().is_empty() || !self.readers().is_empty() || self.profile_configured()
     }
     pub fn readers(&self) -> BTreeSet<String> {
         ids(&self.dir.join("share"))
@@ -335,6 +337,7 @@ impl Replica {
         let mut generating = false;
         let mut names = HashMap::<String, tokio::task::JoinHandle<()>>::new();
         let mut pulls = HashMap::<String, tokio::task::JoinHandle<()>>::new();
+        let mut profile_job:Option<tokio::task::JoinHandle<()>>=None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
@@ -349,6 +352,11 @@ impl Replica {
                     let Some(msg) = msg else { break };
                     if msg.bytes.starts_with(assets::PREFIX) || msg.bytes == assets::PROBE {
                         artwork.respond(self, msg);
+                        continue;
+                    }
+                    if let Some(body)=msg.bytes.strip_prefix(crate::profile::PREFIX) {
+                        let reply=self.profile_response(&msg.peer,body);
+                        let _=msg.reply.send(reply);
                         continue;
                     }
                     if let Some(body) = msg.bytes.strip_prefix(pairing::PREFIX) {
@@ -390,6 +398,10 @@ impl Replica {
                     }
                 }
                 _ = tick.tick() => {
+                    if profile_job.as_ref().is_none_or(|t|t.is_finished()) {
+                        let replica=self.clone();let net=net.clone();
+                        profile_job=Some(tokio::spawn(async move{let _=replica.profile_tick(&net).await;}));
+                    }
                     if let Some(load) = &self.assets {
                         artwork.tick(self, &net, load);
                     }
@@ -448,7 +460,7 @@ impl Replica {
                         if !peers.contains(id) { task.abort(); return false }
                         !task.is_finished()
                     });
-                    if peers.is_empty() && self.readers().is_empty() && !self.pairing_active() { break }
+                    if peers.is_empty() && self.readers().is_empty() && !self.pairing_active() && !self.profile_configured() { break }
                     for peer in peers {
                         jobs.entry(peer.clone()).or_insert_with(|| {
                             tokio::spawn(follow(net.clone(), peer, self.library.clone()))
@@ -457,6 +469,7 @@ impl Replica {
                 }
             }
         }
+        if let Some(job)=profile_job{job.abort();}
         if let Some(service) = self.service {
             *service.active.lock().unwrap() = None;
         }

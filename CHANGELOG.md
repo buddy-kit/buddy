@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- Host-owned Social footer with Friends and Devices tabs and plugin palette/font styling.
+- Explicit reciprocal friend requests; both open viewers refresh without restart. Friend trust does not grant recording or device access.
+- One stable signed Buddy profile across paired personal devices, private enrollment and planned authority handoff; actual authenticated friend presence.
+- Detached chat with text, compact game-specific metadata cards, interactive sampled timelines and lazy verified recording downloads with local cache.
+- Fixed-layout social header, inline profile name, separate eight-character invitation input, and bounded scrollable friend roster.
+
+- Chat replies to messages and game previews, compact role-aligned bubbles, local unread counts and five vector emoji.
+- Opt-in plugin notifications through the shared Buddy host, native notifications while unfocused.
+- Report v2: the server verifies signed profile authors rather than trusting device labels; legacy reports remain readable.
+
+### Changed
+
+- Proposed release: Buddy 0.4.0-rc1; changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
+- Game cards have explicitly bounded rows, an in-header View game action, six inventory slots where recorded and labeled chart plots.
+
 ### Fixed
 
 - A device confirmed in one game now appears in other games’ device lists even when its shared entry is missing. Sharing stays off until you enable it for that game.

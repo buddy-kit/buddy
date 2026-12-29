@@ -43,3 +43,13 @@ CREATE TABLE IF NOT EXISTS dk2b_report_inbox (
     error text, received_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS dk2b_inbox_queue ON dk2b_report_inbox(received_at) WHERE state='queued';
+
+-- V2 uses a stable authenticated profile; transport sender remains private receipt metadata.
+ALTER TABLE dk2b_reports ADD COLUMN IF NOT EXISTS author_id text;
+ALTER TABLE dk2b_reports ADD COLUMN IF NOT EXISTS author_name text;
+ALTER TABLE dk2b_report_inbox ADD COLUMN IF NOT EXISTS author_id text;
+ALTER TABLE dk2b_report_inbox ADD COLUMN IF NOT EXISTS author_name text;
+CREATE TABLE IF NOT EXISTS buddy_report_authority (
+    profile_id text PRIMARY KEY, chain jsonb NOT NULL
+);
+CREATE INDEX IF NOT EXISTS buddy_report_author_idx ON dk2b_reports(author_id) WHERE author_id IS NOT NULL;

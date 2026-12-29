@@ -30,6 +30,20 @@ pub async fn stage(
     header: &dk2b_report_wire::ReportHeader,
     payload: &[u8],
 ) -> Result<String> {
+    stage_profile(db, sender, digest, header, payload, None).await
+}
+
+/// The receiver verifies the archive-bound claim before admission. Pin the latest
+/// observed signed authority chain transactionally so stale/forked revisions cannot
+/// claim this profile after its successor has been observed.
+pub async fn stage_profile(
+    db: &PgPool,
+    sender: &str,
+    digest: &str,
+    header: &dk2b_report_wire::ReportHeader,
+    payload: &[u8],
+    author: Option<&dk2b_report_wire::ReportClaim>,
+) -> Result<String> {
     let id = &header.id;
     let mut tx = db.begin().await?;
     sqlx::query("SET LOCAL synchronous_commit = on")
@@ -46,19 +60,37 @@ pub async fn stage(
         tx.commit().await?;
         return Ok(id.clone());
     }
+    if let Some(author) = author {
+        let prior = sqlx::query_scalar::<_, Json<dk2b_report_wire::ProfileChain>>(
+            "SELECT chain FROM buddy_report_authority WHERE profile_id=$1",
+        )
+        .bind(author.id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(prior) = prior {
+            ensure!(
+                author.chain().extends(&prior.0),
+                "Stale or divergent profile authority"
+            );
+        }
+        sqlx::query("INSERT INTO buddy_report_authority(profile_id,chain) VALUES ($1,$2) ON CONFLICT(profile_id) DO UPDATE SET chain=EXCLUDED.chain")
+            .bind(author.id()).bind(Json(author.chain())).execute(&mut *tx).await?;
+    }
     let (count,bytes):(i64,i64)=sqlx::query_as("SELECT count(*)::bigint,coalesce(sum(octet_length(payload)),0)::bigint FROM dk2b_report_inbox").fetch_one(&mut *tx).await?;
     ensure!(
         count < 64 && bytes + payload.len() as i64 <= 1024 * 1024 * 1024,
         "Report inbox is full; retry later"
     );
     sqlx::query(
-        "INSERT INTO dk2b_report_inbox(id,sender,digest,header,payload) VALUES ($1,$2,$3,$4,$5)",
+        "INSERT INTO dk2b_report_inbox(id,sender,digest,header,payload,author_id,author_name) VALUES ($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(id)
     .bind(sender)
     .bind(digest)
     .bind(Json(header))
     .bind(payload)
+    .bind(author.map(|a| a.id()))
+    .bind(author.map(|a| a.name()))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -132,7 +164,7 @@ pub async fn import(db: &PgPool, sender: &str, digest: &str, report: Report) -> 
     let packets = std::mem::take(&mut report.packets);
     let peers = std::mem::take(&mut report.teammates);
     let mut tx = db.begin().await?;
-    let inserted = sqlx::query("INSERT INTO dk2b_reports(id,sender,digest,metadata,review_index,received_at) VALUES ($1,$2,$3,$4,$5,COALESCE((SELECT received_at FROM dk2b_report_inbox WHERE id=$1),now())) ON CONFLICT (id) DO NOTHING")
+    let inserted = sqlx::query("INSERT INTO dk2b_reports(id,sender,digest,metadata,review_index,received_at,author_id,author_name) VALUES ($1,$2,$3,$4,$5,COALESCE((SELECT received_at FROM dk2b_report_inbox WHERE id=$1),now()),(SELECT author_id FROM dk2b_report_inbox WHERE id=$1),(SELECT author_name FROM dk2b_report_inbox WHERE id=$1)) ON CONFLICT (id) DO NOTHING")
         .bind(&id).bind(sender).bind(digest).bind(Json(&report)).bind(Json(&review_index)).execute(&mut *tx).await?.rows_affected();
     if inserted == 0 {
         let same: bool =
@@ -157,15 +189,15 @@ pub async fn import(db: &PgPool, sender: &str, digest: &str, report: Report) -> 
 
 pub async fn listing(db: &PgPool) -> Result<Vec<Value>> {
     let rows = sqlx::query(
-        "SELECT r.id, coalesce(nullif(btrim(metadata->>'nickname'),''),left(r.sender,12)) AS nickname, metadata->'summary'->>'hero' AS hero, coalesce(metadata->>'game_id','dota2') AS game_id,
+        "SELECT r.id, coalesce(r.author_name,'Legacy report') AS nickname,r.author_id, metadata->'summary'->>'hero' AS hero, coalesce(metadata->>'game_id','dota2') AS game_id,
         metadata->>'comment' AS comment, metadata->'summary'->>'dota_match_id' AS match_id, coalesce((metadata->'cursor'->>'requested_clock')::float8,p.clock) AS clock,
         (metadata->>'created_ms')::bigint AS created_ms, r.received_at, (extract(epoch from r.received_at)*1000)::bigint AS received_ms, 'ready'::text AS state, NULL::text AS error FROM dk2b_reports r
         JOIN dk2b_report_packets p ON p.report_id=r.id AND p.id=(metadata->'cursor'->>'packet_id')::bigint
-        UNION ALL SELECT q.id,coalesce(nullif(btrim(header->>'nickname'),''),left(q.sender,12)),coalesce(header->'summary'->>'hero',''),coalesce(header->>'game_id','dota2'),coalesce(header->>'comment',''),coalesce(header->'summary'->>'dota_match_id',''),(header->'cursor'->>'requested_clock')::float8,(header->>'created_ms')::bigint,q.received_at,(extract(epoch from q.received_at)*1000)::bigint,q.state,q.error
+        UNION ALL SELECT q.id,coalesce(q.author_name,'Legacy report'),q.author_id,coalesce(header->'summary'->>'hero',''),coalesce(header->>'game_id','dota2'),coalesce(header->>'comment',''),coalesce(header->'summary'->>'dota_match_id',''),(header->'cursor'->>'requested_clock')::float8,(header->>'created_ms')::bigint,q.received_at,(extract(epoch from q.received_at)*1000)::bigint,q.state,q.error
         FROM dk2b_report_inbox q WHERE NOT EXISTS(SELECT 1 FROM dk2b_reports r WHERE r.id=q.id)
         ORDER BY received_at DESC",
     ).fetch_all(db).await?;
-    Ok(rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"nickname":r.get::<String,_>("nickname"),
+    Ok(rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"nickname":r.get::<String,_>("nickname"),"author_id":r.get::<Option<String>,_>("author_id"),
         "hero":r.get::<String,_>("hero"),"game_id":r.get::<String,_>("game_id"),"comment":r.get::<String,_>("comment"),
         "created_ms":r.get::<i64,_>("created_ms"),"match_id":r.get::<String,_>("match_id"),"received_ms":r.get::<i64,_>("received_ms"),"requested_clock":r.get::<Option<f64>,_>("clock"),
         "status":r.get::<String,_>("state"),"error":r.get::<Option<String>,_>("error")})).collect())
@@ -206,12 +238,25 @@ pub async fn delete(db: &PgPool, ids: &[String]) -> Result<u64> {
 }
 
 pub async fn metadata(db: &PgPool, id: &str) -> Result<Option<Report>> {
+    let row = sqlx::query_as::<_, (Json<Report>, Option<String>)>(
+        "SELECT metadata,author_name FROM dk2b_reports WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(report, name)| {
+        let mut report = report.0;
+        report.nickname = name.unwrap_or_else(|| "Legacy report".into());
+        report
+    }))
+}
+pub async fn author_id(db: &PgPool, id: &str) -> Result<Option<String>> {
     Ok(
-        sqlx::query_scalar::<_, Json<Report>>("SELECT metadata FROM dk2b_reports WHERE id=$1")
+        sqlx::query_scalar::<_, Option<String>>("SELECT author_id FROM dk2b_reports WHERE id=$1")
             .bind(id)
             .fetch_optional(db)
             .await?
-            .map(|j| j.0),
+            .flatten(),
     )
 }
 
@@ -659,7 +704,8 @@ async fn durable_receipt_then_background_processing() -> Result<()> {
         .find(|r| r["id"] == id)
         .unwrap();
     assert_eq!(queued["status"], "queued");
-    assert_eq!(queued["nickname"], "Inbox test");
+    assert_eq!(queued["nickname"], "Legacy report");
+    assert!(queued["author_id"].is_null());
     assert_eq!(queued["match_id"], "123");
     assert!(delete(&db, &[id.clone()]).await.is_err());
     // Recovery must requeue a job interrupted after its claim.

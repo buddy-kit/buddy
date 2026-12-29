@@ -4,6 +4,8 @@ use egui::{CursorIcon, Mesh, RawInput, Rect, TexturesDelta};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 pub const PROTOCOL: u32 = 1;
+pub mod notifications;
+pub mod share;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     Render {
@@ -34,6 +36,19 @@ pub enum Request {
         multiple: bool,
         general: General,
         mode: NetworkMode,
+    },
+    // Explicit sidecar capability. Never send to old API-1 packages.
+    NotifyRender {
+        protocol: u32,
+        input: RawInput,
+    },
+    NotifyWindow {
+        protocol: u32,
+        input: RawInput,
+        closing: bool,
+        multiple: bool,
+        general: Option<General>,
+        mode: Option<NetworkMode>,
     },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +103,21 @@ pub fn network_mode(ctx: &egui::Context) -> Option<NetworkMode> {
 pub fn open_network(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.network.open"), true));
 }
+pub type NotificationFrame = (
+    WindowFrame,
+    Option<General>,
+    bool,
+    Vec<notifications::Notice>,
+);
+pub fn receive_notifications(input: &mut impl Read) -> io::Result<NotificationFrame> {
+    let output: NotificationFrame = dk2b_overlay_wire::read(input)?;
+    validate(&output.0.frame)?;
+    if output.3.len() > notifications::MAX_NOTICES || output.3.iter().any(|n| !n.valid()) {
+        return Err(io::Error::other("invalid plugin notifications"));
+    }
+    Ok(output)
+}
+
 pub fn receive_network(input: &mut impl Read) -> io::Result<(WindowFrame, Option<General>, bool)> {
     let output: (WindowFrame, Option<General>, bool) = dk2b_overlay_wire::read(input)?;
     validate(&output.0.frame)?;
@@ -207,8 +237,46 @@ pub fn run_with_input(
 ) -> io::Result<()> {
     loop {
         let request = dk2b_overlay_wire::read::<Request>(&mut input);
-        let network = matches!(request, Ok(Request::NetworkWindow { .. }));
+        let notify = matches!(
+            request,
+            Ok(Request::NotifyRender { .. } | Request::NotifyWindow { .. })
+        );
+        notifications::negotiate(ctx, notify);
+        let network = matches!(
+            request,
+            Ok(Request::NetworkWindow { .. } | Request::NotifyWindow { mode: Some(_), .. })
+        );
         let request = match request {
+            Ok(Request::NotifyRender { protocol, input }) => {
+                Ok(Request::Render { protocol, input })
+            }
+            Ok(Request::NotifyWindow {
+                protocol,
+                input,
+                closing,
+                multiple,
+                general,
+                mode,
+            }) => {
+                if let Some(mode) = mode {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.network.mode"), mode));
+                }
+                match general {
+                    Some(general) => Ok(Request::SettingsWindow {
+                        protocol,
+                        input,
+                        closing,
+                        multiple,
+                        general,
+                    }),
+                    None => Ok(Request::Window {
+                        protocol,
+                        input,
+                        closing,
+                        multiple,
+                    }),
+                }
+            }
             Ok(Request::NetworkWindow {
                 protocol,
                 input,
@@ -234,8 +302,17 @@ pub fn run_with_input(
         }
         match request {
             Ok(Request::Render { protocol, input }) if protocol == PROTOCOL => {
-                let frame = render(ctx, input, &mut draw);
-                dk2b_overlay_wire::write(&mut output, &frame)?;
+                if notify {
+                    let mut frame = window_frame(ctx, input, false, &mut draw);
+                    frame.next_ms = 33;
+                    dk2b_overlay_wire::write(
+                        &mut output,
+                        &(frame, None::<General>, false, notifications::drain(ctx)),
+                    )?;
+                } else {
+                    let frame = render(ctx, input, &mut draw);
+                    dk2b_overlay_wire::write(&mut output, &frame)?;
+                }
                 output.flush()?;
             }
             Ok(Request::SettingsWindow {
@@ -262,7 +339,25 @@ pub fn run_with_input(
                 }
                 before(ctx, &mut input);
                 let frame = window_frame(ctx, input, closing, &mut draw);
-                if shared {
+                if notify {
+                    let change = if shared {
+                        ctx.data_mut(|d| {
+                            d.remove_temp::<General>(egui::Id::new("buddy.general.change"))
+                        })
+                    } else {
+                        None
+                    };
+                    let open = network
+                        && ctx
+                            .data_mut(|d| {
+                                d.remove_temp::<bool>(egui::Id::new("buddy.network.open"))
+                            })
+                            .unwrap_or_default();
+                    dk2b_overlay_wire::write(
+                        &mut output,
+                        &(frame, change, open, notifications::drain(ctx)),
+                    )?;
+                } else if shared {
                     let change = ctx.data_mut(|d| {
                         d.remove_temp::<General>(egui::Id::new("buddy.general.change"))
                     });
@@ -441,4 +536,62 @@ fn network_window_only_requests_the_host_chooser() {
         assert_eq!(open, expected);
         assert!(prefs.is_none());
     }
+}
+
+#[test]
+fn notifications_negotiation_preserves_legacy_frames_and_bounds_queue() {
+    use notifications::{Kind, Notice};
+    let ctx = egui::Context::default();
+    let mut requests = vec![];
+    for req in [
+        Request::Render {
+            protocol: PROTOCOL,
+            input: Default::default(),
+        },
+        Request::NotifyRender {
+            protocol: PROTOCOL,
+            input: Default::default(),
+        },
+        Request::NotifyWindow {
+            protocol: PROTOCOL,
+            input: Default::default(),
+            closing: false,
+            multiple: true,
+            general: Some(General::default()),
+            mode: Some(NetworkMode::Embedded),
+        },
+        Request::Exit,
+    ] {
+        request(&mut requests, &req).unwrap();
+    }
+    let mut frames = vec![];
+    let mut n = 0;
+    run(&ctx, &requests[..], &mut frames, |ctx| {
+        let notice = Notice::new(Kind::Success, "Hello");
+        assert_eq!(notifications::send(ctx, notice.clone()), n > 0);
+        assert_eq!(notifications::send(ctx, notice.clone()), n > 0);
+        if n > 0 {
+            for i in 0..20 {
+                notifications::send(ctx, Notice::new(Kind::Info, format!("Event {i}")));
+            }
+        }
+        if n == 2 {
+            open_network(ctx);
+            ctx.copy_text("sample".into());
+        }
+        n += 1;
+    })
+    .unwrap();
+    let mut bytes = frames.as_slice();
+    receive(&mut bytes).unwrap();
+    let (_, _, open, list) = receive_notifications(&mut bytes).unwrap();
+    assert!(!open);
+    assert_eq!(list.len(), notifications::MAX_NOTICES);
+    let (frame, _, open, list) = receive_notifications(&mut bytes).unwrap();
+    assert!(open);
+    assert_eq!(frame.clipboard.as_deref(), Some("sample"));
+    assert_eq!(list[0].message, "Hello");
+    assert!(bytes.is_empty());
+    let huge = Notice::new(Kind::Warning, "é".repeat(1000));
+    assert!(huge.valid() && huge.message.len() <= notifications::MAX_MESSAGE_BYTES);
 }

@@ -1,13 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod chat_ui;
 mod embedded;
 mod game_watch;
 mod identity;
 mod network;
+mod notifications;
 mod pad;
 mod plugins;
-mod theme;
+mod social_ui;
+mod steam_profile;
 #[cfg(windows)]
 mod taskbar;
+mod theme;
 
 use eframe::egui;
 use std::{
@@ -131,6 +135,8 @@ enum CardAction {
 
 struct App {
     network: network::Settings,
+    social: social_ui::Social,
+    notices: notifications::Notifications,
     root: PathBuf,
     #[cfg(windows)]
     taskbar: taskbar::TaskbarIdentity,
@@ -193,6 +199,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         Self {
             network: network::Settings::new(&root),
+            social: Default::default(),
+            notices: Default::default(),
             root,
             #[cfg(windows)]
             taskbar: Default::default(),
@@ -270,12 +278,15 @@ impl App {
         });
     }
     fn open(&mut self, p: &plugins::Installed, ctx: &egui::Context) {
-        if !self
-            .preview
-            .as_ref()
-            .is_some_and(|v| v.id == p.manifest.id && v.version == p.manifest.version && !v.failed)
+        self.open_view(p, ctx, None);
+    }
+    fn open_view(&mut self, p: &plugins::Installed, ctx: &egui::Context, share: Option<&Path>) {
+        if share.is_some()
+            || !self.preview.as_ref().is_some_and(|v| {
+                v.id == p.manifest.id && v.version == p.manifest.version && !v.failed
+            })
         {
-            match embedded::Preview::spawn(p, ctx) {
+            match embedded::Preview::spawn(p, ctx, &self.root, share) {
                 Ok(view) => self.preview = Some(view),
                 Err(e) => {
                     self.message = format!("Could not open {}: {e}", p.manifest.name);
@@ -605,11 +616,31 @@ fn game_icon(
 fn game_icon(
     ctx: &egui::Context,
     id: &str,
-    _plugin: Option<&plugins::Installed>,
+    plugin: Option<&plugins::Installed>,
 ) -> egui::TextureHandle {
-    let key = egui::Id::new(("buddy-game-mark", id));
+    let artwork = plugin.map(|p| {
+        let path = p.dir.join("buddy-icon.png");
+        let stamp = path
+            .symlink_metadata()
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        (path, p.manifest.version.as_str(), stamp)
+    });
+    let key = egui::Id::new(("buddy-game-mark", id, artwork));
     if let Some(icon) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
         return icon;
+    }
+    if let Some(icon) = plugin.and_then(|p| identity::load(&p.dir)) {
+        let tex = ctx.load_texture(
+            format!("game-art-{id}"),
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+        return tex;
     }
     let mut pixels = Vec::with_capacity(24 * 24);
     for y in 0i32..24 {
@@ -928,9 +959,51 @@ impl eframe::App for App {
             self.open(&plugin, ctx);
         }
         #[cfg(windows)]
-        self.taskbar.sync(_frame, &self.root, self.installed.iter().find(|p| Some(p.manifest.id.as_str()) == self.prefs.last_game.as_deref()));
+        self.taskbar.sync(
+            _frame,
+            &self.root,
+            self.installed
+                .iter()
+                .find(|p| Some(p.manifest.id.as_str()) == self.prefs.last_game.as_deref()),
+        );
         self.receive(ctx);
         self.watch(ctx);
+        self.social
+            .update(ctx, &self.root, self.network.mode(), &self.installed);
+        if let Some(open) = self
+            .social
+            .windows(ctx, &self.root, &self.theme, &self.installed)
+        {
+            if let Some(p) = self
+                .installed
+                .iter()
+                .find(|p| {
+                    p.manifest.id == open.card.plugin_id
+                        && chat_ui::capability(p).is_some_and(|v| v.format == open.card.format)
+                })
+                .cloned()
+            {
+                if let Err(e) = chat_ui::launch_viewer(&self.root, &p, open) {
+                    self.message = format!("Could not open shared recording: {e}");
+                }
+            }
+        }
+        let any_focused = ctx.input(|i| i.focused) || self.social.chat_focused();
+        for (name, count) in self.social.take_chat_notices() {
+            let text = if count == 1 {
+                format!("New message from {name}")
+            } else {
+                format!("{count} new messages from {name}")
+            };
+            self.notices.push(
+                "Chat",
+                buddy_plugin_api::notifications::Notice::new(
+                    buddy_plugin_api::notifications::Kind::Info,
+                    text,
+                ),
+                any_focused,
+            );
+        }
         let general = buddy_plugin_api::General {
             scale_step: self.prefs.scale_step,
             prerelease: self.prefs.prerelease,
@@ -950,6 +1023,16 @@ impl eframe::App for App {
                     self.theme.apply_footer(ui, true);
                     ui.horizontal(|ui| {
                         ui.weak("Buddy");
+                        if self.social.footer(ui, &self.theme, self.network.mode()) {
+                            self.network.open = true;
+                            ctx.request_repaint();
+                        }
+                        if let Some(offline) = self.social.take_network_change() {
+                            if let Err(e) = self.network.set_social_offline(&self.root, offline) {
+                                self.social.network_error(e.to_string());
+                            }
+                            ctx.request_repaint();
+                        }
                         let icon = game_icon(
                             ctx,
                             &view.id,
@@ -1036,6 +1119,9 @@ impl eframe::App for App {
                         !popup_active && !self.pad.held,
                     )
                 });
+            for notice in view.take_notifications() {
+                self.notices.push(&view.name, notice, any_focused);
+            }
             if std::mem::take(&mut view.open_network) {
                 self.network.open = true;
                 ctx.request_repaint();
@@ -1082,6 +1168,7 @@ impl eframe::App for App {
             if let Some(game) = switch {
                 self.open(&game, ctx);
             }
+            self.notices.show(ctx, &self.theme);
             return;
         }
         if (ctx.zoom_factor() - 1.).abs() > 0.001 {
@@ -1124,6 +1211,18 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 self.theme.apply_footer(ui, false);
                 ui.horizontal(|ui| {
+                    ui.weak("Buddy");
+                    if self.social.footer(ui, &self.theme, self.network.mode()) {
+                        self.network.open = true;
+                        ctx.request_repaint();
+                    }
+                    if let Some(offline) = self.social.take_network_change() {
+                        if let Err(e) = self.network.set_social_offline(&self.root, offline) {
+                            self.social.network_error(e.to_string());
+                        }
+                        ctx.request_repaint();
+                    }
+                    ui.separator();
                     if let Some(transfer) = &self.transfer {
                         let (details, fraction) = transfer.details();
                         if let Some(fraction) = fraction {
@@ -1167,6 +1266,7 @@ impl eframe::App for App {
                 self.theme.apply(ui);
                 self.home(ui, ctx);
             });
+        self.notices.show(ctx, &self.theme);
     }
 }
 
@@ -1209,7 +1309,9 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     }
-    let setup = std::env::args_os().nth(1).is_some_and(|arg| arg == "--install-bundled");
+    let setup = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--install-bundled");
     let bundled = plugins::bundled(&root, setup);
     if setup {
         if let Err(e) = bundled {
@@ -1230,7 +1332,9 @@ fn main() -> eframe::Result<()> {
         .then(|| {
             choose(
                 &installed,
-                game.as_deref().or(included.as_deref()).or(app.prefs.last_game.as_deref()),
+                game.as_deref()
+                    .or(included.as_deref())
+                    .or(app.prefs.last_game.as_deref()),
                 |p| &p.manifest.id,
             )
             .cloned()

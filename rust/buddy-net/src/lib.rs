@@ -27,6 +27,10 @@ pub mod invites;
 pub mod recordings;
 pub mod replica;
 pub mod local;
+pub mod social;
+pub mod chat;
+mod profile;
+pub use profile::{Chain as ProfileChain, ReportClaim, ReportRequest};
 
 /// Outbound-only, ephemeral endpoint for a user-requested health check.
 pub async fn probe_endpoint() -> Result<Endpoint> {
