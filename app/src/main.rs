@@ -684,6 +684,25 @@ fn game_icon(
     ctx.data_mut(|d| d.insert_temp(key, icon.clone()));
     icon
 }
+fn version_labels(name: &str, version: &str) -> (String, String) {
+    let host = env!("CARGO_PKG_VERSION");
+    let api = plugins::API;
+    (
+        format!("Buddy v{host} · {name} v{version} · API {api}"),
+        format!("v{host} · v{version} · API {api}"),
+    )
+}
+#[test]
+fn footer_keeps_both_versions_and_api() {
+    let (full, short) = version_labels("Example", "1.2.3-rc5");
+    assert!(full.contains("Example v1.2.3-rc5"));
+    for label in [full, short] {
+        assert!(label.contains(env!("CARGO_PKG_VERSION")));
+        assert!(label.contains("1.2.3-rc5"));
+        assert!(label.contains(&format!("API {}", plugins::API)));
+    }
+}
+
 fn game_button<'a>(icon: &'a egui::TextureHandle, name: &str) -> egui::Button<'a> {
     egui::Button::image_and_text(
         egui::Image::from_texture((icon.id(), egui::vec2(16., 16.))),
@@ -1055,7 +1074,6 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     self.theme.apply_footer(ui, true);
                     ui.horizontal(|ui| {
-                        ui.weak("Buddy");
                         if self.social.footer(ui, &self.theme, self.network.mode()) {
                             self.network.open = true;
                             ctx.request_repaint();
@@ -1078,7 +1096,7 @@ impl eframe::App for App {
                             egui::Popup::open_id(ctx, egui::Popup::default_response_id(&select));
                         }
                         egui::Popup::menu(&select).show(|ui| {
-                            self.theme.apply(ui);
+                            self.theme.apply_switcher(ui);
                             ui.set_min_width(158.);
                             for game in &self.installed {
                                 let icon = game_icon(ctx, &game.manifest.id, Some(game));
@@ -1107,11 +1125,25 @@ impl eframe::App for App {
                                 self.network.open = true;
                                 ctx.request_repaint();
                             }
-                            ui.weak(format!(
-                                "v{} · API {}",
-                                env!("CARGO_PKG_VERSION"),
-                                plugins::API
-                            ));
+                            let (full, compact) = version_labels(&view.name, &view.version);
+                            let width = ui.available_width();
+                            let font = egui::TextStyle::Small.resolve(ui.style());
+                            let fits = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    full.clone(),
+                                    font.clone(),
+                                    ui.visuals().weak_text_color(),
+                                )
+                                .size()
+                                .x
+                                <= width;
+                            let text = if fits { &full } else { &compact };
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(text).font(font).weak())
+                                    .truncate(),
+                            )
+                            .on_hover_text(full);
                         });
                     });
                 });
@@ -1248,7 +1280,6 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 self.theme.apply_footer(ui, false);
                 ui.horizontal(|ui| {
-                    ui.weak("Buddy");
                     if self.social.footer(ui, &self.theme, self.network.mode()) {
                         self.network.open = true;
                         ctx.request_repaint();

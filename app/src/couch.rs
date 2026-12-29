@@ -111,10 +111,10 @@ impl ChatUi {
                         .filter_map(|s| s.points.last().map(|p| p.0))
                         .max()
                         .unwrap_or_default();
-                    let t = self.at.entry(card.recording_ref.clone()).or_insert(end);
+                    let t = self.at.entry(m.id.clone()).or_insert(end);
                     *t = t.saturating_add_signed(dx as i32 * 5000).min(end);
                     self.panel.open_card =
-                        accept && !self.downloading && compatible(installed, card);
+                        accept && can_view(installed, m.direction, card, self.downloading);
                 }
             }
             if press(Key::F8) {

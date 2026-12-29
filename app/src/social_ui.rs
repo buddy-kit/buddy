@@ -172,6 +172,7 @@ pub struct Social {
     avatar_refresh: Instant,
     profile_store: Option<Store>,
     cached_name: String,
+    local_name: String,
     steam_sync_path: Option<std::path::PathBuf>,
     steam_sync: bool,
     steam_name_seen: Option<String>,
@@ -209,6 +210,7 @@ impl Default for Social {
             avatar_refresh: Instant::now(),
             profile_store: None,
             cached_name: String::new(),
+            local_name: buddy_net::device_identity::default_name(),
             steam_sync_path: None,
             steam_sync: false,
             steam_name_seen: None,
@@ -236,6 +238,7 @@ impl Social {
                 .unwrap_or_else(buddy_net::device_identity::default_name);
             let _ = store.adopt_name(&name);
             self.cached_name = store.name();
+            self.local_name = DeviceStore::at(root.join("devices")).name();
             self.profile_store = Some(store);
             let path = root.join("steam-name-sync-v1.json");
             self.steam_sync = std::fs::read(&path)
@@ -380,11 +383,7 @@ impl Social {
             usize::from(self.last_pending.is_some()) + usize::from(self.pending_device.is_some());
         let total = self.chat.unread_count();
         let show_badge = total + pending > 0;
-        let response = ui
-            .add(
-                egui::Button::new(if show_badge { "Social    " } else { "Social" })
-                    .min_size(egui::vec2(if show_badge { 86. } else { 65. }, 18.)),
-            )
+        let response = social_button(ui, show_badge)
             .on_hover_text(format!("Friends and devices • {total} unread • R3 / F7"));
         if show_badge {
             let pos = egui::pos2(response.rect.right() - 11., response.rect.center().y);
@@ -408,10 +407,47 @@ impl Social {
                 egui::PopupCloseBehavior::CloseOnClickOutside
             })
             .frame(theme.social_frame(ui.style()))
-            .width(246.)
+            .width(176.)
             .show(|ui| {
                 theme.apply_social(ui);
-                ui.set_width(246.);
+                let contacts = self
+                    .friends
+                    .as_ref()
+                    .map(Controller::snapshot)
+                    .unwrap_or_default();
+                let f = contacts.friends.len();
+                let devices = self
+                    .devices
+                    .as_ref()
+                    .map(DeviceController::snapshot)
+                    .unwrap_or_default();
+                if !devices.name.is_empty() {
+                    self.local_name.clone_from(&devices.name);
+                }
+                let d = 1 + devices.peers.len();
+                // Measure both tabs together so switching lists keeps the same width.
+                let measure = |name: &str, size| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            name.into(),
+                            egui::FontId::proportional(size),
+                            egui::Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x
+                };
+                let profile = measure(&self.cached_name, 16.) + 74.;
+                let rows = std::iter::once(&self.local_name)
+                    .chain(devices.peers.values())
+                    .chain(contacts.friends.values().map(|f| &f.name))
+                    .map(|name| measure(name, 13.) + 120.)
+                    .fold(profile, f32::max);
+                let width = if self.profile_open || pending > 0 {
+                    230.
+                } else {
+                    rows.ceil().clamp(176., 230.)
+                };
+                ui.set_width(width);
                 // Header and add pane stay fixed. Only the roster below scrolls.
                 ui.horizontal(|ui| {
                     ui.heading("Social");
@@ -443,14 +479,6 @@ impl Social {
                     });
                 });
                 self.profile_row(ui, mode);
-                let f = self
-                    .friends
-                    .as_ref()
-                    .map_or(0, |c| c.snapshot().friends.len());
-                let d = self
-                    .devices
-                    .as_ref()
-                    .map_or(0, |c| c.snapshot().peers.len());
                 ui.horizontal(|ui| {
                     let a = format!(
                         "Friends {f}{}",
@@ -469,21 +497,29 @@ impl Social {
                         }
                     );
                     let prev = self.tab;
-                    ui.selectable_value(&mut self.tab, Tab::Friends, a);
-                    ui.selectable_value(&mut self.tab, Tab::Devices, b);
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Friends,
+                        egui::RichText::new(a).size(15.),
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Devices,
+                        egui::RichText::new(b).size(15.),
+                    );
                     if self.tab != prev {
                         self.add_open = false;
                         self.error.clear();
                     }
                 });
                 ui.separator();
-                if mode == NetworkMode::Disabled {
+                if mode == NetworkMode::Disabled && self.tab == Tab::Friends {
                     ui.weak("Offline");
                     return;
                 }
                 match self.tab {
                     Tab::Friends => self.show_friends(ui),
-                    Tab::Devices => self.show_devices(ui),
+                    Tab::Devices => self.show_devices(ui, devices),
                 }
             });
         if shown.is_none() {
@@ -625,7 +661,7 @@ impl Social {
                 ui.horizontal(|ui| {
                     if self.profile_open {
                         let edit = ui.add_sized(
-                            [145., 20.],
+                            [(ui.available_width() - 30.).max(40.), 20.],
                             egui::TextEdit::singleline(&mut self.friend_name)
                                 .frame(false)
                                 .char_limit(64)
@@ -646,7 +682,7 @@ impl Social {
                     } else {
                         let label = ui
                             .scope(|ui| {
-                                ui.set_max_width(158.);
+                                ui.set_max_width((ui.available_width() - 30.).max(40.));
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(&name).strong().size(16.))
                                         .truncate()
@@ -839,7 +875,7 @@ impl Social {
                         avatar(ui, &friend.name);
                         if ui
                             .add_sized(
-                                [105., 23.],
+                                [(ui.available_width() - 84.).max(36.), 23.],
                                 egui::Label::new(&friend.name)
                                     .truncate()
                                     .sense(egui::Sense::click()),
@@ -894,63 +930,111 @@ impl Social {
             },
         );
     }
-    fn show_devices(&mut self, ui: &mut egui::Ui) {
-        let Some(c) = &self.devices else {
-            ui.weak("Device service unavailable");
-            return;
-        };
-        let s = c.snapshot();
-        roster(
-            ui,
-            "device-list",
-            s.peers.is_empty() && s.pending.is_none(),
-            "No paired devices",
-            |ui| {
-                if let Some(req) = s.pending {
-                    ui.group(|ui| {
-                        ui.strong(&req.name);
-                        ui.weak("Only pair your own devices. They can see friends, read runs and change settings.");
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Accept").clicked() {
-                                self.error = err(c.send(DeviceCommand::Answer(req.clone(), true)));
-                            }
-                            if ui.small_button("Decline").clicked() {
-                                self.error = err(c.send(DeviceCommand::Answer(req, false)));
-                            }
-                        });
-                    });
-                }
-
-                for (id, name) in s.peers {
+    fn show_devices(&mut self, ui: &mut egui::Ui, s: Devices) {
+        roster(ui, "device-list", false, "", |ui| {
+            device_row(ui, &self.local_name, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new("This device").weak().size(12.)).extend(),
+                );
+            });
+            let Some(c) = &self.devices else { return };
+            if let Some(req) = s.pending {
+                ui.group(|ui| {
+                    ui.strong(&req.name);
+                    ui.weak("Only pair your own devices. They can see friends, read runs and change settings.");
                     ui.horizontal(|ui| {
-                        avatar(ui, &name);
-                        ui.add_sized([128., 23.], egui::Label::new(name).truncate())
-                            .on_hover_text(&id);
-                        if self.remove_device.as_ref() == Some(&id) {
-                            if ui
-                                .small_button("✓")
-                                .on_hover_text("Confirm revoke")
-                                .clicked()
-                            {
-                                self.error = err(c.send(DeviceCommand::Forget(id.clone())));
-                                self.remove_device = None;
-                            }
-                            if ui.small_button("×").on_hover_text("Cancel").clicked() {
-                                self.remove_device = None;
-                            }
-                        } else if ui
-                            .small_button("×")
-                            .on_hover_text("Revoke device access")
-                            .clicked()
-                        {
-                            self.remove_device = Some(id.clone());
+                        if ui.small_button("Accept").clicked() {
+                            self.error = err(c.send(DeviceCommand::Answer(req.clone(), true)));
+                        }
+                        if ui.small_button("Decline").clicked() {
+                            self.error = err(c.send(DeviceCommand::Answer(req, false)));
                         }
                     });
-                }
-            },
-        );
+                });
+            }
+
+            for (id, name) in s.peers {
+                device_row(ui, &name, |ui| {
+                    if self.remove_device.as_ref() == Some(&id) {
+                        if ui
+                            .small_button("✓")
+                            .on_hover_text("Confirm revoke")
+                            .clicked()
+                        {
+                            self.error = err(c.send(DeviceCommand::Forget(id.clone())));
+                            self.remove_device = None;
+                        }
+                        if ui.small_button("×").on_hover_text("Cancel").clicked() {
+                            self.remove_device = None;
+                        }
+                    } else if ui
+                        .small_button("×")
+                        .on_hover_text("Revoke device access")
+                        .clicked()
+                    {
+                        self.remove_device = Some(id.clone());
+                    }
+                });
+            }
+        });
     }
 }
+
+fn device_row(ui: &mut egui::Ui, name: &str, trailing: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        avatar(ui, name);
+        ui.allocate_ui_with_layout(
+            egui::vec2((ui.available_width() - 74.).max(30.), 23.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(egui::Label::new(name).truncate())
+                    .on_hover_text(name);
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
+    });
+}
+
+fn social_button(ui: &mut egui::Ui, badge: bool) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let label = ui
+        .painter()
+        .layout_no_wrap("Social".into(), font, egui::Color32::PLACEHOLDER);
+    let margin = if badge { 24. } else { 7. };
+    let size = egui::vec2(23. + label.size().x + margin, 18.);
+    let r = ui.add_sized(size, egui::Button::new(""));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Social"));
+    let p = ui.painter();
+    let color = ui.style().interact(&r).fg_stroke.color;
+    let c = r.rect.left_center() + egui::vec2(11., 0.);
+    let stroke = egui::Stroke::new(1.25_f32, color);
+    for (x, y, radius) in [(-2., -3., 2.2), (3.5, -2., 1.7)] {
+        p.circle_stroke(c + egui::vec2(x, y), radius, stroke);
+    }
+    for (x, y, w) in [(-2., 4.5, 4.), (4.5, 4.5, 1.8)] {
+        let points = [
+            (-w, 0.),
+            (-w * 0.8, -2.4),
+            (0., -3.1),
+            (w * 0.8, -2.4),
+            (w, 0.),
+        ];
+        p.add(egui::Shape::line(
+            points
+                .into_iter()
+                .map(|(a, b)| c + egui::vec2(x + a, y + b))
+                .collect(),
+            stroke,
+        ));
+    }
+    p.galley(
+        r.rect.left_center() + egui::vec2(23., -label.size().y / 2.),
+        label,
+        color,
+    );
+    r
+}
+
 fn err(result: anyhow::Result<()>) -> String {
     result.err().map(|e| e.to_string()).unwrap_or_default()
 }
@@ -1333,4 +1417,69 @@ fn eight_character_code_entry() {
     assert_eq!(formatted_code("ab-c"), "ABC");
     assert_eq!(formatted_code("abcd-efghxyz"), "ABCD-EFGH");
     assert!(invites::normalize(&formatted_code("ab")).is_err());
+}
+
+#[test]
+fn devices_menu_counts_the_local_row_but_only_peers_have_remove_actions() {
+    let ctx = egui::Context::default();
+    let (tx, _rx) = mpsc::channel(1);
+    let mut social = Social {
+        tab: Tab::Devices,
+        auto_open: true,
+        devices: Some(DeviceController {
+            plugin: "fixture".into(),
+            tx,
+            state: Arc::new(Mutex::new(Devices {
+                name: "Laptop".into(),
+                peers: [
+                    ("peer-a".into(), "Desktop".into()),
+                    ("peer-b".into(), "Handheld".into()),
+                ]
+                .into(),
+                ..Devices::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let mut layout = Vec::new();
+    for _ in 0..4 {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760., 520.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        social.footer(ui, &Theme::default(), NetworkMode::Standalone);
+                    });
+                });
+            },
+        );
+        layout = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos, t.galley.size())),
+                _ => None,
+            })
+            .collect();
+    }
+    let pos = |text: &str| {
+        layout
+            .iter()
+            .find(|t| t.0 == text)
+            .unwrap_or_else(|| panic!("Missing {text} in {layout:?}"))
+            .1
+    };
+    assert_eq!(pos("Devices 3").y, pos("Friends 0").y);
+    assert!(pos("Laptop").y < pos("Desktop").y);
+    assert!(pos("This device").x > pos("Laptop").x);
+    assert_eq!(pos("Desktop").x, pos("Handheld").x);
+    let removes: Vec<_> = layout.iter().filter(|t| t.0 == "×").collect();
+    assert_eq!(removes.len(), 2);
+    assert!(removes.iter().all(|t| t.1.y > pos("This device").y + 10.));
 }

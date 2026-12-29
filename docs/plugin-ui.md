@@ -118,8 +118,24 @@ and macOS uses Game Controller.
 
 ### Host social menu (0.4 RC1)
 
-Buddy renders the Friends and Devices tabs in its own footer for the manager and hosted games. Friends require explicit bilateral acceptance; the friend-only protocol is not a private device grant. Plugins read the shared friend roster from the SDK and register their own game peer identity. They may keep game-specific consent controls; they must never automatically grant telemetry or recording access. The same palette/font tokens as the game chooser theme the social popup; layout and interaction sizes remain fixed. The device tab controls a compatible SDK network worker via its local control endpoint. No plugin should render a second generic contacts menu in the embedded view.
+Buddy renders the Friends and Devices tabs in its own footer for the manager and hosted games. Friends require explicit bilateral acceptance; the friend-only protocol is not a private device grant. Plugins read the shared friend roster from the SDK and register their own game peer identity. They may keep game-specific consent controls; they must never automatically grant telemetry or recording access. The social popup uses the game chooser palette and fonts. Both tabs use the same bounded width based on the profile and roster. Devices includes this computer first. Only remote entries have removal controls. The device tab controls a compatible SDK network worker via its local control endpoint. No plugin should render a second generic contacts menu in the embedded view.
 
+
+### Global friend history
+
+Each confirmed friend has one conversation across Plugin Manager and all games.
+Show text, replies and shared cards in delivery order even with no games installed.
+Use the message ID for each preview cursor. Different games can send the same
+recording reference. Personal devices sync recent delivered history within the
+existing size limits.
+
+Cards carry their own title, game ID, stats, cells and optional plot samples.
+Buddy labels the `buddybuild-v1` share format **Build** and existing recording
+formats **Replay**. A build shown inside a replay remains part of that replay.
+Plugins supply the preview data. The host does not generate a strategy, import
+a build or read a recording to show a card. Missing viewers show **Preview only**.
+Players can still inspect the preview and reply. Both controller and pointer
+require an incoming card and a compatible viewer to open a full file.
 
 ### Sharing one recording through Buddy (0.4 RC1)
 

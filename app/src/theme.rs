@@ -166,6 +166,15 @@ impl Theme {
             frame
         }
     }
+    pub fn apply_switcher(&self, ui: &mut egui::Ui) {
+        self.apply(ui);
+        let style = ui.style_mut();
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(17.));
+        style.spacing.interact_size.y = 32.;
+    }
+
     pub fn apply_social(&self, ui: &mut egui::Ui) {
         self.apply(ui);
         let style = ui.style_mut();
