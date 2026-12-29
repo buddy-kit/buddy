@@ -334,8 +334,16 @@ fn bubble_text(
         i += 1;
     }
     (
-        ui.painter()
-            .layout(visible, FontId::proportional(13.), color(ui), max),
+        ui.painter().layout(
+            visible,
+            FontId::proportional(if ui.available_width() >= 360. {
+                17.
+            } else {
+                13.
+            }),
+            color(ui),
+            max,
+        ),
         icons,
     )
 }

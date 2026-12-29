@@ -44,6 +44,13 @@ pub(crate) fn width(ctx: &Context) -> f32 {
     (ctx.content_rect().width() - 36.).clamp(220., 410.)
 }
 
+pub(crate) fn title(ui: &mut Ui) {
+    let gold = ui.visuals().hyperlink_color;
+    let (r, _) = ui.allocate_exact_size(vec2(31., 38.), Sense::hover());
+    people_icon(ui.painter(), r.center(), gold, 1.9);
+    ui.heading(RichText::new("Social").size(28.).color(gold));
+}
+
 struct Entry {
     id: String,
     name: String,
@@ -142,7 +149,7 @@ impl Social {
                     self.enter_page(Page::List);
                 }
                 let gold = ui.visuals().hyperlink_color;
-                ui.heading(RichText::new("Social").size(28.).color(gold));
+                title(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let selected = list && self.drawer.selected[index].as_deref() == Some(GEAR);
                     let gear = mini_icon(ui, "gear", selected).on_hover_text("Social settings");
@@ -640,7 +647,15 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool) -> egui::Response 
         color,
     );
     if item.count > 0 {
-        paint_badge(ui, r.right_center() - vec2(24., 0.), item.count);
+        let at = r.right_center() - vec2(26., 0.);
+        p.circle_filled(at, 14., gold);
+        p.text(
+            at,
+            Align2::CENTER_CENTER,
+            item.count.min(99),
+            FontId::proportional(16.),
+            ui.visuals().extreme_bg_color,
+        );
     }
     response
 }

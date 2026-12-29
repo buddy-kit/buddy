@@ -527,9 +527,19 @@ fn social_button(ui: &mut egui::Ui, badge: bool) -> egui::Response {
     let p = ui.painter();
     let color = ui.style().interact(&r).fg_stroke.color;
     let c = r.rect.left_center() + egui::vec2(11., 0.);
-    let stroke = egui::Stroke::new(1.25_f32, color);
+    people_icon(p, c, color, 1.);
+    p.galley(
+        r.rect.left_center() + egui::vec2(23., -label.size().y / 2.),
+        label,
+        color,
+    );
+    r
+}
+
+fn people_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, scale: f32) {
+    let stroke = egui::Stroke::new(1.25_f32 * scale, color);
     for (x, y, radius) in [(-2., -3., 2.2), (3.5, -2., 1.7)] {
-        p.circle_stroke(c + egui::vec2(x, y), radius, stroke);
+        p.circle_stroke(c + egui::vec2(x, y) * scale, radius * scale, stroke);
     }
     for (x, y, w) in [(-2., 4.5, 4.), (4.5, 4.5, 1.8)] {
         let points = [
@@ -542,17 +552,11 @@ fn social_button(ui: &mut egui::Ui, badge: bool) -> egui::Response {
         p.add(egui::Shape::line(
             points
                 .into_iter()
-                .map(|(a, b)| c + egui::vec2(x + a, y + b))
+                .map(|(a, b)| c + egui::vec2(x + a, y + b) * scale)
                 .collect(),
             stroke,
         ));
     }
-    p.galley(
-        r.rect.left_center() + egui::vec2(23., -label.size().y / 2.),
-        label,
-        color,
-    );
-    r
 }
 
 fn err(result: anyhow::Result<()>) -> String {

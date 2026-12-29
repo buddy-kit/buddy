@@ -135,6 +135,7 @@ impl ChatUi {
     pub fn open(&mut self, id: String, name: String) {
         if self.peer.as_ref().map(|p| &p.0) != Some(&id) {
             self.panel = Default::default();
+            self.status.clear();
             self.history.clear();
             self.at.clear();
             self.text.clear();
@@ -547,7 +548,14 @@ impl ChatUi {
                     ui.visuals().weak_text_color()
                 },
             );
-            ui.label(egui::RichText::new(name).strong().size(15.));
+            ui.add(
+                egui::Label::new(egui::RichText::new(name).heading().size(if self.inline {
+                    24.
+                } else {
+                    15.
+                }))
+                .truncate(),
+            );
         });
         ui.separator();
         let height = (ui.available_height()
@@ -564,7 +572,9 @@ impl ChatUi {
                 }
                 for index in 0..self.history.len() {
                     let m = &self.history[index];
-                    let selected = self.inline && self.panel.selected.as_ref() == Some(&m.id);
+                    let selected = self.inline
+                        && self.panel.in_history()
+                        && self.panel.selected.as_ref() == Some(&m.id);
                     let highlight = selected
                         || self
                             .highlighted

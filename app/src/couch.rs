@@ -8,6 +8,7 @@ pub(super) struct Panel {
     cursor: usize,
     pub(super) open_card: bool,
     just_opened: bool,
+    chip: Option<usize>,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
@@ -16,6 +17,11 @@ enum Mode {
     Quick,
     Type,
     Confirm,
+}
+impl Panel {
+    pub(super) fn in_history(&self) -> bool {
+        self.mode == Mode::History && self.chip.is_none()
+    }
 }
 pub(super) fn phrases(card: bool, reply: bool) -> &'static [&'static str] {
     if card {
@@ -55,9 +61,10 @@ impl ChatUi {
             return 48.;
         }
         match self.panel.mode {
-            Mode::Quick => 150.,
-            Mode::Type => 204.,
-            _ => 94.,
+            Mode::Quick => 180.,
+            Mode::Type => 245.,
+            Mode::Confirm => 103.,
+            Mode::History => 112.,
         }
     }
     pub fn modal(&self) -> bool {
@@ -68,6 +75,7 @@ impl ChatUi {
     }
     fn mode(&mut self, mode: Mode) {
         self.panel.just_opened = true;
+        self.panel.chip = None;
         self.panel.mode = mode;
         self.panel.cursor = 0;
     }
@@ -80,18 +88,37 @@ impl ChatUi {
         theme: &Theme,
         installed: &[Installed],
     ) {
+        let chips = ["Good game!", "One more?", "Back in 5"];
         let press = |key| ctx.input(|i| i.key_pressed(key));
         let dy = press(Key::ArrowDown) as isize - press(Key::ArrowUp) as isize;
         let dx = press(Key::ArrowRight) as isize - press(Key::ArrowLeft) as isize;
         let accept = press(Key::Enter);
         let mut close = false;
+        // The pad cursor owns actions. Native button focus must not also send on Enter.
+        if self.panel.mode != Mode::Type {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         self.panel.open_card = false;
         if press(Key::Escape) {
             match self.panel.mode {
+                Mode::History if self.panel.chip.is_some() => self.panel.chip = None,
                 Mode::History if self.reply_target.is_some() => self.reply_target = None,
                 Mode::History => close = true,
                 Mode::Confirm => self.mode(Mode::Type),
                 _ => self.mode(Mode::History),
+            }
+        } else if let Some(at) = self.panel.chip {
+            if dy < 0 {
+                self.panel.chip = None;
+            } else if accept {
+                self.text = chips[at].into();
+                self.mode(Mode::Confirm);
+            } else {
+                self.panel.chip = Some(navigate(at, 1, chips.len(), dx, 0));
             }
         } else if self.panel.mode == Mode::History {
             let at = self
@@ -99,6 +126,9 @@ impl ChatUi {
                 .iter()
                 .position(|m| Some(&m.id) == self.panel.selected.as_ref())
                 .unwrap_or(self.history.len().saturating_sub(1));
+            if dy > 0 && at + 1 >= self.history.len() && self.text.is_empty() {
+                self.panel.chip = Some(0);
+            }
             if let Some(m) = self.history.get(navigate(at, 1, self.history.len(), 0, dy)) {
                 if dy != 0 {
                     self.jump_target = Some(m.id.clone());
@@ -130,29 +160,69 @@ impl ChatUi {
                 self.mode(Mode::Type);
             }
         }
-        let size = ctx.content_rect().size() - egui::vec2(48., 48.);
-        egui::Modal::new(egui::Id::new("buddy-conversation"))
-            .frame(theme.social_frame(&ctx.style()))
-            .show(ctx, |ui| {
-                ui.set_width(size.x.clamp(250., 470.));
-                ui.set_height(size.y.clamp(280., 570.));
+        let width = crate::social_ui::drawer::width(ctx);
+        let result =
+            crate::social_ui::drawer::panel(ctx, theme, "buddy-conversation").show(ctx, |ui| {
+                theme.apply_social(ui);
+                ui.set_width(width);
+                ui.set_height((ctx.content_rect().height() - 105.).clamp(300., 446.));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([43., 40.], egui::Button::new("←"))
+                        .on_hover_text("Friends")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    crate::social_ui::drawer::title(ui);
+                });
+                ui.separator();
                 self.contents(ui, c, peer, name, theme, installed);
                 ui.separator();
                 if let Some(to) = self.reply_target.as_ref() {
-                    ui.weak(format!("Reply · {}", cards::quote(&self.history, to)));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Reply · {}",
+                                cards::quote(&self.history, to)
+                            ))
+                            .weak(),
+                        )
+                        .truncate(),
+                    );
                 }
                 let tapped = |ui: &mut egui::Ui, i: usize, label: &str, w: f32, cursor: usize| {
-                    ui.add_sized([w, 26.], egui::Button::new(label).selected(cursor == i))
+                    ui.add_sized([w, 32.], egui::Button::new(label).selected(cursor == i))
                         .clicked()
                 };
                 // Only keys that were pressed in this mode may confirm a choice.
                 let enter = accept && !self.panel.just_opened;
                 match self.panel.mode {
                     Mode::History => {
-                        ui.weak(
-                            self.hint
-                                .unwrap_or("F8 Reply    F9 Quick    Enter Select    Esc Back"),
-                        );
+                        if self.text.is_empty() {
+                            ui.horizontal(|ui| {
+                                let w =
+                                    (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+                                for (i, label) in chips.iter().enumerate() {
+                                    let active = self.panel.chip == Some(i);
+                                    if ui
+                                        .add_sized(
+                                            [w, 43.],
+                                            egui::Button::new(
+                                                egui::RichText::new(*label).size(17.),
+                                            )
+                                            .selected(active),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.text = (*label).into();
+                                        self.mode(Mode::Confirm);
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.add(egui::Label::new(format!("Draft · {}", self.text)).truncate());
+                        }
                         ui.horizontal(|ui| {
                             if ui.button("Reply").clicked() {
                                 self.reply_target = self.panel.selected.clone();
@@ -170,9 +240,6 @@ impl ChatUi {
                             }
                             if ui.button("Write").clicked() {
                                 self.mode(Mode::Type);
-                            }
-                            if ui.button("Close").clicked() {
-                                close = true;
                             }
                         });
                     }
@@ -241,13 +308,8 @@ impl ChatUi {
                         self.panel.cursor = navigate(self.panel.cursor, 1, 3, dx, dy);
                         ui.horizontal(|ui| {
                             for (i, label) in ["Send", "Edit", "Discard"].iter().enumerate() {
-                                if tapped(
-                                    ui,
-                                    i,
-                                    label,
-                                    (size.x.min(470.) - 24.) / 3.,
-                                    self.panel.cursor,
-                                ) || enter && i == self.panel.cursor
+                                if tapped(ui, i, label, (width - 20.) / 3., self.panel.cursor)
+                                    || enter && i == self.panel.cursor
                                 {
                                     if i == 0 {
                                         let text = self.text.trim().to_owned();
@@ -281,7 +343,7 @@ impl ChatUi {
                     ui.add(egui::Label::new(&self.status).truncate());
                 }
             });
-        if close {
+        if close || result.backdrop_response.clicked() {
             self.peer = None;
         }
     }
@@ -333,6 +395,15 @@ fn selecting_a_phrase_only_prepares_a_draft() -> anyhow::Result<()> {
             chat.status.clone(),
         )
     };
+    step(Key::ArrowDown);
+    step(Key::ArrowRight);
+    assert_eq!(
+        step(Key::Enter),
+        (true, "One more?".to_string(), String::new())
+    );
+    step(Key::ArrowRight);
+    step(Key::ArrowRight);
+    assert_eq!(step(Key::Enter), (false, String::new(), String::new()));
     step(Key::F9);
     step(Key::ArrowDown);
     assert_eq!(
