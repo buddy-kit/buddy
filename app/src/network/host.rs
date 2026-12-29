@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 
-fn lock(root: &Path) -> anyhow::Result<Option<File>> {
+pub(super) fn lock(root: &Path) -> anyhow::Result<Option<File>> {
     fs::create_dir_all(root)?;
     let guard = File::options()
         .create(true)

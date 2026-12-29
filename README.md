@@ -37,6 +37,18 @@ Run `buddy --status` to check the local owner. Use `buddy --network-mode standal
 The service manager runs `buddy --network`. Before manually removing Buddy, turn
 networking off to remove its login entry. See [plugin integration](docs/plugin-sync.md).
 
+### Replacing a Mac app bundle
+
+Close the viewer first. For builds that support the update commands, run
+`/Applications/Buddy.app/Contents/MacOS/buddy --prepare-update` before replacing
+the app. Wait for success, replace the bundle, then run
+`/Applications/Buddy.app/Contents/MacOS/buddy --finish-update` from the installed
+copy. If replacement fails, run the finish command on the restored copy.
+These steps detach and re-register the login agent for Always available without
+changing your preference. They leave embedded and disabled networking alone.
+A Finder drag cannot run the preparation step automatically. For older builds,
+turn off Always available before replacement and restore it from the new app.
+
 ## How Buddy loads games
 
 The new **Buddy** executable builds independently, with no Dota or Ravenswatch library linked into it. It installs versioned packages in per-user storage after validating the exact platform/API, archive paths and SHA-256 from the trusted catalog. A local `--buddy-plugin-info` probe verifies identity/version/API before activation. A failed install does not replace the active version; prior versions remain available for rollback. A running plugin can continue using its old directory until it closes. **Open** displays the game inside Buddy while the integration runs in its own process. Plugins can supply an icon and [picker and footer theme](docs/plugin-ui.md). Plugin API 1 remains compatible. Games manage their own data and permissions. See [device sync](docs/plugin-sync.md) and [the Linux Vulkan layer](rust/vulkan-layer/README.md).

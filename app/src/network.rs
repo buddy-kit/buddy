@@ -48,6 +48,37 @@ fn apply(root: &Path, next: Mode) -> Result<()> {
     Ok(())
 }
 
+// Unregister the old bundle before replacing it. The saved mode belongs to
+// the user, so neither half of an update should rewrite that preference.
+#[cfg(target_os = "macos")]
+fn update_agent(root: &Path, resume: bool) -> Result<()> {
+    if read(root) != Some(Mode::Standalone) {
+        return Ok(());
+    }
+    availability()?;
+    if resume && host::live(root) {
+        return Ok(());
+    }
+    service::set(resume)?;
+    let start = Instant::now();
+    loop {
+        let ready = if resume {
+            host::live(root)
+        } else {
+            host::lock(root)?.is_some()
+        };
+        if ready {
+            return Ok(());
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(15),
+            "Buddy network service did not {} in time",
+            if resume { "start" } else { "stop" }
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn command(root: &Path) -> Result<bool> {
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
@@ -60,6 +91,11 @@ pub fn command(root: &Path) -> Result<bool> {
             }
             let (_tx, rx) = mpsc::channel();
             host::run(root, Mode::Standalone, rx)?;
+        }
+        #[cfg(target_os = "macos")]
+        Some(flag @ ("--prepare-update" | "--finish-update")) => {
+            ensure!(args.next().is_none(), "Unexpected update arguments");
+            update_agent(root, flag == "--finish-update")?;
         }
         Some("--shutdown") => apply(root, Mode::Disabled)?,
         Some("--network-mode") => {
@@ -385,4 +421,21 @@ fn defaults_and_persistence() {
         apply(root, mode).unwrap();
         assert_eq!(read(root), Some(mode));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn updating_does_not_enable_background_networking() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for mode in [None, Some(Mode::Disabled), Some(Mode::Embedded)] {
+        if let Some(value) = mode {
+            atomic_json(&root.join(FILE), &value)?;
+        }
+        update_agent(root, false)?;
+        update_agent(root, true)?;
+        assert_eq!(read(root), mode);
+        assert!(!root.join("network.lock").exists());
+    }
+    Ok(())
 }
