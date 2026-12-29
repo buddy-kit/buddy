@@ -39,7 +39,21 @@ networking off to remove its login entry. See [plugin integration](docs/plugin-s
 
 ### Replacing a Mac app bundle
 
-Close the viewer first. For builds that support the update commands, run
+For an Always available installation, check the candidate before closing Buddy
+or changing the login agent. Run this from the SDK checkout.
+
+```sh
+scripts/check_macos_update.sh /Applications/Buddy.app /path/to/new/Buddy.app
+```
+
+If the check fails, leave the host running. You can still update plugins separately.
+[Ad hoc signatures](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+identify one specific build. Even after unregistering the agent, macOS can reject
+the next build at launch. For repeated host upgrades, sign both builds with a
+consistent identity using `BUDDY_SIGN_IDENTITY`. This check tests signing continuity
+only. Verify the source of the update independently.
+
+After a successful check, close the viewer. For builds that support the update commands, run
 `/Applications/Buddy.app/Contents/MacOS/buddy --prepare-update` before replacing
 the app. Wait for success, replace the bundle, then run
 `/Applications/Buddy.app/Contents/MacOS/buddy --finish-update` from the installed

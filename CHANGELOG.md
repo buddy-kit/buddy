@@ -4,8 +4,7 @@
 
 ### Added
 
-- Mac updaters can detach and resume the login agent around an app replacement while keeping the selected networking mode.
-
+- Mac updaters can check signing continuity before closing Buddy, then detach and resume the login agent around an app replacement while keeping the selected networking mode.
 - Host-owned Social footer with Friends and Devices tabs and plugin palette/font styling.
 - Explicit reciprocal friend requests; both open viewers refresh without restart. Friend trust does not grant recording or device access.
 - Personal groups for participating plugins. Pair once to share your device list, game settings access, friends and recent messages across your own computers. Each device retains its own keys.
