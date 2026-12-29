@@ -201,3 +201,7 @@ One Hero cell and up to six inventory/talent cells are supported (per-icon and t
 Charts carry recorded values only; names and values are painted inside distinct bounded plots.
 A reply carries only the target chat message ID and new message text. The receiver resolves the excerpt from the same authorized conversation; it never receives quoted private text or a new file grant.
 The review branches use the minor-version RC convention for new capabilities. Native API 1 remains negotiated with older packages; full social-profile/chat support requires updated Buddy peers.
+
+### Hosted macOS controller input
+
+The plugin API services GameController callbacks on the main thread in the hosted request loop. Keep the loop on the main thread and respect the input frame's focus flag when sampling a controller. Buddy delegates focus back to the plugin when Social closes. Standalone AppKit applications already have their own run loop.

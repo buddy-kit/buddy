@@ -9,7 +9,7 @@
 - Personal groups for participating plugins. Pair once to share your device list, game settings access, friends and recent messages across your own computers. Each device retains its own keys.
 - Controller chat in the main window with contextual replies, a message keyboard and replay seeking. Open Social with R3 or F7.
 - Detached chat with text, compact game-specific metadata cards, interactive sampled timelines and lazy verified recording downloads with local cache.
-- Inline profile name, eight-character invitations and a compact Social menu with larger tabs. Devices lists this computer first and limits removal to other devices.
+- Social side drawer with larger tabs, per-tab selection, eight-character invitations and three short chat replies. Device removal requires confirmation.
 
 - Chat replies to messages and game previews, compact role-aligned bubbles, local unread counts and five vector emoji.
 - Opt-in plugin notifications through the shared Buddy host, native notifications while unfocused.
@@ -20,10 +20,13 @@
 - The footer pairs a Social icon with a body-font game switcher and shows Buddy, active plugin and API versions.
 - Friend conversations show messages and replay or build previews across games, even without the matching plugin. Only opening a full share requires a compatible viewer.
 
-- Proposed release: Buddy 0.4.0-rc2; changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
+- Private build Buddy 0.4.0-rc4, changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
 - Game cards have explicitly bounded rows, an in-header View game action, six inventory slots where recorded and labeled chart plots.
 
 ### Fixed
+
+- Hosted macOS plugins now receive controller events while focused and resume polling after returning from Social.
+- The plugin manager fits the handheld display and follows keyboard and controller focus. Networking uses consistent action sizes.
 
 - Shared items with identical recording references keep independent preview positions. Controller input no longer requests downloads for your own messages.
 
