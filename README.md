@@ -85,7 +85,8 @@ keys local. Existing plugins keep their own identity until they opt in.
   `answer_pair`. Keep the replica worker running on both ends. Validate the
   requesting ID on screen. Codes expire in five minutes. Friend profiles and
   private device trust are independent.
-- Read `trusted_devices` to offer a previously approved device in another game.
+- With matching Buddy hosts, plugins can opt into [personal groups](docs/plugin-sync.md#personal-groups). Each paired computer can introduce your other devices and change settings on a selected gaming machine. Use **Social → Friends** for people outside that circle. Open Social with **R3** or **F7**.
+- For legacy per-game access, read `trusted_devices` to offer a previously approved device in another game.
   The registry also recognizes confirmed pairs in participating games when
   their shared entry is missing. Pending pairs and directional grants stay
   local to the game. Discovery leaves the registry unchanged.
