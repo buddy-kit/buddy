@@ -180,6 +180,30 @@ fn viewer_scale(size: egui::Vec2, fit: [f32; 2], native: f32, gaming: bool) -> f
     (if scale < 1. { scale } else { large }) / native
 }
 
+// Host screens share the game's physical size on high-DPI Gamescope displays.
+fn fit_host(ctx: &egui::Context) {
+    let zoom = viewer_scale(
+        ctx.content_rect().size() * ctx.zoom_factor(),
+        [760., 520.],
+        ctx.native_pixels_per_point().unwrap_or(1.),
+        gamescope(),
+    );
+    if (zoom - ctx.zoom_factor()).abs() > 0.001 {
+        ctx.set_zoom_factor(zoom);
+    }
+}
+
+fn follow_focus(ui: &egui::Ui) {
+    if let Some(id) = ui.ctx().memory(|m| m.focused())
+        && let Some(r) = ui.ctx().read_response(id)
+        && r.layer_id == ui.layer_id()
+        && r.rect.intersects(ui.min_rect())
+        && !ui.clip_rect().contains_rect(r.rect)
+    {
+        ui.scroll_to_rect(r.rect.expand(4.), None);
+    }
+}
+
 impl App {
     fn new(root: PathBuf) -> Self {
         let mut prefs = std::fs::read(root.join("manager.json"))
@@ -482,8 +506,7 @@ impl App {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Choose a game to play or manage its version.");
-            if ui
+            if !self.settings && ui
                 .checkbox(&mut self.prefs.prerelease, "Preview builds")
                 .on_hover_text(
                     "Allow RC installations and prefer the newest preview release when available.",
@@ -569,6 +592,7 @@ impl App {
                         }
                     });
                 }
+                follow_focus(ui);
             });
         if let Some(action) = action {
             self.apply(action, ctx);
@@ -767,63 +791,71 @@ fn versions_menu(
 ) {
     ui.menu_button("Versions", |ui| {
         ui.set_min_width(190.);
-        let installed = plugins::versions(dir, id).unwrap_or_default();
-        if !installed.is_empty() {
-            ui.weak("Installed versions");
-            for v in &installed {
-                let selected = active.is_some_and(|p| p.manifest.version == v.manifest.version);
-                let text = if selected {
-                    format!("v{} (active)", v.manifest.version)
-                } else {
-                    format!("Activate v{}", v.manifest.version)
-                };
-                if ui
-                    .add_enabled(!busy && !selected, egui::Button::new(text))
-                    .clicked()
-                {
-                    *action = Some(CardAction::Activate(v.clone()));
-                    ui.close();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() * 0.45).min(360.))
+            .show(ui, |ui| {
+                let installed = plugins::versions(dir, id).unwrap_or_default();
+                if !installed.is_empty() {
+                    ui.weak("Installed versions");
+                    for v in &installed {
+                        let selected =
+                            active.is_some_and(|p| p.manifest.version == v.manifest.version);
+                        let text = if selected {
+                            format!("v{} (active)", v.manifest.version)
+                        } else {
+                            format!("Activate v{}", v.manifest.version)
+                        };
+                        if ui
+                            .add_enabled(!busy && !selected, egui::Button::new(text))
+                            .clicked()
+                        {
+                            *action = Some(CardAction::Activate(v.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                 }
-            }
-            ui.separator();
-        }
-        let releases = catalog_versions(all, id);
-        if releases.is_empty() {
-            ui.weak("No catalog versions available");
-        } else {
-            ui.weak("Catalog versions");
-            for r in releases {
-                let local = installed.iter().find(|p| p.manifest.version == r.version);
-                let exact = local.is_some_and(|p| plugins::installed_matches_release(p, r));
-                // Repair/replace an unverified package only after the same
-                // version's currently embedded process has stopped.
-                let replacing_active =
-                    active_view && active.is_some_and(|p| p.manifest.version == r.version);
-                let label = if exact {
-                    format!("v{} (installed)", r.version)
-                } else if local.is_some() {
-                    format!("Repair v{}", r.version)
+                let releases = catalog_versions(all, id);
+                if releases.is_empty() {
+                    ui.weak("No catalog versions available");
                 } else {
-                    format!("Download v{}", r.version)
-                };
-                let allowed =
-                    !busy && !exact && !replacing_active && (previews || !preview_release(r));
-                let button = ui.add_enabled(allowed, egui::Button::new(label));
-                if button
-                    .on_disabled_hover_text(if !previews && preview_release(r) {
-                        "Enable Preview builds to install an RC."
-                    } else if replacing_active {
-                        "Close this game before repairing its active version."
-                    } else {
-                        "Already installed or another operation is running."
-                    })
-                    .clicked()
-                {
-                    *action = Some(CardAction::Install(r.clone()));
-                    ui.close();
+                    ui.weak("Catalog versions");
+                    for r in releases {
+                        let local = installed.iter().find(|p| p.manifest.version == r.version);
+                        let exact = local.is_some_and(|p| plugins::installed_matches_release(p, r));
+                        // Repair/replace an unverified package only after the same
+                        // version's currently embedded process has stopped.
+                        let replacing_active =
+                            active_view && active.is_some_and(|p| p.manifest.version == r.version);
+                        let label = if exact {
+                            format!("v{} (installed)", r.version)
+                        } else if local.is_some() {
+                            format!("Repair v{}", r.version)
+                        } else {
+                            format!("Download v{}", r.version)
+                        };
+                        let allowed = !busy
+                            && !exact
+                            && !replacing_active
+                            && (previews || !preview_release(r));
+                        let button = ui.add_enabled(allowed, egui::Button::new(label));
+                        if button
+                            .on_disabled_hover_text(if !previews && preview_release(r) {
+                                "Enable Preview builds to install an RC."
+                            } else if replacing_active {
+                                "Close this game before repairing its active version."
+                            } else {
+                                "Already installed or another operation is running."
+                            })
+                            .clicked()
+                        {
+                            *action = Some(CardAction::Install(r.clone()));
+                            ui.close();
+                        }
+                    }
                 }
-            }
-        }
+                follow_focus(ui);
+            });
     });
 }
 fn installed_card(
@@ -1240,9 +1272,7 @@ impl eframe::App for App {
             self.notices.show(ctx, &self.theme);
             return;
         }
-        if (ctx.zoom_factor() - 1.).abs() > 0.001 {
-            ctx.set_zoom_factor(1.);
-        }
+        fit_host(ctx);
         self.multiple = self.installed.len() > 1;
         egui::TopBottomPanel::top("header")
             .frame(

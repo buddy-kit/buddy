@@ -210,6 +210,7 @@ impl Settings {
         if !self.open {
             return false;
         }
+        super::fit_host(ctx);
         if (ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             && let Some(m) = self.current
         {
@@ -225,7 +226,14 @@ impl Settings {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.set_max_width(490.);
+                        ui.set_max_width(530.);
+                        for kind in [egui::TextStyle::Button, egui::TextStyle::Body] {
+                            ui.style_mut()
+                                .text_styles
+                                .insert(kind, egui::FontId::proportional(17.));
+                        }
+                        ui.spacing_mut().interact_size.y = 38.;
+                        let action_size = egui::vec2(122., 40.);
                         ui.add_space(((ctx.content_rect().height() - 350.) / 2.).clamp(0., 100.));
                         ui.visuals_mut().selection.bg_fill = egui::Color32::from_rgb(82, 61, 44);
                         ui.visuals_mut().selection.stroke = egui::Stroke::new(1.5_f32, ACCENT);
@@ -242,7 +250,6 @@ impl Settings {
                             .size(24.)
                             .color(ACCENT),
                         );
-                        ui.label("Choose when this device connects to your devices and friends.");
                         ui.add_space(8.);
                         let device = buddy_net::replica::DeviceStore::at(root.join("devices"));
                         let name = self.device_name.get_or_insert_with(|| device.name());
@@ -250,10 +257,13 @@ impl Settings {
                             ui.label("Device name");
                             ui.add(
                                 egui::TextEdit::singleline(name)
-                                    .desired_width(170.)
+                                    .desired_width((ui.available_width() - 138.).clamp(72., 240.))
                                     .char_limit(64),
                             );
-                            if ui.small_button("Save").clicked() {
+                            if ui
+                                .add_sized(action_size, egui::Button::new("Save"))
+                                .clicked()
+                            {
                                 self.warning = device
                                     .rename(name)
                                     .err()
@@ -300,11 +310,9 @@ impl Settings {
                             ui.weak(reason);
                         }
                         if self.current.is_some() && self.mode() != Mode::Disabled {
-                            ui.label(if self.running {
-                                "● Networking is running"
-                            } else {
-                                "Waiting for networking. Apply to retry."
-                            });
+                            if !self.running {
+                                ui.colored_label(ACCENT, "Waiting for networking. Apply to retry.");
+                            }
                         }
                         if !self.warning.is_empty() {
                             ui.colored_label(ACCENT, &self.warning);
@@ -329,7 +337,7 @@ impl Settings {
                                     } else {
                                         "Continue"
                                     })
-                                    .min_size(egui::vec2(125., 34.)),
+                                    .min_size(action_size),
                                 )
                                 .clicked()
                             {
@@ -349,7 +357,9 @@ impl Settings {
                                 ctx.request_repaint();
                             }
                             if let Some(m) = self.current
-                                && ui.button("Cancel").clicked()
+                                && ui
+                                    .add_sized(action_size, egui::Button::new("Cancel"))
+                                    .clicked()
                             {
                                 self.choice = m;
                                 self.open = false;
@@ -357,6 +367,7 @@ impl Settings {
                             }
                         });
                     });
+                    super::follow_focus(ui);
                 });
             });
         true
