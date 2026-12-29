@@ -362,12 +362,13 @@ dependencies = [
 
 [[package]]
 name = "buddy"
-version = "0.4.0-rc2"
+version = "0.4.0-rc4"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "buddy-net",
  "buddy-plugin-api",
+ "buddy-widgets",
  "directories",
  "eframe",
  "image",

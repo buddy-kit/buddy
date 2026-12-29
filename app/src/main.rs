@@ -972,13 +972,15 @@ impl eframe::App for App {
         let popup = egui::Popup::is_any_open(ctx);
         let chat = self.social.chat_modal();
         self.pad.chat = chat;
+        self.pad.roster = self.social.roster_active() && !chat && !self.network.open;
         let modal = chat || self.social.offer_active();
         self.pad.poll(
             ctx,
             input,
-            self.manager || popup || self.network.open || modal,
+            self.manager || popup || self.network.open || modal || self.social.active(),
         );
         self.social.hint(self.pad.chat_hint);
+        self.social.shoulders = self.pad.shoulders;
         if chat {
             return;
         }
@@ -996,15 +998,12 @@ impl eframe::App for App {
                     )
                 }));
         if social && !self.network.open && !modal {
-            if popup {
-                egui::Popup::close_all(ctx)
-            } else {
-                self.social.open_panel();
-            }
+            egui::Popup::close_all(ctx);
+            self.social.toggle();
             input.events.clear();
             return;
         }
-        if self.network.open {
+        if self.network.open || self.social.active() {
             return;
         }
         if self.pad.back
@@ -1053,7 +1052,8 @@ impl eframe::App for App {
         self.watch(ctx);
         self.social
             .update(ctx, &self.root, self.network.mode(), &self.installed);
-        let handling_chat = self.social.chat_modal() || self.social.offer_active();
+        let handling_chat =
+            self.social.chat_modal() || self.social.offer_active() || self.social.active();
         if let Some(open) = self
             .social
             .windows(ctx, &self.root, &self.theme, &self.installed)
@@ -1102,9 +1102,22 @@ impl eframe::App for App {
             let popup_was_open = egui::Popup::is_any_open(ctx);
             egui::TopBottomPanel::bottom("embedded-platform-status")
                 .frame(self.theme.footer_frame(&ctx.style(), true))
-                .exact_height(20.)
+                .exact_height(if self.social.active() || self.social.chat_modal() {
+                    40.
+                } else {
+                    22.
+                })
                 .show(ctx, |ui| {
                     self.theme.apply_footer(ui, true);
+                    if self.social.active() || self.social.chat_modal() {
+                        ui.spacing_mut().interact_size.y = 36.;
+                        ui.style_mut()
+                            .text_styles
+                            .insert(egui::TextStyle::Button, egui::FontId::proportional(17.));
+                        ui.style_mut()
+                            .text_styles
+                            .insert(egui::TextStyle::Body, egui::FontId::proportional(17.));
+                    }
                     ui.horizontal(|ui| {
                         if self.social.footer(ui, &self.theme, self.network.mode()) {
                             self.network.open = true;
@@ -1157,6 +1170,10 @@ impl eframe::App for App {
                                 self.network.open = true;
                                 ctx.request_repaint();
                             }
+                            if self.social.active() || self.social.chat_modal() {
+                                ui.label(self.social.guide(self.pad.family));
+                                return;
+                            }
                             let (full, compact) = version_labels(&view.name, &view.version);
                             let width = ui.available_width();
                             let font = egui::TextStyle::Small.resolve(ui.style());
@@ -1180,6 +1197,7 @@ impl eframe::App for App {
                     });
                 });
             let popup_active = handling_chat
+                || self.social.active()
                 || self.social.chat_modal()
                 || self.social.offer_active()
                 || self.pad.social
@@ -1292,7 +1310,9 @@ impl eframe::App for App {
                             .map(|p| p.manifest.version.as_str());
                         let label = resume_label(&view.name, &view.version, active);
                         if ui.button(label).clicked()
-                            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                            || (!handling_chat
+                                && !self.social.active()
+                                && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
                         {
                             self.manager = false;
                             ctx.request_repaint();

@@ -179,10 +179,10 @@ impl Theme {
         self.apply(ui);
         let style = ui.style_mut();
         for (key, size) in [
-            (TextStyle::Heading, 17.),
-            (TextStyle::Button, 13.),
-            (TextStyle::Body, 13.),
-            (TextStyle::Small, 11.),
+            (TextStyle::Heading, 24.),
+            (TextStyle::Button, 18.),
+            (TextStyle::Body, 16.),
+            (TextStyle::Small, 14.),
         ] {
             let family = style
                 .text_styles
@@ -191,9 +191,9 @@ impl Theme {
                 .unwrap_or(FontFamily::Proportional);
             style.text_styles.insert(key, FontId::new(size, family));
         }
-        style.spacing.interact_size.y = 20.;
-        style.spacing.button_padding = egui::vec2(5., 2.);
-        style.spacing.item_spacing = egui::vec2(4., 2.);
+        style.spacing.interact_size.y = 32.;
+        style.spacing.button_padding = egui::vec2(8., 4.);
+        style.spacing.item_spacing = egui::vec2(6., 5.);
     }
     pub fn frame(&self, base: egui::Frame, center: bool) -> egui::Frame {
         match self.palette {

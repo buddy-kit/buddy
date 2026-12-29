@@ -44,6 +44,8 @@ pub struct Pad {
     blocked: bool,
     pub social: bool,
     pub chat: bool,
+    pub roster: bool,
+    pub shoulders: Option<(&'static str, &'static str)>,
     pub chat_hint: Option<&'static str>,
     pub family: Option<&'static str>,
 }
@@ -72,6 +74,7 @@ impl Pad {
             self.family = None;
             self.stick = false;
             self.chat_hint = None;
+            self.shoulders = None;
             ctx.request_repaint_after(Duration::from_millis(400));
             return;
         };
@@ -84,6 +87,11 @@ impl Pad {
             Device::PlayStation | Device::DualSense => "×  Select     ○  Back",
             Device::Switch => "B  Select     A  Back",
             Device::Xbox => "A  Select     B  Back",
+        });
+        self.shoulders = Some(match sample.family {
+            Device::PlayStation | Device::DualSense => ("L1", "R1"),
+            Device::Switch => ("L", "R"),
+            Device::Xbox => ("LB", "RB"),
         });
         self.chat_hint = Some(match sample.family {
             Device::PlayStation | Device::DualSense => "□ Reply    △ Quick    × Select    ○ Back",
@@ -103,7 +111,8 @@ impl Pad {
                 || sample.y.unsigned_abs() > 16000
                 || sample.triggers.iter().any(|v| *v > 16000));
         if !owned {
-            self.previous = None;
+            // Capture a baseline on release, before the drawer takes focus.
+            self.previous = self.social.then_some(sample.keys);
             return;
         }
         let start = raw.events.len();
@@ -111,7 +120,7 @@ impl Pad {
         let code = ctx
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("buddy-code-input")))
             .unwrap_or_default();
-        if !self.chat && !code && !ctx.wants_keyboard_input() {
+        if !self.roster && !self.chat && !code && !ctx.wants_keyboard_input() {
             for event in &mut raw.events[start..] {
                 if let egui::Event::Key { key, modifiers, .. } = event
                     && matches!(
@@ -150,27 +159,30 @@ impl Pad {
             (0, Key::Enter),
             (2, Key::F8),
             (3, Key::F9),
-            (9, Key::Tab),
-            (10, Key::Tab),
+            (9, if self.roster { Key::PageUp } else { Key::Tab }),
+            (10, if self.roster { Key::PageDown } else { Key::Tab }),
             (11, Key::ArrowUp),
             (12, Key::ArrowDown),
             (13, Key::ArrowLeft),
             (14, Key::ArrowRight),
         ] {
-            if (i == 2 || i == 3) && !self.chat {
+            if (i == 2 || i == 3) && !self.chat && !self.roster {
                 continue;
             }
-            if !keys[i] || (old[i] && (i < 9 || self.repeat.is_none_or(|t| t > now))) {
+            if !keys[i]
+                || (old[i]
+                    && (i < 9 || (self.roster && i <= 10) || self.repeat.is_none_or(|t| t > now)))
+            {
                 continue;
             }
             self.repeat = Some(now + Duration::from_millis(if old[i] { 110 } else { 350 }));
             self.back = i == 1;
             raw.modifiers = egui::Modifiers {
-                shift: i == 9,
+                shift: i == 9 && !self.roster,
                 ..Default::default()
             };
             let modifiers = egui::Modifiers {
-                shift: i == 9,
+                shift: i == 9 && !self.roster,
                 ..Default::default()
             };
             for pressed in [true, false] {
