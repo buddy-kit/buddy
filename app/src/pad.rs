@@ -40,15 +40,22 @@ pub struct Pad {
     pub held: bool,
     pub switch: bool,
     chord: bool,
+    stick: bool,
+    blocked: bool,
+    pub social: bool,
+    pub chat: bool,
+    pub chat_hint: Option<&'static str>,
     pub family: Option<&'static str>,
 }
 impl Pad {
     pub fn poll(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, owned: bool) {
         self.back = false;
+        self.social = false;
         self.switch = false;
         if !raw.focused {
             self.held = false;
             self.chord = false;
+            self.stick = false;
             self.previous = None;
             return;
         }
@@ -63,6 +70,8 @@ impl Pad {
             self.previous = None;
             self.held = false;
             self.family = None;
+            self.stick = false;
+            self.chat_hint = None;
             ctx.request_repaint_after(Duration::from_millis(400));
             return;
         };
@@ -76,24 +85,42 @@ impl Pad {
             Device::Switch => "B  Select     A  Back",
             Device::Xbox => "A  Select     B  Back",
         });
+        self.chat_hint = Some(match sample.family {
+            Device::PlayStation | Device::DualSense => "□ Reply    △ Quick    × Select    ○ Back",
+            Device::Switch => "Y Reply    X Quick    B Select    A Back",
+            Device::Xbox => "X Reply    Y Quick    A Select    B Back",
+        });
         let chord = sample.keys[7] && sample.keys[8];
+        // Wait for release so L3 + R3 still switches games.
+        self.social = self.stick && !sample.keys[8] && !sample.keys[7] && !self.chord;
+        self.stick = sample.keys[8] && !sample.keys[7] && !self.chord && !self.blocked;
+        self.blocked = chord || self.blocked && sample.keys[8];
         self.switch = chord && !self.chord && !owned;
         self.chord = chord;
-        self.held = (owned || self.held) && (sample.keys[0] || sample.keys[1]);
+        self.held = (owned || self.held)
+            && (sample.keys.iter().any(|k| *k)
+                || sample.x.unsigned_abs() > 16000
+                || sample.y.unsigned_abs() > 16000
+                || sample.triggers.iter().any(|v| *v > 16000));
         if !owned {
             self.previous = None;
             return;
         }
         let start = raw.events.len();
         self.translate(raw, sample);
-        if !ctx.wants_keyboard_input() {
+        let code = ctx
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("buddy-code-input")))
+            .unwrap_or_default();
+        if !self.chat && !code && !ctx.wants_keyboard_input() {
             for event in &mut raw.events[start..] {
-                if let egui::Event::Key { key, .. } = event
+                if let egui::Event::Key { key, modifiers, .. } = event
                     && matches!(
                         key,
                         Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight
                     )
                 {
+                    modifiers.shift = matches!(*key, Key::ArrowUp | Key::ArrowLeft);
+                    raw.modifiers = *modifiers;
                     *key = Key::Tab;
                 }
             }
@@ -121,6 +148,8 @@ impl Pad {
         for (i, key) in [
             (1, Key::Escape),
             (0, Key::Enter),
+            (2, Key::F8),
+            (3, Key::F9),
             (9, Key::Tab),
             (10, Key::Tab),
             (11, Key::ArrowUp),
@@ -128,6 +157,9 @@ impl Pad {
             (13, Key::ArrowLeft),
             (14, Key::ArrowRight),
         ] {
+            if (i == 2 || i == 3) && !self.chat {
+                continue;
+            }
             if !keys[i] || (old[i] && (i < 9 || self.repeat.is_none_or(|t| t > now))) {
                 continue;
             }
@@ -207,4 +239,62 @@ fn shoulder_then_confirm_activates_a_native_button() {
         });
     }
     assert_eq!(clicks, 1);
+}
+
+#[test]
+fn chat_preserves_reply_quick_and_direction_buttons() {
+    let mut pad = Pad {
+        chat: true,
+        ..Default::default()
+    };
+    let mut input = egui::RawInput::default();
+    for button in [
+        None,
+        Some(2),
+        Some(2),
+        None,
+        Some(3),
+        None,
+        Some(13),
+        None,
+        Some(14),
+        None,
+        Some(1),
+    ] {
+        let mut keys = [false; 15];
+        if let Some(i) = button {
+            keys[i] = true;
+        }
+        pad.translate(
+            &mut input,
+            Sample {
+                keys,
+                x: 0,
+                y: 0,
+                right_y: 0,
+                triggers: [0; 2],
+                family: Device::Xbox,
+            },
+        );
+    }
+    let pressed: Vec<_> = input
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::Key {
+                key, pressed: true, ..
+            } => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pressed,
+        [
+            Key::F8,
+            Key::F9,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Escape
+        ]
+    );
 }

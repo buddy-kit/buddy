@@ -21,6 +21,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod directory;
+pub(crate) use directory::Directory;
 const PROTOCOL: &[u8] = b"buddy/social/2";
 const MAX_GAMES: usize = 32;
 const RECEIPT_TTL: u64 = 600;
@@ -69,6 +71,14 @@ struct Receipt {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Roster {
+    #[serde(default)]
+    changes: BTreeMap<String, (u64, bool)>,
+    #[serde(default)]
+    link_versions: BTreeMap<String, u64>,
+    #[serde(default)]
+    links: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    active: BTreeMap<String, String>,
     #[serde(default)]
     friends: BTreeMap<String, Friend>,
     #[serde(default)]
@@ -160,9 +170,15 @@ impl Store {
         self.identity().proof(&self.route_id()?)
     }
     fn route(&self, id: &str) -> Result<String> {
-        Ok(self
-            .roster()?
-            .routes
+        let r = self.roster()?;
+        if let Some(route) = r.active.get(id)
+            && r.links
+                .get(id)
+                .is_some_and(|v| v.values().any(|a| a == route))
+        {
+            return Ok(route.clone());
+        }
+        Ok(r.routes
             .get(id)
             .map(|p| p.route.clone())
             .unwrap_or_else(|| id.into()))
@@ -468,6 +484,9 @@ impl Store {
             }) {
                 r.routes.insert(id.clone(), proof);
             }
+            if !r.friends.contains_key(&id) {
+                r.changed(&id, false)?;
+            }
             r.friends.insert(id.clone(), profile);
             if let Some(v) = receipt {
                 r.receipts.insert(id, v);
@@ -476,6 +495,9 @@ impl Store {
         })
     }
     fn update(&self, id: &str, profile: Friend, proof: profile::Proof) -> Result<()> {
+        if proof.id() != id {
+            return self.verified_alternate(id, &proof, Some(profile));
+        }
         let profile = profile.validate()?;
         let _guard = self.lock()?;
         let mut r = self.roster()?;
@@ -492,7 +514,8 @@ impl Store {
         let replace_proof = r.routes.get(id).is_none_or(|old| {
             old.chain != proof.chain || old.route != proof.route || proof.newer_visibility(old)
         });
-        if *old != profile || replace_proof {
+        let switched = r.active.remove(id).is_some();
+        if *old != profile || replace_proof || switched {
             *old = profile;
             if replace_proof {
                 r.routes.insert(id.into(), proof);
@@ -503,6 +526,9 @@ impl Store {
         Ok(())
     }
     fn accept_route(&self, id: &str, proof: profile::Proof) -> Result<()> {
+        if proof.id() != id {
+            return self.verified_alternate(id, &proof, None);
+        }
         let _guard = self.lock()?;
         ensure!(self.authoritative()?, "Profile control moved");
         let mut roster = self.roster()?;
@@ -525,9 +551,8 @@ impl Store {
     fn forget(&self, id: &str) -> Result<()> {
         let id = canonical_id(id)?;
         self.mutate(|r| {
-            r.friends.remove(&id);
-            r.receipts.remove(&id);
-            r.routes.remove(&id);
+            r.changed(&id, true)?;
+            r.remove_contact(&id);
             Ok(())
         })
     }
@@ -689,6 +714,7 @@ enum Call {
         name: String,
         proof: profile::Proof,
     },
+    Links(BTreeMap<String, String>, profile::Proof),
     Profile(Friend, profile::Proof),
     Remove(profile::Proof),
     Chat(chat::WireMessage, profile::Proof),
@@ -769,13 +795,21 @@ impl Inbox {
         );
         let proof = match &call {
             Call::Request { proof, .. }
+            | Call::Links(_, proof)
             | Call::Profile(_, proof)
             | Call::Remove(proof)
             | Call::Chat(_, proof)
             | Call::ShareChunk { proof, .. } => proof,
         };
         proof.verify(peer)?;
-        let id = proof.id().to_owned();
+        let id = if matches!(call, Call::Request { .. }) {
+            proof.id().to_owned()
+        } else {
+            let Ok(owner) = store.roster()?.owner(proof) else {
+                return Ok(Reply::Denied);
+            };
+            owner
+        };
         ensure!(id != store.id()?, "Cannot add yourself");
         match call {
             Call::Request { code, name, proof } => {
@@ -825,6 +859,11 @@ impl Inbox {
                 }
                 Ok(Reply::Waiting)
             }
+            Call::Links(links, proof) => {
+                store.accept_route(&id, proof.clone())?;
+                store.remember_links(&id, &proof, links)?;
+                Ok(Reply::Profile(store.profile()?, store.proof()?))
+            }
             Call::Profile(profile, proof) => {
                 if !store.friends()?.contains_key(&id) {
                     return Ok(Reply::Denied);
@@ -864,11 +903,12 @@ impl Inbox {
                     return Ok(Reply::Denied);
                 }
                 ensure!(
-                    store
-                        .roster()?
-                        .routes
-                        .get(&id)
-                        .is_some_and(|old| proof.accepts(old)),
+                    proof.id() != id
+                        || store
+                            .roster()?
+                            .routes
+                            .get(&id)
+                            .is_some_and(|old| proof.accepts(old)),
                     "Stale friend authority"
                 );
                 store.forget(&id)?;
@@ -992,7 +1032,7 @@ async fn send_message(
     };
     proof.verify(&route)?;
     ensure!(
-        proof.id() == id && ack == message_id,
+        store.roster()?.owner(&proof)? == id && ack == message_id,
         "Invalid chat acknowledgement"
     );
     store.accept_route(id, proof)?;
@@ -1031,7 +1071,6 @@ async fn download_recording(
             let recording_ref = card.recording_ref.clone();
             let proof = store.proof()?;
             let net = net.clone();
-            let id = id.clone();
             jobs.spawn(async move {
                 let reply = timeout(
                     Duration::from_secs(45),
@@ -1050,10 +1089,7 @@ async fn download_recording(
                     bail!("Friend did not provide recording chunk");
                 };
                 proof.verify(&route)?;
-                ensure!(
-                    proof.id() == id && chunk.offset == offset,
-                    "Invalid recording sender or offset"
-                );
+                ensure!(chunk.offset == offset, "Invalid recording sender or offset");
                 Ok::<_, anyhow::Error>((offset, chunk, proof))
             });
         }
@@ -1064,7 +1100,7 @@ async fn download_recording(
         }
         for (_, (chunk, proof)) in chunks {
             ensure!(
-                store.authoritative()? && store.friends()?.contains_key(&id),
+                store.authoritative()? && store.roster()?.owner(&proof)? == id,
                 "Recording access revoked"
             );
             store.accept_route(&id, proof)?;
@@ -1269,12 +1305,21 @@ async fn run(
                         if attempted.get(&id).is_some_and(|last|last.elapsed()<interval){continue;}
                         if !refreshing.insert(id.clone()){continue;}
                         attempted.insert(id.clone(),Instant::now());
-                        let net=net.clone();let p=profile.clone();let route=store.route(&id)?;let proof=store.proof()?;
+                        let net=net.clone();let p=profile.clone();let routes=store.destinations(&id)?;let proof=store.proof()?;
+                        let caller=store.clone();
                         jobs.spawn(async move{
                             let result=async{
-                                match timeout(Duration::from_secs(10),ask(&net,&route,&Call::Profile(p,proof))).await??{
-                                    Reply::Profile(p,proof)=>{proof.verify(&route)?;ensure!(proof.id()==id,"Wrong profile");Ok((p.validate()?,proof))},_=>bail!("Friend profile unavailable")
+                                for route in routes {
+                                    let Ok(Ok(Reply::Profile(person,their_proof)))=timeout(Duration::from_secs(4),ask(&net,&route,&Call::Profile(p.clone(),proof.clone()))).await else {continue};
+                                    their_proof.verify(&route)?;
+                                    ensure!(caller.roster()?.owner(&their_proof)?==id,"Wrong profile");
+                                    let links=caller.public_links()?;
+                                    if links.len()>1 || caller.0.join("personal-routes.json").exists(){
+                                        let _=timeout(Duration::from_secs(2),ask(&net,&route,&Call::Links(links,proof.clone()))).await;
+                                    }
+                                    return Ok((person.validate()?,their_proof));
                                 }
+                                bail!("Friend profile unavailable")
                             }.await;
                             Event::Profile(id,result)
                         });
@@ -1334,6 +1379,63 @@ mod tests {
         a.accept_route(&bid, b.proof()?)?;
         a.mark_online(&bid, true)?;
         assert!(a.online_ids().contains(&bid));
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alternate_sends_and_receives_after_first_contact_goes_offline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = Store::at(tmp.path().join("first/social"));
+        let b = Store::at(tmp.path().join("other/social"));
+        let x = Store::at(tmp.path().join("friend/social"));
+        let (aid, bid, xid) = (a.id()?, b.id()?, x.id()?);
+        let ad = SecretKey::generate().public().to_string();
+        let bd = SecretKey::generate().public().to_string();
+        put(&tmp.path().join("first/devices/trusted").join(&bd), &true)?;
+        put(&tmp.path().join("other/devices/trusted").join(&ad), &true)?;
+        a.test_confirm_friend(&x)?;
+        x.test_confirm_friend(&a)?;
+        b.merge_directory(&ad, a.directory()?, &[ad.clone()].into())?;
+        a.merge_directory(&bd, b.directory()?, &[bd.clone()].into())?;
+        let routes = MemoryLookup::new();
+        let (at, ar) = crate::loopback::open(crate::identity(&a.0)?, routes.clone()).await?;
+        let (bt, br) = crate::loopback::open(crate::identity(&b.0)?, routes.clone()).await?;
+        let (xt, xr) = crate::loopback::open(crate::identity(&x.0)?, routes).await?;
+        let (ac, aj) = start_local(a.clone(), at, ar)?;
+        let (xc, xj) = start_local(x.clone(), xt, xr)?;
+        wait(|| {
+            x.roster()
+                .is_ok_and(|r| r.links.get(&aid).is_some_and(|l| l.contains_key(&bid)))
+        })
+        .await?;
+        drop(ac);
+        aj.await??;
+        let (bc, bj) = start_local(b.clone(), bt, br)?;
+        wait(|| bc.snapshot().friends.contains_key(&xid)).await?;
+        bc.send_chat(xid.clone(), chat::Payload::Text("Ready?".into()))?;
+        wait(|| xc.chat_history(&aid).is_ok_and(|m| !m.is_empty())).await?;
+        assert_eq!(xc.snapshot().friends.len(), 1);
+        let to = xc.chat_history(&aid)?[0].id.clone();
+        xc.send_chat(
+            aid.clone(),
+            chat::Payload::Reply {
+                to,
+                text: "One more run!".into(),
+            },
+        )?;
+        wait(|| {
+            bc.chat_history(&xid).is_ok_and(|h| {
+                h.iter()
+                    .any(|m| matches!(m.payload, chat::Payload::Reply { .. }))
+            })
+        })
+        .await?;
+        b.forget(&xid)?;
+        a.merge_directory(&bd, b.directory()?, &[bd.clone()].into())?;
+        assert!(a.friends()?.is_empty());
+        drop(bc);
+        drop(xc);
+        bj.await??;
+        xj.await??;
         Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

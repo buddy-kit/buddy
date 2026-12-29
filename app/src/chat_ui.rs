@@ -1,6 +1,8 @@
 //! Host-owned chat windows, plugin share drafts and on-demand recording views.
 #[path = "chat_cards.rs"]
 mod cards;
+#[path = "couch.rs"]
+mod couch;
 use crate::{plugins::Installed, theme::Theme};
 use buddy_net::{
     chat::{self, Direction, Message, Payload, ShareCard, ShareCell},
@@ -64,6 +66,9 @@ struct Offer {
 }
 type StageResult = (String, PathBuf, anyhow::Result<ShareCard>);
 pub struct ChatUi {
+    pub inline: bool,
+    pub hint: Option<&'static str>,
+    panel: couch::Panel,
     peer: Option<(String, String)>,
     text: String,
     history: Vec<Message>,
@@ -95,6 +100,9 @@ impl Default for ChatUi {
     fn default() -> Self {
         Self {
             peer: None,
+            inline: false,
+            hint: None,
+            panel: Default::default(),
             text: String::new(),
             history: vec![],
             next_history: Instant::now(),
@@ -126,6 +134,7 @@ impl Default for ChatUi {
 impl ChatUi {
     pub fn open(&mut self, id: String, name: String) {
         if self.peer.as_ref().map(|p| &p.0) != Some(&id) {
+            self.panel = Default::default();
             self.history.clear();
             self.text.clear();
             self.reply_target = None;
@@ -339,6 +348,14 @@ impl ChatUi {
                 self.history = messages;
             }
         }
+        if self.inline {
+            self.focused = ctx.input(|i| i.focused);
+            if self.focused {
+                self.mark_local_read(&peer);
+            }
+            self.conversation(ctx, c, &peer, &name, theme, installed);
+            return None;
+        }
         let title = format!("{name} · Buddy");
         let mut open = true;
         ctx.show_viewport_immediate(
@@ -491,9 +508,10 @@ impl ChatUi {
             ui.label(egui::RichText::new(name).strong().size(15.));
         });
         ui.separator();
-        let height =
-            (ui.available_height() - 48. - if self.reply_target.is_some() { 22. } else { 0. })
-                .max(60.);
+        let height = (ui.available_height()
+            - self.reserve()
+            - if self.reply_target.is_some() { 22. } else { 0. })
+        .max(60.);
         egui::ScrollArea::vertical()
             .stick_to_bottom(self.jump_target.is_none())
             .auto_shrink([false, false])
@@ -503,10 +521,12 @@ impl ChatUi {
                     ui.weak("No messages");
                 }
                 for m in &self.history {
-                    let highlight = self
-                        .highlighted
-                        .as_ref()
-                        .is_some_and(|(id, until)| id == &m.id && Instant::now() < *until);
+                    let selected = self.inline && self.panel.selected.as_ref() == Some(&m.id);
+                    let highlight = selected
+                        || self
+                            .highlighted
+                            .as_ref()
+                            .is_some_and(|(id, until)| id == &m.id && Instant::now() < *until);
                     let action = ui
                         .push_id(&m.id, |ui| match &m.payload {
                             Payload::Text(t) => {
@@ -559,7 +579,7 @@ impl ChatUi {
                         self.jump_target = Some(jump);
                         ui.ctx().request_repaint();
                     }
-                    if action.view {
+                    if action.view || selected && self.panel.open_card {
                         if let Payload::Share(card) = &m.payload {
                             match c.download_share(peer.to_owned(), card.clone()) {
                                 Ok(()) => {
@@ -573,6 +593,9 @@ impl ChatUi {
                     }
                 }
             });
+        if self.inline {
+            return;
+        }
         if let Some(target) = self.reply_target.clone() {
             ui.horizontal(|ui| {
                 let summary = cards::quote(&self.history, &target);
@@ -602,6 +625,22 @@ impl ChatUi {
         }
         ui.separator();
         ui.horizontal(|ui| {
+            let quick = ui.small_button("Quick");
+            egui::Popup::menu(&quick).show(|ui| {
+                let card = self.history.iter().any(|m| {
+                    Some(&m.id) == self.reply_target.as_ref()
+                        && matches!(m.payload, Payload::Share(_))
+                });
+                for &phrase in couch::phrases(card, self.reply_target.is_some()) {
+                    if ui
+                        .add_enabled(self.text.is_empty(), egui::Button::new(phrase))
+                        .clicked()
+                    {
+                        self.text = phrase.into();
+                        ui.close();
+                    }
+                }
+            });
             let emoji = chat_action_icon(ui, "emoji", true).on_hover_text("Emoji");
             egui::Popup::menu(&emoji)
                 .frame(theme.social_frame(ui.style()))

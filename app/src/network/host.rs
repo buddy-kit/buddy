@@ -66,6 +66,8 @@ impl Worker {
         let mut child = cmd
             .arg("--buddy-network-v1")
             .env("BUDDY_NETWORK_HOST", "1")
+            .env("BUDDY_PERSONAL_GROUP", "1")
+            .env("BUDDY_DATA_DIR", root)
             .env("BUDDY_NETWORK_CONTROL_DIR", control)
             .current_dir(path.parent().context("Plugin path has no parent")?)
             .stdin(Stdio::piped())

@@ -108,7 +108,9 @@ impl Preview {
             command.creation_flags(0x08000000);
         }
         if network {
-            command.env("BUDDY_NETWORK_HOST", "1");
+            command
+                .env("BUDDY_NETWORK_HOST", "1")
+                .env("BUDDY_PERSONAL_GROUP", "1");
         }
         command.env("BUDDY_DATA_DIR", root);
         if crate::chat_ui::capability(plugin).is_some() {

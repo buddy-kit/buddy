@@ -910,6 +910,35 @@ impl Store {
     /// the currently authenticated, confirmed profile set. No recording bytes,
     /// stage paths, transfer grants, device keys, or local authorization flags
     /// leave this store. Full history or an explicit bounded-size error.
+    // A personal replica never retries another device's unsent messages or
+    // receives a local recording grant. Retain the newest delivered items.
+    pub(crate) fn recent(
+        &self,
+        peers: &BTreeSet<String>,
+        budget: usize,
+    ) -> Result<serde_json::Value> {
+        ensure!(peers.len() <= MAX_CHATS, "Too many conversations");
+        let mut history = BTreeMap::new();
+        let limit = budget / peers.len().max(1);
+        for id in peers {
+            let mut recent = Vec::new();
+            let mut left = limit.saturating_sub(id.len() + 8);
+            for mut msg in self.history(id)?.into_iter().rev().filter(|m| m.delivered) {
+                msg.grant_local = false;
+                let len = serde_json::to_vec(&msg)?.len() + 1;
+                if len > left {
+                    continue;
+                }
+                left -= len;
+                recent.push(msg);
+            }
+            if !recent.is_empty() {
+                recent.reverse();
+                history.insert(id.clone(), recent);
+            }
+        }
+        Ok(serde_json::to_value(history)?)
+    }
     pub fn export_history(
         &self,
         confirmed: &BTreeSet<String>,
@@ -972,6 +1001,7 @@ impl Store {
             ensure!(messages.len() <= MAX_MESSAGES, "Chat history full");
             let mut local = self.read(&peer)?;
             let mut seen = BTreeSet::new();
+            let mut dirty = false;
             for mut msg in messages {
                 ensure!(
                     msg.peer == peer && msg.wire().validate().is_ok(),
@@ -993,9 +1023,11 @@ impl Store {
                     .find(|m| m.id == msg.id && m.direction == msg.direction)
                 {
                     ensure!(old.wire() == msg.wire(), "Conflicting synchronized message");
+                    dirty |= !old.delivered && msg.delivered;
                     old.delivered |= msg.delivered;
                 } else {
                     ensure!(local.len() < MAX_MESSAGES, "Chat history full");
+                    dirty = true;
                     local.push(msg);
                 }
             }
@@ -1009,7 +1041,9 @@ impl Store {
                     <= MAX_PENDING,
                 "Too many queued messages"
             );
-            merged.insert(peer, local);
+            if dirty {
+                merged.insert(peer, local);
+            }
         }
         for (peer, messages) in merged {
             self.put(&peer, &messages)?;
