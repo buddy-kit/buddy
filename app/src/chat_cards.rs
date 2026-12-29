@@ -1,5 +1,5 @@
 //! Fixed-height, width-bounded chat bubbles and game cards.
-use super::{compatible, decode_icon, format_clock, nearest};
+use super::{can_view, decode_icon, format_clock, is_build, nearest};
 use crate::plugins::Installed;
 use buddy_net::chat::{Direction, Message, Payload, ShareCard, ShareCell};
 use eframe::egui::{
@@ -40,6 +40,7 @@ pub(super) fn game_name(id: &str) -> &str {
     match id {
         "dota2" => "Dota 2",
         "ravenswatch" => "Ravenswatch",
+        "hades2" | "hades-2" => "Hades II",
         _ => id,
     }
 }
@@ -51,9 +52,21 @@ fn compact(text: &str, n: usize) -> String {
     }
     result
 }
+fn kind(card: &ShareCard) -> &'static str {
+    if is_build(&card.format) {
+        "Build"
+    } else {
+        "Replay"
+    }
+}
 pub(super) fn quote(history: &[Message], id: &str) -> String {
     match history.iter().find(|m| m.id == id).map(|m| &m.payload) {
-        Some(Payload::Share(card)) => format!("Shared game · {}", game_name(&card.plugin_id)),
+        Some(Payload::Share(card)) => format!(
+            "{} · {} · {}",
+            game_name(&card.plugin_id),
+            kind(card),
+            compact(&card.title, 30)
+        ),
         Some(Payload::Text(text) | Payload::Reply { text, .. }) => compact(text, 30),
         None => "Message unavailable".into(),
     }
@@ -593,11 +606,11 @@ pub(super) fn draw_card(
             Pos2::new(button.left() - 4., top + 25.),
         ),
         Align2::LEFT_CENTER,
-        &size,
+        &format!("{} · {size}", kind(card)),
         10.,
         weak(ui),
     );
-    let enabled = !outgoing && compatible(installed, card) && !downloading;
+    let enabled = can_view(installed, m.direction, card, downloading);
     let response = ui.interact(
         button,
         ui.id().with(("view", &card.recording_ref)),
@@ -607,14 +620,24 @@ pub(super) fn draw_card(
             Sense::hover()
         },
     );
-    let hint = if outgoing {
-        "Shared from this device"
+    let (label, hint) = if outgoing {
+        (if m.delivered { "Sent" } else { "Queued" }, "Shared by you")
     } else if downloading {
-        "Downloading"
+        ("Please wait", "A download is in progress")
     } else if enabled {
-        "Open game"
+        (
+            if is_build(&card.format) {
+                "View build ›"
+            } else {
+                "View replay ›"
+            },
+            "Open with the game plugin",
+        )
     } else {
-        "Install the game plugin to view"
+        (
+            "Preview only",
+            "A compatible game plugin is required to open the full file",
+        )
     };
     let tint = if enabled { a } else { weak(ui) };
     p.rect(
@@ -632,7 +655,7 @@ pub(super) fn draw_card(
         &p,
         button.shrink(2.),
         Align2::CENTER_CENTER,
-        "View game ›",
+        label,
         11.,
         if enabled { color(ui) } else { weak(ui) },
     );
@@ -654,12 +677,20 @@ pub(super) fn draw_card(
             90,
         );
     }
-    let hero_name = hero.map(|c| c.value.as_str()).unwrap_or(&card.title);
+    let hero_name = if is_build(&card.format) {
+        &card.title
+    } else {
+        hero.map(|c| c.value.as_str()).unwrap_or(&card.title)
+    };
     let hero_left = if hero.is_some() { left + 34. } else { left };
     let mut metrics = stats(card);
     let all = metrics.join(" · ");
     let available = (right - hero_left).max(0.);
-    let metric_width = (available * 0.56).max(68.).min(available);
+    let metric_width = if metrics.is_empty() {
+        0.
+    } else {
+        (available * 0.56).max(68.).min(available)
+    };
     let split = right - metric_width;
     let hero_end = (split - 4.).max(hero_left);
     text(
@@ -673,12 +704,17 @@ pub(super) fn draw_card(
         13.,
         color(ui),
     );
-    let suffix = card
-        .title
-        .strip_prefix(hero_name)
-        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '·' || c == '-' || c == '—'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
+    let suffix = if is_build(&card.format) {
+        hero.map_or("", |c| c.value.as_str())
+    } else {
+        card.title
+            .strip_prefix(hero_name)
+            .map(|s| {
+                s.trim_matches(|c: char| c.is_whitespace() || c == '·' || c == '-' || c == '—')
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+    };
     text(
         &p,
         Rect::from_min_max(

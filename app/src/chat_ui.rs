@@ -136,6 +136,7 @@ impl ChatUi {
         if self.peer.as_ref().map(|p| &p.0) != Some(&id) {
             self.panel = Default::default();
             self.history.clear();
+            self.at.clear();
             self.text.clear();
             self.reply_target = None;
             self.jump_target = None;
@@ -399,40 +400,44 @@ impl ChatUi {
             let s = c.snapshot();
             let mut send = false;
             let mut cancel = false;
-            egui::Window::new("Share recording")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
-                .show(ctx, |ui| {
-                    theme.apply_social(ui);
-                    ui.strong(&offer.draft.title);
-                    ui.weak(&offer.plugin);
-                    for (label, value) in &offer.draft.stats {
-                        ui.label(format!("{label}: {value}"));
-                    }
-                    let selected = self
-                        .target
-                        .as_ref()
-                        .and_then(|id| s.friends.get(id))
-                        .map(|f| f.name.as_str())
-                        .unwrap_or("Choose friend");
-                    egui::ComboBox::from_id_salt("share-target")
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for (id, f) in &s.friends {
-                                ui.selectable_value(&mut self.target, Some(id.clone()), &f.name);
-                            }
-                        });
-                    ui.horizontal(|ui| {
-                        send = ui
-                            .add_enabled(
-                                self.target.is_some() && s.authoritative,
-                                egui::Button::new("Send"),
-                            )
-                            .clicked();
-                        cancel = ui.small_button("Cancel").clicked();
+            egui::Window::new(if is_build(&offer.draft.format) {
+                "Share build"
+            } else {
+                "Share replay"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .show(ctx, |ui| {
+                theme.apply_social(ui);
+                ui.strong(&offer.draft.title);
+                ui.weak(&offer.plugin);
+                for (label, value) in &offer.draft.stats {
+                    ui.label(format!("{label}: {value}"));
+                }
+                let selected = self
+                    .target
+                    .as_ref()
+                    .and_then(|id| s.friends.get(id))
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("Choose friend");
+                egui::ComboBox::from_id_salt("share-target")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (id, f) in &s.friends {
+                            ui.selectable_value(&mut self.target, Some(id.clone()), &f.name);
+                        }
                     });
+                ui.horizontal(|ui| {
+                    send = ui
+                        .add_enabled(
+                            self.target.is_some() && s.authoritative,
+                            egui::Button::new("Send"),
+                        )
+                        .clicked();
+                    cancel = ui.small_button("Cancel").clicked();
                 });
+            });
             if cancel {
                 if let Some(o) = self.offer.take() {
                     let _ = std::fs::rename(&o.marker, o.marker.with_extension("dismissed"));
@@ -482,6 +487,43 @@ impl ChatUi {
             }
         }
     }
+    // Only the open action needs a matching installed viewer.
+    fn draw_message(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        installed: &[Installed],
+        highlight: bool,
+    ) -> cards::MessageAction {
+        let m = &self.history[index];
+        ui.push_id(&m.id, |ui| match &m.payload {
+            Payload::Text(t) => cards::draw_text(ui, m, t, None, &self.history, highlight),
+            Payload::Reply { to, text } => {
+                cards::draw_text(ui, m, text, Some(to), &self.history, highlight)
+            }
+            Payload::Share(card) => {
+                let end = card
+                    .series
+                    .iter()
+                    .filter_map(|s| s.points.last().map(|p| p.0))
+                    .max()
+                    .unwrap_or_default();
+                let selected = self.at.entry(m.id.clone()).or_insert(end);
+                cards::draw_card(
+                    ui,
+                    m,
+                    card,
+                    installed,
+                    &mut self.icons,
+                    selected,
+                    self.downloading,
+                    highlight,
+                )
+            }
+        })
+        .inner
+    }
+
     fn contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -520,43 +562,16 @@ impl ChatUi {
                 if self.history.is_empty() {
                     ui.weak("No messages");
                 }
-                for m in &self.history {
+                for index in 0..self.history.len() {
+                    let m = &self.history[index];
                     let selected = self.inline && self.panel.selected.as_ref() == Some(&m.id);
                     let highlight = selected
                         || self
                             .highlighted
                             .as_ref()
                             .is_some_and(|(id, until)| id == &m.id && Instant::now() < *until);
-                    let action = ui
-                        .push_id(&m.id, |ui| match &m.payload {
-                            Payload::Text(t) => {
-                                cards::draw_text(ui, m, t, None, &self.history, highlight)
-                            }
-                            Payload::Reply { to, text } => {
-                                cards::draw_text(ui, m, text, Some(to), &self.history, highlight)
-                            }
-                            Payload::Share(card) => {
-                                let end = card
-                                    .series
-                                    .iter()
-                                    .filter_map(|s| s.points.last().map(|p| p.0))
-                                    .max()
-                                    .unwrap_or_default();
-                                let selected =
-                                    self.at.entry(card.recording_ref.clone()).or_insert(end);
-                                cards::draw_card(
-                                    ui,
-                                    m,
-                                    card,
-                                    installed,
-                                    &mut self.icons,
-                                    selected,
-                                    self.downloading,
-                                    highlight,
-                                )
-                            }
-                        })
-                        .inner;
+                    let action = self.draw_message(ui, index, installed, highlight);
+                    let m = &self.history[index];
                     if self.jump_target.as_ref() == Some(&m.id) {
                         if let Some(rect) = action.rect {
                             ui.scroll_to_rect_animation(
@@ -584,7 +599,7 @@ impl ChatUi {
                             match c.download_share(peer.to_owned(), card.clone()) {
                                 Ok(()) => {
                                     self.downloading = true;
-                                    self.download_at = self.at.get(&card.recording_ref).copied();
+                                    self.download_at = self.at.get(&m.id).copied();
                                     self.status = "Downloading.".into();
                                 }
                                 Err(e) => self.status = e.to_string(),
@@ -753,6 +768,19 @@ fn chat_action_icon(ui: &mut egui::Ui, icon: &str, enabled: bool) -> egui::Respo
     }
     response
 }
+fn is_build(format: &str) -> bool {
+    format == "buddybuild-v1"
+}
+
+fn can_view(
+    installed: &[Installed],
+    direction: Direction,
+    card: &ShareCard,
+    downloading: bool,
+) -> bool {
+    direction == Direction::Incoming && !downloading && compatible(installed, card)
+}
+
 fn compatible(installed: &[Installed], card: &ShareCard) -> bool {
     installed.iter().any(|p| {
         p.manifest.id == card.plugin_id
@@ -843,4 +871,97 @@ fn preview_cursor_does_not_invent_pre_sample_values() {
     };
     assert_eq!(nearest(&series, 0), None);
     assert_eq!(nearest(&series, 2800), Some((3000, 2)));
+}
+
+#[test]
+fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let peer = buddy_net::social::Store::at(dir.path().join("friend")).id()?;
+    let store = chat::Store::at(dir.path().join("chat"));
+    let share = |plugin: &str, format: &str, title: &str| {
+        Payload::Share(ShareCard {
+            plugin_id: plugin.into(),
+            format: format.into(),
+            title: title.into(),
+            recording_ref: "same-ref".into(),
+            blake3: "1".repeat(64),
+            size_bytes: 4096,
+            stats: vec![],
+            cells: vec![],
+            accent: None,
+            series: vec![],
+        })
+    };
+    let items = [
+        Payload::Text("Ready?".into()),
+        share("ravenswatch", "run-v1", "Piper"),
+        share("example", "buddybuild-v1", "Guard"),
+        Payload::Reply {
+            to: format!("{:032x}", 2),
+            text: "Nice!".into(),
+        },
+    ];
+    for (i, payload) in items.into_iter().enumerate() {
+        store.receive(
+            &peer,
+            chat::WireMessage {
+                id: format!("{i:032x}"),
+                created: 1 + i as u64,
+                payload,
+            },
+            true,
+        )?;
+    }
+    let history = store.history(&peer)?;
+    assert_eq!(history.len(), 4);
+    assert_eq!(
+        cards::quote(&history, &history[2].id),
+        "example · Build · Guard"
+    );
+    let ctx = egui::Context::default();
+    let mut chat = ChatUi {
+        history,
+        ..Default::default()
+    };
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(440., 640.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for i in 0..chat.history.len() {
+                    let action = chat.draw_message(ui, i, &[], false);
+                    assert!(action.rect.is_some() && !action.view);
+                }
+            });
+        },
+    );
+    assert_eq!(chat.at.len(), 2);
+    let text = output
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Ready?",
+        "Ravenswatch",
+        "Replay ·",
+        "Piper",
+        "example",
+        "Build ·",
+        "Guard",
+        "Nice!",
+    ] {
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+    assert_eq!(text.matches("Preview only").count(), 2);
+    Ok(())
 }
