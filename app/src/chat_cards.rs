@@ -1,0 +1,1029 @@
+//! Fixed-height, width-bounded chat bubbles and game cards.
+use super::{compatible, decode_icon, format_clock, nearest};
+use crate::plugins::Installed;
+use buddy_net::chat::{Direction, Message, Payload, ShareCard, ShareCell};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
+    TextureHandle, Vec2,
+};
+use std::collections::BTreeMap;
+
+const GAP: f32 = 4.;
+const PAD: f32 = 7.;
+const CARD_MAX: f32 = 355.;
+const PLOT_H: f32 = 44.;
+
+#[derive(Default)]
+pub(super) struct MessageAction {
+    pub view: bool,
+    pub reply: bool,
+    pub jump: Option<String>,
+    pub rect: Option<Rect>,
+}
+
+fn color(ui: &egui::Ui) -> Color32 {
+    ui.visuals().text_color()
+}
+fn weak(ui: &egui::Ui) -> Color32 {
+    ui.visuals().weak_text_color()
+}
+fn accent(card: &ShareCard, ui: &egui::Ui) -> Color32 {
+    card.accent
+        .map(|a| Color32::from_rgb(a[0], a[1], a[2]))
+        .unwrap_or(ui.visuals().selection.stroke.color)
+}
+fn stroke(ui: &egui::Ui) -> Stroke {
+    Stroke::new(1.0_f32, ui.visuals().widgets.inactive.bg_stroke.color)
+}
+
+pub(super) fn game_name(id: &str) -> &str {
+    match id {
+        "dota2" => "Dota 2",
+        "ravenswatch" => "Ravenswatch",
+        _ => id,
+    }
+}
+fn compact(text: &str, n: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut result: String = line.chars().take(n).collect();
+    if line.chars().count() > n {
+        result.push('…');
+    }
+    result
+}
+pub(super) fn quote(history: &[Message], id: &str) -> String {
+    match history.iter().find(|m| m.id == id).map(|m| &m.payload) {
+        Some(Payload::Share(card)) => format!("Shared game · {}", game_name(&card.plugin_id)),
+        Some(Payload::Text(text) | Payload::Reply { text, .. }) => compact(text, 30),
+        None => "Message unavailable".into(),
+    }
+}
+fn text(p: &egui::Painter, r: Rect, align: Align2, s: &str, size: f32, c: Color32) {
+    if r.width() <= 0. || r.height() <= 0. {
+        return;
+    }
+    let font = FontId::proportional(size);
+    let mut label = s.to_owned();
+    let mut galley = p.layout_no_wrap(label.clone(), font.clone(), c);
+    // Clip only after fitting text, so narrow windows show ellipsis, not half letters.
+    if galley.size().x > r.width() {
+        let mut chars: Vec<_> = label.chars().collect();
+        while !chars.is_empty() {
+            chars.pop();
+            label = chars.iter().collect::<String>() + "…";
+            galley = p.layout_no_wrap(label.clone(), font.clone(), c);
+            if galley.size().x <= r.width() {
+                break;
+            }
+        }
+    }
+    let pos = align.anchor_size(r.center(), galley.size()).min;
+    let x = if align == Align2::LEFT_CENTER {
+        r.left()
+    } else if align == Align2::RIGHT_CENTER {
+        r.right() - galley.size().x
+    } else {
+        pos.x
+    };
+    p.with_clip_rect(r)
+        .galley(Pos2::new(x, r.center().y - galley.size().y / 2.), galley, c);
+}
+fn slot_texture(
+    ui: &egui::Ui,
+    cache: &mut BTreeMap<String, TextureHandle>,
+    cell: &ShareCell,
+) -> Option<egui::TextureId> {
+    let data = cell.icon_png_hex.as_ref()?;
+    if !cache.contains_key(data) {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let img = decode_icon(data)?;
+        let tex = ui.ctx().load_texture(
+            format!("card-art-{}", cache.len()),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        cache.insert(data.clone(), tex);
+    }
+    cache.get(data).map(|t| t.id())
+}
+fn image(p: &egui::Painter, rect: Rect, tex: egui::TextureId) {
+    p.image(
+        tex,
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+        Color32::WHITE,
+    );
+}
+fn row(ui: &mut egui::Ui, width: f32, height: f32, outgoing: bool) -> (Rect, Rect) {
+    let full = ui.available_width().max(1.);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(full, height + 2.), Sense::hover());
+    let x = if outgoing {
+        row.right() - width
+    } else {
+        row.left()
+    };
+    (
+        row,
+        Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(width, height)),
+    )
+}
+fn reply_arrow(ui: &mut egui::Ui, row: Rect, bubble: Rect, outgoing: bool, id: &str) -> bool {
+    let x = if outgoing {
+        bubble.left() - 18.
+    } else {
+        bubble.right() + 3.
+    };
+    let r = Rect::from_min_size(Pos2::new(x, bubble.top() + 4.), Vec2::new(15., 17.));
+    let resp = ui
+        .interact(r, ui.id().with(("reply", id)), Sense::click())
+        .on_hover_text("Reply");
+    let p = ui.painter();
+    let c = if resp.hovered() {
+        color(ui)
+    } else {
+        weak(ui).gamma_multiply(0.7)
+    };
+    let center = r.center();
+    let w = Stroke::new(1.4_f32, c);
+    p.add(egui::Shape::line(
+        vec![
+            center + Vec2::new(5., 3.),
+            center + Vec2::new(5., -1.),
+            center + Vec2::new(-4., -1.),
+        ],
+        w,
+    ));
+    p.line_segment(
+        [center + Vec2::new(-4., -1.), center + Vec2::new(0., -5.)],
+        w,
+    );
+    p.line_segment(
+        [center + Vec2::new(-4., -1.), center + Vec2::new(0., 3.)],
+        w,
+    );
+    let _ = row;
+    resp.clicked()
+}
+fn delivery(ui: &mut egui::Ui, r: Rect, delivered: bool, id: &str) {
+    let c = r.center();
+    let p = ui.painter();
+    let s = Stroke::new(
+        1.2_f32,
+        if delivered {
+            Color32::from_rgb(74, 180, 118)
+        } else {
+            weak(ui)
+        },
+    );
+    if delivered {
+        p.line_segment([c + Vec2::new(-4., 0.), c + Vec2::new(-1., 3.)], s);
+        p.line_segment([c + Vec2::new(-1., 3.), c + Vec2::new(5., -4.)], s);
+    } else {
+        p.circle_stroke(c, 4.5, s);
+        p.line_segment([c, c + Vec2::new(0., -2.7)], s);
+        p.line_segment([c, c + Vec2::new(2.4, 1.)], s);
+    }
+    ui.interact(r, ui.id().with(("delivery", id)), Sense::hover())
+        .on_hover_text(if delivered {
+            "Delivered"
+        } else {
+            "Waiting for delivery"
+        });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emoji {
+    Up,
+    Down,
+    Heart,
+    Happy,
+    Sad,
+}
+fn emoji(ch: char) -> Option<Emoji> {
+    Some(match ch {
+        '\u{1f44d}' => Emoji::Up,
+        '\u{1f44e}' => Emoji::Down,
+        '\u{2764}' => Emoji::Heart,
+        '\u{263a}' | '\u{1f642}' | '\u{1f600}' => Emoji::Happy,
+        '\u{2639}' | '\u{1f641}' => Emoji::Sad,
+        _ => return None,
+    })
+}
+fn paint_emoji(p: &egui::Painter, r: Rect, kind: Emoji) {
+    let center = r.center();
+    let scale = r.width().min(r.height()) / 18.;
+    let pt = |x: f32, y: f32| center + Vec2::new(x * scale, y * scale);
+    let outline = Color32::from_rgb(215, 217, 224);
+    let s = Stroke::new((1.45 * scale).max(0.9), outline);
+    match kind {
+        Emoji::Up | Emoji::Down => {
+            let sign = if kind == Emoji::Up { 1. } else { -1. };
+            let t = |x: f32, y: f32| pt(x, y * sign);
+            let shape = [
+                (-4., -1.),
+                (-1., -5.),
+                (0., -8.),
+                (2., -7.),
+                (3., -4.),
+                (2., -1.),
+                (7., -1.),
+                (8., 1.),
+                (6., 6.),
+                (4., 7.),
+                (-4., 7.),
+            ];
+            p.add(egui::Shape::closed_line(
+                shape.iter().map(|(x, y)| t(*x, *y)).collect(),
+                s,
+            ));
+            let cuff = Rect::from_two_pos(t(-8., -1.), t(-5., 7.));
+            p.rect(cuff, 1., Color32::from_gray(83), s, StrokeKind::Inside);
+        }
+        Emoji::Heart => {
+            let shape = [
+                (0., 7.),
+                (-7., 0.),
+                (-8., -3.),
+                (-6., -6.),
+                (-3., -7.),
+                (0., -4.),
+                (3., -7.),
+                (6., -6.),
+                (8., -3.),
+                (7., 0.),
+            ];
+            p.add(egui::Shape::closed_line(
+                shape.iter().map(|(x, y)| pt(*x, *y)).collect(),
+                Stroke::new((1.7 * scale).max(1.), Color32::from_rgb(231, 104, 121)),
+            ));
+        }
+        Emoji::Happy | Emoji::Sad => {
+            p.circle_stroke(center, 7.5 * scale, s);
+            p.circle_filled(pt(-2.7, -2.1), 1.0 * scale, outline);
+            p.circle_filled(pt(2.7, -2.1), 1.0 * scale, outline);
+            let y = if kind == Emoji::Happy { 1. } else { -1. };
+            p.add(egui::Shape::line(
+                vec![
+                    pt(-3.5, 2.),
+                    pt(-1.6, 2. + 2. * y),
+                    pt(1.6, 2. + 2. * y),
+                    pt(3.5, 2.),
+                ],
+                s,
+            ));
+        }
+    }
+}
+pub(super) fn emoji_button(ui: &mut egui::Ui, token: &str) -> bool {
+    let (r, response) = ui.allocate_exact_size(Vec2::new(27., 27.), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(r, 4., ui.visuals().widgets.hovered.bg_fill);
+    }
+    if let Some(kind) = token.chars().next().and_then(emoji) {
+        paint_emoji(ui.painter(), r.shrink(4.), kind);
+    }
+    response
+        .on_hover_text(match token.chars().next().and_then(emoji) {
+            Some(Emoji::Up) => "Thumbs up",
+            Some(Emoji::Down) => "Thumbs down",
+            Some(Emoji::Heart) => "Heart",
+            Some(Emoji::Happy) => "Happy",
+            _ => "Sad",
+        })
+        .clicked()
+}
+
+fn bubble_text(
+    ui: &egui::Ui,
+    t: &str,
+    max: f32,
+) -> (std::sync::Arc<egui::Galley>, BTreeMap<usize, Emoji>) {
+    let mut icons = BTreeMap::new();
+    let mut visible = String::new();
+    let mut i = 0;
+    let mut after = false;
+    for ch in t.chars() {
+        if ch == '\u{fe0f}' && after {
+            after = false;
+            continue;
+        }
+        if let Some(e) = emoji(ch) {
+            icons.insert(i, e);
+            visible.push('\u{2003}');
+            after = true;
+        } else {
+            visible.push(ch);
+            after = false;
+        }
+        i += 1;
+    }
+    (
+        ui.painter()
+            .layout(visible, FontId::proportional(13.), color(ui), max),
+        icons,
+    )
+}
+fn draw_bubble_text(
+    p: &egui::Painter,
+    pos: Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    icons: &BTreeMap<usize, Emoji>,
+    c: Color32,
+) {
+    let mut i = 0;
+    for row in &galley.rows {
+        for glyph in &row.glyphs {
+            if let Some(e) = icons.get(&i) {
+                let center = pos
+                    + row.pos.to_vec2()
+                    + Vec2::new(glyph.pos.x + glyph.advance_width / 2., row.size.y / 2.);
+                paint_emoji(p, Rect::from_center_size(center, Vec2::splat(13.)), *e);
+            }
+            i += 1;
+        }
+        if row.ends_with_newline {
+            i += 1;
+        }
+    }
+    p.galley(pos, galley, c);
+}
+pub(super) fn draw_text(
+    ui: &mut egui::Ui,
+    m: &Message,
+    t: &str,
+    to: Option<&str>,
+    history: &[Message],
+    highlight: bool,
+) -> MessageAction {
+    let outgoing = m.direction == Direction::Outgoing;
+    let maximum = (ui.available_width() - 23.).clamp(45., 355.);
+    let (galley, icons) = bubble_text(
+        ui,
+        t,
+        (maximum - 2. * PAD - if outgoing { 15. } else { 0. }).max(20.),
+    );
+    let quote_height = if to.is_some() { 20. } else { 0. };
+    let quote_width = if let Some(id) = to {
+        ui.painter()
+            .layout_no_wrap(
+                format!("Reply · {}", quote(history, id)),
+                FontId::proportional(10.),
+                weak(ui),
+            )
+            .size()
+            .x
+            + 13.
+    } else {
+        0.
+    };
+    let width = (galley.size().x + PAD * 2. + if outgoing { 15. } else { 0. })
+        .max(quote_width + PAD * 2.)
+        .min(maximum)
+        .max(34.);
+    let height = galley.size().y + PAD * 2. + quote_height;
+    let (r, b) = row(ui, width, height, outgoing);
+    let mut action = MessageAction {
+        rect: Some(r),
+        ..Default::default()
+    };
+    if !ui.is_rect_visible(r) {
+        return action;
+    }
+    let p = ui.painter().with_clip_rect(r);
+    let fill = if outgoing {
+        ui.visuals().selection.bg_fill.gamma_multiply(0.65)
+    } else {
+        ui.visuals().widgets.noninteractive.bg_fill
+    };
+    let edge = if highlight {
+        Stroke::new(1.7_f32, ui.visuals().selection.stroke.color)
+    } else {
+        stroke(ui)
+    };
+    p.rect(b, CornerRadius::same(6), fill, edge, StrokeKind::Inside);
+    let mut pos = b.min + Vec2::splat(PAD);
+    if let Some(id) = to {
+        let q = Rect::from_min_size(pos, Vec2::new(b.width() - 2. * PAD, 17.));
+        p.rect_filled(q, 3., ui.visuals().extreme_bg_color.gamma_multiply(0.6));
+        p.rect_filled(
+            Rect::from_min_size(q.min, Vec2::new(2., q.height())),
+            1.,
+            ui.visuals().selection.stroke.color,
+        );
+        text(
+            &p,
+            q.shrink2(Vec2::new(5., 0.)),
+            Align2::LEFT_CENTER,
+            &format!("Reply · {}", quote(history, id)),
+            10.,
+            weak(ui),
+        );
+        let readable = history.iter().any(|target| target.id == id);
+        let response = ui
+            .interact(
+                q,
+                ui.id().with(("quote", &m.id)),
+                if readable {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            )
+            .on_hover_text(if readable {
+                "Jump to message"
+            } else {
+                "Original message unavailable"
+            });
+        if response.clicked() {
+            action.jump = Some(id.to_owned());
+        }
+        pos.y += quote_height;
+    }
+    draw_bubble_text(&p, pos, galley, &icons, color(ui));
+    if outgoing {
+        delivery(
+            ui,
+            Rect::from_min_size(b.right_bottom() - Vec2::new(17., 17.), Vec2::splat(13.)),
+            m.delivered,
+            &m.id,
+        );
+    }
+    action.reply = reply_arrow(ui, r, b, outgoing, &m.id);
+    action
+}
+fn number_short(s: &str) -> String {
+    if let Ok(v) = s.parse::<f64>() {
+        if v.abs() >= 10000. {
+            return format!("{:.1}k", v / 1000.);
+        }
+    }
+    s.to_owned()
+}
+fn stats(card: &ShareCard) -> Vec<String> {
+    card.stats
+        .iter()
+        .map(|(key, value)| match key.to_ascii_lowercase().as_str() {
+            "k/d/a" | "kda" | "time" | "duration" => value.clone(),
+            "chapter" => format!("Ch{value}"),
+            "level" => format!("Lv{value}"),
+            "damage" => format!("{} dmg", number_short(value)),
+            "gpm" => format!("{value} GPM"),
+            "xpm" => format!("{value} XPM"),
+            _ => format!("{key} {value}"),
+        })
+        .collect()
+}
+fn paint_cell(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    r: Rect,
+    cache: &mut BTreeMap<String, TextureHandle>,
+    cell: Option<&ShareCell>,
+    id: &str,
+    index: usize,
+) {
+    p.rect(
+        r,
+        3.,
+        ui.visuals().extreme_bg_color,
+        stroke(ui),
+        StrokeKind::Inside,
+    );
+    let hint = if let Some(cell) = cell {
+        if let Some(tex) = slot_texture(ui, cache, cell) {
+            image(p, r.shrink(1.), tex);
+        } else {
+            text(
+                p,
+                r.shrink(2.),
+                Align2::CENTER_CENTER,
+                &compact(&cell.value, 4),
+                9.,
+                weak(ui),
+            );
+        }
+        cell.tooltip.as_deref().unwrap_or(&cell.value)
+    } else {
+        "Empty or unobserved slot"
+    };
+    ui.interact(r, ui.id().with(("cell", id, index)), Sense::hover())
+        .on_hover_text(hint);
+}
+pub(super) fn card_height(has_series: bool, has_strip: bool) -> f32 {
+    5. + 29. + 32. + if has_strip { 27. } else { 0. } + if has_series { PLOT_H } else { 0. } + 4.
+}
+pub(super) fn draw_card(
+    ui: &mut egui::Ui,
+    m: &Message,
+    card: &ShareCard,
+    installed: &[Installed],
+    cache: &mut BTreeMap<String, TextureHandle>,
+    selected: &mut u32,
+    downloading: bool,
+    highlight: bool,
+) -> MessageAction {
+    let outgoing = m.direction == Direction::Outgoing;
+    let width = (ui.available_width() - 23.).clamp(55., CARD_MAX);
+    let dota = card.plugin_id == "dota2";
+    let strip = dota
+        || card
+            .cells
+            .iter()
+            .any(|c| !c.label.eq_ignore_ascii_case("hero"));
+    let height = card_height(!card.series.is_empty(), strip);
+    let (row, b) = row(ui, width, height, outgoing);
+    let mut action = MessageAction {
+        rect: Some(row),
+        ..Default::default()
+    };
+    if !ui.is_rect_visible(row) {
+        return action;
+    }
+    let p = ui.painter().with_clip_rect(row);
+    let a = accent(card, ui);
+    let fill = if outgoing {
+        ui.visuals().selection.bg_fill.gamma_multiply(0.45)
+    } else {
+        ui.visuals().widgets.noninteractive.bg_fill
+    };
+    let edge = if highlight {
+        Stroke::new(1.7_f32, a)
+    } else {
+        stroke(ui)
+    };
+    p.rect(b, CornerRadius::same(5), fill, edge, StrokeKind::Inside);
+    let left = b.left() + PAD;
+    let right = b.right() - PAD;
+    let top = b.top() + 5.;
+    let logo = crate::game_icon(
+        ui.ctx(),
+        &card.plugin_id,
+        installed.iter().find(|x| x.manifest.id == card.plugin_id),
+    );
+    image(
+        &p,
+        Rect::from_min_size(Pos2::new(left, top + 2.), Vec2::splat(21.)),
+        logo.id(),
+    );
+    let button = Rect::from_min_size(Pos2::new(right - 77., top + 1.), Vec2::new(77., 23.));
+    let name = installed
+        .iter()
+        .find(|p| p.manifest.id == card.plugin_id)
+        .map(|p| p.manifest.name.as_str())
+        .unwrap_or_else(|| game_name(&card.plugin_id));
+    let size = if card.size_bytes < 1024 {
+        format!("{} B", card.size_bytes)
+    } else if card.size_bytes < 1048576 {
+        format!("{:.1} KB", card.size_bytes as f64 / 1024.)
+    } else {
+        format!("{:.1} MB", card.size_bytes as f64 / 1048576.)
+    };
+    let name_area = Rect::from_min_max(
+        Pos2::new(left + 26., top),
+        Pos2::new(button.left() - 4., top + 14.),
+    );
+    text(&p, name_area, Align2::LEFT_CENTER, name, 13., color(ui));
+    text(
+        &p,
+        Rect::from_min_max(
+            Pos2::new(left + 26., top + 13.),
+            Pos2::new(button.left() - 4., top + 25.),
+        ),
+        Align2::LEFT_CENTER,
+        &size,
+        10.,
+        weak(ui),
+    );
+    let enabled = !outgoing && compatible(installed, card) && !downloading;
+    let response = ui.interact(
+        button,
+        ui.id().with(("view", &card.recording_ref)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hint = if outgoing {
+        "Shared from this device"
+    } else if downloading {
+        "Downloading"
+    } else if enabled {
+        "Open game"
+    } else {
+        "Install the game plugin to view"
+    };
+    let tint = if enabled { a } else { weak(ui) };
+    p.rect(
+        button,
+        4.,
+        tint.gamma_multiply(if response.hovered() && enabled {
+            0.40
+        } else {
+            0.20
+        }),
+        Stroke::new(1.0_f32, tint.gamma_multiply(0.7)),
+        StrokeKind::Inside,
+    );
+    text(
+        &p,
+        button.shrink(2.),
+        Align2::CENTER_CENTER,
+        "View game ›",
+        11.,
+        if enabled { color(ui) } else { weak(ui) },
+    );
+    action.view = response.on_hover_text(hint).clicked() && enabled;
+    let hero_y = top + 29.;
+    let hero = card
+        .cells
+        .iter()
+        .find(|c| c.label.eq_ignore_ascii_case("hero"));
+    let hero_rect = Rect::from_min_size(Pos2::new(left, hero_y), Vec2::new(30., 27.));
+    if let Some(hero) = hero {
+        paint_cell(
+            ui,
+            &p,
+            hero_rect,
+            cache,
+            Some(hero),
+            &card.recording_ref,
+            90,
+        );
+    }
+    let hero_name = hero.map(|c| c.value.as_str()).unwrap_or(&card.title);
+    let hero_left = if hero.is_some() { left + 34. } else { left };
+    let mut metrics = stats(card);
+    let all = metrics.join(" · ");
+    let available = (right - hero_left).max(0.);
+    let metric_width = (available * 0.56).max(68.).min(available);
+    let split = right - metric_width;
+    let hero_end = (split - 4.).max(hero_left);
+    text(
+        &p,
+        Rect::from_min_max(
+            Pos2::new(hero_left, hero_y),
+            Pos2::new(hero_end, hero_y + 15.),
+        ),
+        Align2::LEFT_CENTER,
+        hero_name,
+        13.,
+        color(ui),
+    );
+    let suffix = card
+        .title
+        .strip_prefix(hero_name)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '·' || c == '-' || c == '—'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    text(
+        &p,
+        Rect::from_min_max(
+            Pos2::new(hero_left, hero_y + 15.),
+            Pos2::new(hero_end, hero_y + 28.),
+        ),
+        Align2::LEFT_CENTER,
+        suffix,
+        10.,
+        weak(ui),
+    );
+    let metric_font = FontId::proportional(11.);
+    if p.layout_no_wrap(all.clone(), metric_font, weak(ui))
+        .size()
+        .x
+        <= metric_width
+    {
+        text(
+            &p,
+            Rect::from_min_max(Pos2::new(split, hero_y), Pos2::new(right, hero_y + 27.)),
+            Align2::RIGHT_CENTER,
+            &all,
+            11.,
+            color(ui),
+        );
+    } else {
+        let rest = metrics.split_off(metrics.len().div_ceil(2));
+        text(
+            &p,
+            Rect::from_min_max(Pos2::new(split, hero_y), Pos2::new(right, hero_y + 14.)),
+            Align2::RIGHT_CENTER,
+            &metrics.join(" · "),
+            10.5,
+            color(ui),
+        );
+        text(
+            &p,
+            Rect::from_min_max(
+                Pos2::new(split, hero_y + 14.),
+                Pos2::new(right, hero_y + 28.),
+            ),
+            Align2::RIGHT_CENTER,
+            &rest.join(" · "),
+            10.5,
+            weak(ui),
+        );
+    }
+    ui.interact(
+        Rect::from_min_max(Pos2::new(hero_left, hero_y), Pos2::new(right, hero_y + 28.)),
+        ui.id().with(("summary", &card.recording_ref)),
+        Sense::hover(),
+    )
+    .on_hover_text(format!(
+        "{}\n{}",
+        card.title,
+        card.stats
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ));
+    let mut y = hero_y + 32.;
+    if strip {
+        let others: Vec<_> = card
+            .cells
+            .iter()
+            .filter(|c| !c.label.eq_ignore_ascii_case("hero"))
+            .collect();
+        let size = ((right - left - 5. * 3.) / 6.).min(25.).max(12.);
+        if dota {
+            let mut slots: [Option<&ShareCell>; 6] = [None; 6];
+            for cell in others {
+                let slot = cell
+                    .tooltip
+                    .as_deref()
+                    .and_then(|t| t.rsplit_once("Slot "))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .and_then(|v| v.checked_sub(1))
+                    .filter(|n| *n < 6);
+                if let Some(index) = slot {
+                    slots[index] = Some(cell);
+                } else if let Some(index) = slots.iter().position(|v| v.is_none()) {
+                    slots[index] = Some(cell);
+                }
+            }
+            for (i, cell) in slots.into_iter().enumerate() {
+                paint_cell(
+                    ui,
+                    &p,
+                    Rect::from_min_size(
+                        Pos2::new(left + i as f32 * (size + 3.), y),
+                        Vec2::splat(size),
+                    ),
+                    cache,
+                    cell,
+                    &card.recording_ref,
+                    i,
+                );
+            }
+        } else {
+            for (i, cell) in others.into_iter().take(6).enumerate() {
+                paint_cell(
+                    ui,
+                    &p,
+                    Rect::from_min_size(
+                        Pos2::new(left + i as f32 * (size + 3.), y),
+                        Vec2::splat(size),
+                    ),
+                    cache,
+                    Some(cell),
+                    &card.recording_ref,
+                    i,
+                );
+            }
+        }
+        y += 27.;
+    }
+    if !card.series.is_empty() {
+        plots(
+            ui,
+            &p,
+            card,
+            selected,
+            Rect::from_min_size(Pos2::new(left, y), Vec2::new(right - left, PLOT_H)),
+            a,
+        );
+    }
+    if outgoing {
+        delivery(
+            ui,
+            Rect::from_min_size(b.right_bottom() - Vec2::new(15., 15.), Vec2::splat(12.)),
+            m.delivered,
+            &m.id,
+        );
+    }
+    action.reply = reply_arrow(ui, row, b, outgoing, &m.id);
+    action
+}
+
+fn plots(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    card: &ShareCard,
+    selected: &mut u32,
+    area: Rect,
+    accent: Color32,
+) {
+    let series = &card.series;
+    let Some(start) = series
+        .iter()
+        .filter_map(|s| s.points.first().map(|x| x.0))
+        .min()
+    else {
+        return;
+    };
+    let end = series
+        .iter()
+        .filter_map(|s| s.points.last().map(|x| x.0))
+        .max()
+        .unwrap_or(start);
+    if end <= start {
+        return;
+    }
+    let width =
+        (area.width() - GAP * (series.len().saturating_sub(1) as f32)) / series.len() as f32;
+    let mut hover = None;
+    let mut rs = Vec::new();
+    for (i, _) in series.iter().enumerate() {
+        let r = Rect::from_min_size(
+            area.min + Vec2::new(i as f32 * (width + GAP), 0.),
+            Vec2::new(width, area.height()),
+        );
+        let resp = ui.interact(
+            r,
+            ui.id().with(("plot", &card.recording_ref, i)),
+            Sense::click_and_drag(),
+        );
+        if let Some(pos) = resp
+            .interact_pointer_pos()
+            .filter(|_| resp.hovered() || resp.dragged())
+        {
+            let time = start
+                + (((pos.x - r.left()) / r.width()).clamp(0., 1.) * (end - start) as f32).round()
+                    as u32;
+            hover = Some(time);
+            if resp.clicked() || resp.dragged() {
+                *selected = time;
+            }
+        }
+        rs.push((r, resp));
+    }
+    let time = hover.unwrap_or(*selected);
+    for (i, (s, (r, resp))) in series.iter().zip(rs).enumerate() {
+        p.rect(
+            r,
+            4.,
+            ui.visuals().extreme_bg_color,
+            Stroke::new(
+                1.0_f32,
+                ui.visuals()
+                    .widgets
+                    .inactive
+                    .bg_stroke
+                    .color
+                    .gamma_multiply(1.35),
+            ),
+            StrokeKind::Inside,
+        );
+        let plot = Rect::from_min_max(r.min + Vec2::new(3., 14.), r.max - Vec2::new(3., 3.));
+        let lo = s.points.iter().map(|p| p.1).min().unwrap_or(0) as f64;
+        let hi = s.points.iter().map(|p| p.1).max().unwrap_or(0) as f64;
+        let x = |t: u32| {
+            plot.left()
+                + plot.width()
+                    * ((t.saturating_sub(start) as f64 / (end - start) as f64) as f32).clamp(0., 1.)
+        };
+        let y = |v: i32| {
+            plot.bottom()
+                - plot.height() * (((v as f64 - lo) / (hi - lo).max(1.)) as f32).clamp(0., 1.)
+        };
+        let pts = s
+            .points
+            .iter()
+            .map(|&(t, v)| Pos2::new(x(t), y(v)))
+            .collect::<Vec<_>>();
+        let tint = if i == 1 && card.plugin_id == "dota2" {
+            Color32::from_rgb(105, 174, 225)
+        } else {
+            accent
+        };
+        if pts.len() > 1 {
+            p.add(egui::Shape::line(pts, Stroke::new(1.3_f32, tint)));
+        }
+        p.line_segment(
+            [
+                Pos2::new(x(time), plot.top()),
+                Pos2::new(x(time), plot.bottom()),
+            ],
+            Stroke::new(
+                0.9_f32,
+                ui.visuals().strong_text_color().gamma_multiply(0.7),
+            ),
+        );
+        let sample = nearest(s, time);
+        let label = sample
+            .map(|(_, v)| format!("{} {}", s.label, number_short(&v.to_string())))
+            .unwrap_or_else(|| format!("{} —", s.label));
+        let head = Rect::from_min_max(
+            r.min + Vec2::new(4., 1.),
+            Pos2::new(r.right() - 4., r.top() + 14.),
+        );
+        text(p, head, Align2::RIGHT_CENTER, &label, 10., tint);
+        if i == 0 {
+            text(
+                p,
+                Rect::from_min_max(head.min, Pos2::new(head.left() + 35., head.bottom())),
+                Align2::LEFT_CENTER,
+                &format_clock(time),
+                9.,
+                weak(ui),
+            );
+        }
+        if let Some((_, v)) = sample {
+            resp.on_hover_text(format!(
+                "{} · {} {} {}",
+                format_clock(time),
+                s.label,
+                v,
+                s.unit
+            ));
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn card_height_never_depends_on_available_window_height() {
+        assert!(card_height(true, true) <= 142.);
+        assert!(card_height(false, false) < 80.);
+    }
+    #[test]
+    fn quote_shortens_and_emojis_are_fixed() {
+        assert_eq!(compact("a".repeat(34).as_str(), 30).chars().count(), 31);
+        for &s in buddy_net::chat::MAX_EMOJI {
+            assert!(s.chars().next().and_then(emoji).is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
+    let card = ShareCard {
+        plugin_id: "dota2".into(),
+        format: "dota-match-v1".into(),
+        title: "Sniper · Win".into(),
+        stats: vec![
+            ("K/D/A".into(), "9/2/5".into()),
+            ("GPM".into(), "602".into()),
+            ("Time".into(), "28:00".into()),
+        ],
+        recording_ref: "test-card".into(),
+        size_bytes: 2048,
+        blake3: "0".repeat(64),
+        cells: vec![],
+        accent: Some([239, 197, 105]),
+        series: vec![
+            buddy_net::chat::ShareSeries {
+                label: "GPM".into(),
+                unit: "gold/min".into(),
+                points: vec![(0, 100), (30000, 200)],
+            },
+            buddy_net::chat::ShareSeries {
+                label: "XPM".into(),
+                unit: "xp/min".into(),
+                points: vec![(0, 200), (30000, 400)],
+            },
+        ],
+    };
+    let msg:Message=serde_json::from_value(serde_json::json!({"id":"a".repeat(32),"peer":"b","direction":"Incoming","created":1,"payload":{"Share":card.clone()},"delivered":true})).unwrap();
+    for size in [[280., 240.], [1000., 850.]] {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0], size[1]))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let mut at = 30000;
+                        let mut icons = BTreeMap::new();
+                        let before = ui.cursor().min.y;
+                        let action =
+                            draw_card(ui, &msg, &card, &[], &mut icons, &mut at, false, false);
+                        let allocated = action.rect.unwrap();
+                        assert!((allocated.height() - (card_height(true, true) + 2.)).abs() < 0.1);
+                        assert!(
+                            ui.cursor().min.y - before < 150.,
+                            "card unexpectedly expanded with viewport"
+                        );
+                    });
+                });
+            },
+        );
+    }
+}

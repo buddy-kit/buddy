@@ -26,6 +26,9 @@ fn availability() -> Result<()> {
 }
 fn apply(root: &Path, next: Mode) -> Result<()> {
     let old = read(root);
+    if let Some(previous) = old.filter(|m| *m != Mode::Disabled) {
+        atomic_json(&root.join("network-last-active-v1.json"), &previous)?;
+    }
     if next == Mode::Standalone {
         availability()?;
     }
@@ -124,6 +127,7 @@ pub struct Settings {
     pub open: bool,
     unavailable: Option<String>,
     warning: String,
+    device_name: Option<String>,
     embedded: Option<host::Embedded>,
     check: Instant,
     running: bool,
@@ -140,6 +144,7 @@ impl Settings {
             open: current.is_none(),
             unavailable,
             warning: String::new(),
+            device_name: None,
             embedded: None,
             check: Instant::now(),
             running: false,
@@ -148,6 +153,30 @@ impl Settings {
     }
     pub fn mode(&self) -> Mode {
         self.current.unwrap_or(Mode::Disabled)
+    }
+    pub fn set_social_offline(&mut self, root: &Path, offline: bool) -> Result<()> {
+        let next = if offline {
+            Mode::Disabled
+        } else if self.mode() != Mode::Disabled {
+            self.mode()
+        } else {
+            let previous = std::fs::read(root.join("network-last-active-v1.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Mode>(&b).ok())
+                .filter(|m| *m != Mode::Disabled);
+            let mode =
+                previous.unwrap_or_else(|| recommended(cfg!(windows), self.unavailable.is_none()));
+            if mode == Mode::Standalone && availability().is_err() {
+                Mode::Embedded
+            } else {
+                mode
+            }
+        };
+        if next != self.mode() {
+            apply(root, next)?;
+            self.refresh(root);
+        }
+        Ok(())
     }
     pub fn needs_attention(&self) -> bool {
         self.mode() != Mode::Disabled
@@ -214,6 +243,24 @@ impl Settings {
                             .color(ACCENT),
                         );
                         ui.label("Choose when this device connects to your devices and friends.");
+                        ui.add_space(8.);
+                        let device = buddy_net::replica::DeviceStore::at(root.join("devices"));
+                        let name = self.device_name.get_or_insert_with(|| device.name());
+                        ui.horizontal(|ui| {
+                            ui.label("Device name");
+                            ui.add(
+                                egui::TextEdit::singleline(name)
+                                    .desired_width(170.)
+                                    .char_limit(64),
+                            );
+                            if ui.small_button("Save").clicked() {
+                                self.warning = device
+                                    .rename(name)
+                                    .err()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_default();
+                            }
+                        });
                         ui.add_space(8.);
                         for (mode, desc) in CHOICES.into_iter().zip([
                             "Start at sign-in and sync even after you close Buddy.",

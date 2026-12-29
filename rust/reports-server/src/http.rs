@@ -72,7 +72,7 @@ fn absent() -> Error {
 
 async fn status(State(s): State<Service>) -> Json<Value> {
     Json(
-        json!({"endpoint_id":s.endpoint_id,"format":dk2b_report_types::VERSION,"server_version":env!("CARGO_PKG_VERSION")}),
+        json!({"endpoint_id":s.endpoint_id,"format":dk2b_report_types::VERSION,"server_version":env!("CARGO_PKG_VERSION"),"profile_upload":2}),
     )
 }
 
@@ -145,8 +145,19 @@ async fn delete_reports(
     );
     Ok(Json(json!({"deleted":removed})))
 }
-async fn detail(State(s): State<Service>, Path(id): Path<String>) -> Result<Json<Report>, Error> {
-    Ok(Json(db::manifest(&s.db, &id).await?.ok_or_else(absent)?))
+#[derive(Serialize)]
+struct DetailReport {
+    #[serde(flatten)]
+    report: Report,
+    author_id: Option<String>,
+}
+async fn detail(
+    State(s): State<Service>,
+    Path(id): Path<String>,
+) -> Result<Json<DetailReport>, Error> {
+    let report = db::manifest(&s.db, &id).await?.ok_or_else(absent)?;
+    let author_id = db::author_id(&s.db, &id).await?;
+    Ok(Json(DetailReport { report, author_id }))
 }
 
 #[derive(Deserialize)]

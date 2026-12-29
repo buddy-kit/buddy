@@ -1,0 +1,807 @@
+//! Host-owned chat windows, plugin share drafts and on-demand recording views.
+#[path = "chat_cards.rs"]
+mod cards;
+use crate::{plugins::Installed, theme::Theme};
+use buddy_net::{
+    chat::{self, Direction, Message, Payload, ShareCard, ShareCell},
+    social::Controller,
+};
+use buddy_plugin_api::share::{Capability, Draft};
+use eframe::egui;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+pub fn capability(p: &Installed) -> Option<Capability> {
+    let path = p.dir.join("buddy-share.json");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 2048 {
+        return None;
+    }
+    let c: Capability = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (c.version == 1
+        && !c.format.is_empty()
+        && c.format.len() <= 64
+        && c.format
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(c)
+}
+pub fn staging(root: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "Invalid game ID"
+    );
+    let base = root.join("share-staging");
+    let dir = base.join(id);
+    for p in [&base, &dir] {
+        anyhow::ensure!(!p.is_symlink(), "Linked share directory");
+        std::fs::create_dir_all(p)?;
+        anyhow::ensure!(!p.is_symlink(), "Linked share directory");
+    }
+    let path = dir.canonicalize()?;
+    anyhow::ensure!(
+        path.starts_with(root.canonicalize()?),
+        "Share staging outside profile"
+    );
+    Ok(path)
+}
+pub struct OpenShared {
+    pub card: ShareCard,
+    pub path: PathBuf,
+    pub at_ms: Option<u32>,
+}
+struct Offer {
+    plugin: String,
+    draft: Draft,
+    dir: PathBuf,
+    marker: PathBuf,
+}
+type StageResult = (String, PathBuf, anyhow::Result<ShareCard>);
+pub struct ChatUi {
+    peer: Option<(String, String)>,
+    text: String,
+    history: Vec<Message>,
+    next_history: Instant,
+    offers_seen: BTreeSet<PathBuf>,
+    next_offers: Instant,
+    offer: Option<Offer>,
+    target: Option<String>,
+    staged: Option<mpsc::Receiver<StageResult>>,
+    status: String,
+    downloading: bool,
+    at: BTreeMap<String, u32>,
+    download_at: Option<u32>,
+    icons: BTreeMap<String, egui::TextureHandle>,
+    read_path: Option<PathBuf>,
+    read_local: BTreeMap<String, BTreeSet<String>>,
+    known_local: BTreeMap<String, BTreeSet<String>>,
+    unread: BTreeMap<String, usize>,
+    new_notices: Vec<(String, usize)>,
+    scan_cursor: usize,
+    next_unread: Instant,
+    focused: bool,
+    reply_target: Option<String>,
+    reply_focus: bool,
+    jump_target: Option<String>,
+    highlighted: Option<(String, Instant)>,
+}
+impl Default for ChatUi {
+    fn default() -> Self {
+        Self {
+            peer: None,
+            text: String::new(),
+            history: vec![],
+            next_history: Instant::now(),
+            offers_seen: BTreeSet::new(),
+            next_offers: Instant::now(),
+            offer: None,
+            target: None,
+            staged: None,
+            status: String::new(),
+            downloading: false,
+            at: BTreeMap::new(),
+            download_at: None,
+            icons: BTreeMap::new(),
+            read_path: None,
+            read_local: BTreeMap::new(),
+            known_local: BTreeMap::new(),
+            unread: BTreeMap::new(),
+            new_notices: Vec::new(),
+            scan_cursor: 0,
+            next_unread: Instant::now(),
+            focused: false,
+            reply_target: None,
+            reply_focus: false,
+            jump_target: None,
+            highlighted: None,
+        }
+    }
+}
+impl ChatUi {
+    pub fn open(&mut self, id: String, name: String) {
+        if self.peer.as_ref().map(|p| &p.0) != Some(&id) {
+            self.history.clear();
+            self.text.clear();
+            self.reply_target = None;
+            self.jump_target = None;
+            self.highlighted = None;
+            self.next_history = Instant::now();
+        }
+        self.peer = Some((id, name));
+    }
+    pub fn unread_count(&self) -> usize {
+        self.unread.values().copied().sum()
+    }
+    pub fn unread_for(&self, peer: &str) -> usize {
+        self.unread.get(peer).copied().unwrap_or_default()
+    }
+    pub fn take_notices(&mut self) -> Vec<(String, usize)> {
+        std::mem::take(&mut self.new_notices)
+    }
+    pub fn focused(&self) -> bool {
+        self.focused && self.peer.is_some()
+    }
+    pub fn poll_unread(&mut self, root: &Path, c: &Controller) {
+        if self.read_path.is_none() {
+            let path = root.join("chat-read-local-v1.json");
+            if let Ok(meta) = path.symlink_metadata() {
+                if meta.is_file() && meta.len() <= 4 * 1024 * 1024 {
+                    self.read_local = std::fs::read(&path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or_default();
+                }
+            }
+            self.read_path = Some(path);
+        }
+        if Instant::now() < self.next_unread {
+            return;
+        }
+        self.next_unread = Instant::now() + Duration::from_millis(650);
+        let friends = c.snapshot().friends;
+        self.unread.retain(|id, _| friends.contains_key(id));
+        self.known_local.retain(|id, _| friends.contains_key(id));
+        let peers: Vec<_> = friends.iter().collect();
+        if peers.is_empty() {
+            return;
+        }
+        let count = peers.len().min(12);
+        for i in 0..count {
+            let (id, friend) = peers[(self.scan_cursor + i) % peers.len()];
+            let Ok(history) = c.chat_history(id) else {
+                continue;
+            };
+            let incoming: BTreeSet<_> = history
+                .iter()
+                .filter(|m| m.direction == Direction::Incoming)
+                .map(|m| m.id.clone())
+                .collect();
+            let reading = self.focused() && self.peer.as_ref().is_some_and(|p| &p.0 == id);
+            let read = self.read_local.entry(id.clone()).or_default();
+            read.retain(|v| incoming.contains(v));
+            if let Some(previous) = self.known_local.get(id) {
+                let fresh = incoming
+                    .difference(previous)
+                    .filter(|v| !read.contains(*v))
+                    .count();
+                if fresh > 0 && !reading && self.new_notices.len() < 32 {
+                    self.new_notices.push((friend.name.clone(), fresh));
+                }
+            }
+            self.unread
+                .insert(id.clone(), incoming.difference(read).count());
+            self.known_local.insert(id.clone(), incoming);
+        }
+        self.scan_cursor = (self.scan_cursor + count) % peers.len();
+    }
+    fn mark_local_read(&mut self, peer: &str) {
+        let incoming: BTreeSet<_> = self
+            .history
+            .iter()
+            .filter(|m| m.direction == Direction::Incoming)
+            .map(|m| m.id.clone())
+            .collect();
+        if self.read_local.get(peer) != Some(&incoming) {
+            self.read_local.insert(peer.to_owned(), incoming);
+            if let Some(path) = &self.read_path {
+                let _ = crate::atomic_json(path, &self.read_local);
+            }
+        }
+        self.unread.insert(peer.to_owned(), 0);
+    }
+    fn scan(&mut self, root: &Path, installed: &[Installed]) {
+        if self.offer.is_some() || self.staged.is_some() || Instant::now() < self.next_offers {
+            return;
+        }
+        self.next_offers = Instant::now() + Duration::from_secs(1);
+        for plugin in installed {
+            let Some(cap) = capability(plugin) else {
+                continue;
+            };
+            let Ok(dir) = staging(root, &plugin.manifest.id) else {
+                continue;
+            };
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for item in files.flatten() {
+                let path = item.path();
+                if !path
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.ends_with(".offer.json"))
+                    || self.offers_seen.contains(&path)
+                {
+                    continue;
+                }
+                let Ok(meta) = item.metadata() else { continue };
+                if !meta.is_file() || path.is_symlink() || meta.len() > 64 * 1024 {
+                    continue;
+                }
+                let Some(draft) = std::fs::read(&path)
+                    .ok()
+                    .and_then(|v| serde_json::from_slice::<Draft>(&v).ok())
+                else {
+                    continue;
+                };
+                let Ok(source) = draft.path.canonicalize() else {
+                    continue;
+                };
+                if !source.starts_with(&dir)
+                    || draft.format != cap.format
+                    || draft.path.is_symlink()
+                {
+                    continue;
+                }
+                self.offers_seen.insert(path.clone());
+                self.offer = Some(Offer {
+                    plugin: plugin.manifest.id.clone(),
+                    draft,
+                    dir: dir.clone(),
+                    marker: path,
+                });
+                self.target = None;
+                return;
+            }
+        }
+    }
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        controller: Option<&Controller>,
+        theme: &Theme,
+        installed: &[Installed],
+    ) -> Option<OpenShared> {
+        self.focused = false;
+        self.scan(root, installed);
+        let Some(c) = controller else { return None };
+        if let Some(rx) = &self.staged {
+            if let Ok((peer, marker, result)) = rx.try_recv() {
+                self.staged = None;
+                match result {
+                    Ok(card) => {
+                        match c.send_chat(peer.clone(), Payload::Share(card)) {
+                            Ok(()) => {
+                                // Only the local marker is consumed; export and immutable
+                                // staged copy remain available for the chosen recipient.
+                                let _ = std::fs::rename(&marker, marker.with_extension("sent"));
+                                let name = c
+                                    .snapshot()
+                                    .friends
+                                    .get(&peer)
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_default();
+                                self.open(peer, name);
+                                self.status = "Queued".into();
+                            }
+                            Err(e) => self.status = e.to_string(),
+                        }
+                    }
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
+        }
+        if let Some(result) = c.take_downloaded_share() {
+            self.downloading = false;
+            match result {
+                Ok((card, path)) => {
+                    if compatible(installed, &card) {
+                        self.status.clear();
+                        return Some(OpenShared {
+                            card,
+                            path,
+                            at_ms: self.download_at.take(),
+                        });
+                    }
+                    self.status = "Install the matching plugin to view this recording.".into();
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        self.offer_dialog(ctx, root, c, theme);
+        let Some((peer, name)) = self.peer.clone() else {
+            return None;
+        };
+        if !c.snapshot().friends.contains_key(&peer) {
+            self.peer = None;
+            return None;
+        }
+        if Instant::now() >= self.next_history {
+            self.next_history = Instant::now() + Duration::from_millis(300);
+            if let Ok(messages) = c.chat_history(&peer) {
+                self.history = messages;
+            }
+        }
+        let title = format!("{name} · Buddy");
+        let mut open = true;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(("buddy-chat", &peer)),
+            egui::ViewportBuilder::default()
+                .with_title(&title)
+                .with_inner_size([318., 340.])
+                .with_min_inner_size([285., 245.]),
+            |ctx, class| {
+                self.focused = ctx.input(|i| i.focused);
+                if self.focused {
+                    self.mark_local_read(&peer);
+                }
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new(&title)
+                        .open(&mut open)
+                        .default_size([310., 320.])
+                        .show(ctx, |ui| {
+                            self.contents(ui, c, &peer, &name, theme, installed)
+                        });
+                } else {
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        open = false;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(theme.social_frame(&ctx.style()))
+                        .show(ctx, |ui| {
+                            self.contents(ui, c, &peer, &name, theme, installed)
+                        });
+                }
+                ctx.request_repaint_after(Duration::from_millis(300));
+            },
+        );
+        if !open {
+            self.peer = None;
+        }
+        None
+    }
+    fn offer_dialog(&mut self, ctx: &egui::Context, root: &Path, c: &Controller, theme: &Theme) {
+        if let Some(offer) = &self.offer {
+            let s = c.snapshot();
+            let mut send = false;
+            let mut cancel = false;
+            egui::Window::new("Share recording")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .show(ctx, |ui| {
+                    theme.apply_social(ui);
+                    ui.strong(&offer.draft.title);
+                    ui.weak(&offer.plugin);
+                    for (label, value) in &offer.draft.stats {
+                        ui.label(format!("{label}: {value}"));
+                    }
+                    let selected = self
+                        .target
+                        .as_ref()
+                        .and_then(|id| s.friends.get(id))
+                        .map(|f| f.name.as_str())
+                        .unwrap_or("Choose friend");
+                    egui::ComboBox::from_id_salt("share-target")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (id, f) in &s.friends {
+                                ui.selectable_value(&mut self.target, Some(id.clone()), &f.name);
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        send = ui
+                            .add_enabled(
+                                self.target.is_some() && s.authoritative,
+                                egui::Button::new("Send"),
+                            )
+                            .clicked();
+                        cancel = ui.small_button("Cancel").clicked();
+                    });
+                });
+            if cancel {
+                if let Some(o) = self.offer.take() {
+                    let _ = std::fs::rename(&o.marker, o.marker.with_extension("dismissed"));
+                }
+            } else if send {
+                if let (Some(o), Some(peer)) = (self.offer.take(), self.target.take()) {
+                    let root = root.join("social/chat");
+                    let (tx, rx) = mpsc::channel();
+                    self.staged = Some(rx);
+                    std::thread::spawn(move || {
+                        let cells = o
+                            .draft
+                            .cells
+                            .into_iter()
+                            .map(|cell| ShareCell {
+                                label: cell.label,
+                                value: cell.value,
+                                tooltip: (!cell.tooltip.is_empty()).then_some(cell.tooltip),
+                                icon_key: None,
+                                icon_png_hex: cell.icon_png.map(|bytes| {
+                                    bytes.iter().map(|b| format!("{b:02x}")).collect()
+                                }),
+                            })
+                            .collect();
+                        let result = chat::Store::at(root).stage_share(
+                            &o.dir,
+                            &o.draft.path,
+                            o.plugin,
+                            o.draft.format,
+                            o.draft.title,
+                            o.draft.stats,
+                            cells,
+                            o.draft.accent,
+                            o.draft
+                                .series
+                                .into_iter()
+                                .map(|s| chat::ShareSeries {
+                                    label: s.label,
+                                    unit: s.unit,
+                                    points: s.points,
+                                })
+                                .collect(),
+                        );
+                        let _ = tx.send((peer, o.marker, result));
+                    });
+                }
+            }
+        }
+    }
+    fn contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &Controller,
+        peer: &str,
+        name: &str,
+        theme: &Theme,
+        installed: &[Installed],
+    ) {
+        theme.apply_social(ui);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.horizontal(|ui| {
+            let online = c.snapshot().online.contains(peer);
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
+            ui.painter().circle_filled(
+                r.center(),
+                3.,
+                if online {
+                    egui::Color32::from_rgb(74, 180, 118)
+                } else {
+                    ui.visuals().weak_text_color()
+                },
+            );
+            ui.label(egui::RichText::new(name).strong().size(15.));
+        });
+        ui.separator();
+        let height =
+            (ui.available_height() - 48. - if self.reply_target.is_some() { 22. } else { 0. })
+                .max(60.);
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(self.jump_target.is_none())
+            .auto_shrink([false, false])
+            .max_height(height)
+            .show(ui, |ui| {
+                if self.history.is_empty() {
+                    ui.weak("No messages");
+                }
+                for m in &self.history {
+                    let highlight = self
+                        .highlighted
+                        .as_ref()
+                        .is_some_and(|(id, until)| id == &m.id && Instant::now() < *until);
+                    let action = ui
+                        .push_id(&m.id, |ui| match &m.payload {
+                            Payload::Text(t) => {
+                                cards::draw_text(ui, m, t, None, &self.history, highlight)
+                            }
+                            Payload::Reply { to, text } => {
+                                cards::draw_text(ui, m, text, Some(to), &self.history, highlight)
+                            }
+                            Payload::Share(card) => {
+                                let end = card
+                                    .series
+                                    .iter()
+                                    .filter_map(|s| s.points.last().map(|p| p.0))
+                                    .max()
+                                    .unwrap_or_default();
+                                let selected =
+                                    self.at.entry(card.recording_ref.clone()).or_insert(end);
+                                cards::draw_card(
+                                    ui,
+                                    m,
+                                    card,
+                                    installed,
+                                    &mut self.icons,
+                                    selected,
+                                    self.downloading,
+                                    highlight,
+                                )
+                            }
+                        })
+                        .inner;
+                    if self.jump_target.as_ref() == Some(&m.id) {
+                        if let Some(rect) = action.rect {
+                            ui.scroll_to_rect_animation(
+                                rect,
+                                Some(egui::Align::Center),
+                                egui::style::ScrollAnimation::duration(0.13),
+                            );
+                            self.jump_target = None;
+                            self.highlighted =
+                                Some((m.id.clone(), Instant::now() + Duration::from_millis(650)));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if action.reply {
+                        self.reply_target = Some(m.id.clone());
+                        self.reply_focus = true;
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some(jump) = action.jump {
+                        self.jump_target = Some(jump);
+                        ui.ctx().request_repaint();
+                    }
+                    if action.view {
+                        if let Payload::Share(card) = &m.payload {
+                            match c.download_share(peer.to_owned(), card.clone()) {
+                                Ok(()) => {
+                                    self.downloading = true;
+                                    self.download_at = self.at.get(&card.recording_ref).copied();
+                                    self.status = "Downloading.".into();
+                                }
+                                Err(e) => self.status = e.to_string(),
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some(target) = self.reply_target.clone() {
+            ui.horizontal(|ui| {
+                let summary = cards::quote(&self.history, &target);
+                let label = egui::Label::new(
+                    egui::RichText::new(format!("Reply · {summary}"))
+                        .size(11.)
+                        .weak(),
+                )
+                .truncate()
+                .sense(egui::Sense::click());
+                if ui
+                    .add_sized([(ui.available_width() - 25.).max(40.), 18.], label)
+                    .on_hover_text("Jump to original")
+                    .clicked()
+                {
+                    self.jump_target = Some(target);
+                    ui.ctx().request_repaint();
+                }
+                if ui
+                    .add(egui::Button::new("×").frame(false))
+                    .on_hover_text("Cancel reply")
+                    .clicked()
+                {
+                    self.reply_target = None;
+                }
+            });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let emoji = chat_action_icon(ui, "emoji", true).on_hover_text("Emoji");
+            egui::Popup::menu(&emoji)
+                .frame(theme.social_frame(ui.style()))
+                .show(|ui| {
+                    ui.horizontal(|ui| {
+                        for &emoji in buddy_net::chat::MAX_EMOJI {
+                            if cards::emoji_button(ui, emoji) && self.text.chars().count() < 1000 {
+                                self.text.push_str(emoji);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            let text = egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.add_sized(
+                        [(ui.available_width() - 31.).max(85.), 34.],
+                        egui::TextEdit::multiline(&mut self.text)
+                            .frame(false)
+                            .desired_rows(2)
+                            .hint_text("Message")
+                            .char_limit(1000),
+                    )
+                })
+                .inner;
+            if std::mem::take(&mut self.reply_focus) {
+                text.request_focus();
+            }
+            let enter = text.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+            let can_send = !self.text.trim().is_empty();
+            if chat_action_icon(ui, "send", can_send)
+                .on_hover_text("Send message")
+                .clicked()
+                && can_send
+                || can_send && enter
+            {
+                let text_value = self.text.trim().to_owned();
+                let payload = if let Some(to) = self.reply_target.clone() {
+                    Payload::Reply {
+                        to,
+                        text: text_value,
+                    }
+                } else {
+                    Payload::Text(text_value)
+                };
+                match c.send_chat(peer.to_owned(), payload) {
+                    Ok(()) => {
+                        self.text.clear();
+                        self.reply_target = None;
+                        self.next_history = Instant::now();
+                        self.status.clear();
+                        text.request_focus();
+                    }
+                    Err(e) => self.status = e.to_string(),
+                }
+            }
+        });
+        if self.downloading {
+            ui.add(egui::Spinner::new().size(12.))
+                .on_hover_text("Downloading recording");
+        } else if !self.status.is_empty() {
+            ui.label(
+                egui::RichText::new("!")
+                    .color(egui::Color32::LIGHT_RED)
+                    .small(),
+            )
+            .on_hover_text(&self.status);
+        }
+    }
+}
+fn chat_action_icon(ui: &mut egui::Ui, icon: &str, enabled: bool) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(
+        egui::vec2(if icon == "send" { 25. } else { 18. }, 25.),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let c = r.center();
+    let p = ui.painter();
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    if response.hovered() && enabled {
+        p.rect_filled(r, 4., ui.visuals().widgets.hovered.bg_fill);
+    }
+    if icon == "send" {
+        let a = c + egui::vec2(-7., -4.);
+        let b = c + egui::vec2(8., 0.);
+        let d = c + egui::vec2(-7., 4.);
+        p.line_segment([a, b], stroke);
+        p.line_segment([b, d], stroke);
+        p.line_segment([d, c + egui::vec2(-3., 0.)], stroke);
+        p.line_segment([c + egui::vec2(-3., 0.), a], stroke);
+        p.line_segment([c + egui::vec2(-3., 0.), b], stroke);
+    } else {
+        p.circle_stroke(c, 6., stroke);
+        p.circle_filled(c + egui::vec2(-2., -1.6), 0.8, color);
+        p.circle_filled(c + egui::vec2(2., -1.6), 0.8, color);
+        p.line_segment([c + egui::vec2(-2.8, 1.4), c + egui::vec2(0., 3.2)], stroke);
+        p.line_segment([c + egui::vec2(0., 3.2), c + egui::vec2(2.8, 1.4)], stroke);
+    }
+    response
+}
+fn compatible(installed: &[Installed], card: &ShareCard) -> bool {
+    installed.iter().any(|p| {
+        p.manifest.id == card.plugin_id
+            && capability(p).is_some_and(|cap| cap.format == card.format)
+    })
+}
+fn decode_icon(hex: &str) -> Option<egui::ColorImage> {
+    if hex.len() > 2048 || hex.len() % 2 != 0 || !hex.is_ascii() {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32);
+    limits.max_image_height = Some(32);
+    limits.max_alloc = Some(64 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    ))
+}
+
+/// A separate game-owned read-only viewer. Never launch the recording until
+/// the selected installed plugin matches its capability and the cache path is
+/// verified inside this profile. No remote command or arbitrary path.
+pub fn launch_viewer(root: &Path, plugin: &Installed, open: OpenShared) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        plugin.manifest.id == open.card.plugin_id
+            && capability(plugin).is_some_and(|c| c.format == open.card.format),
+        "Missing compatible viewer"
+    );
+    let path = open.path.canonicalize()?;
+    let cache = root.join("social/chat").canonicalize()?;
+    anyhow::ensure!(
+        path.starts_with(&cache) && open.path.symlink_metadata()?.is_file(),
+        "Invalid shared recording"
+    );
+    let mut command = std::process::Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
+    command
+        .current_dir(&plugin.dir)
+        .env("BUDDY_DATA_DIR", root)
+        .env(
+            "BUDDY_SHARE_INBOX",
+            path.parent()
+                .ok_or_else(|| anyhow::anyhow!("Missing cache parent"))?,
+        )
+        .arg("--buddy-open-share")
+        .arg(&path);
+    if let Some(at) = open.at_ms {
+        command.arg("--buddy-share-at").arg(at.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command.spawn()?;
+    Ok(())
+}
+fn format_clock(ms: u32) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+fn nearest(series: &chat::ShareSeries, time: u32) -> Option<(u32, i32)> {
+    // Do not guess missing values before recording actually measured them.
+    let first = series.points.first()?;
+    if time < first.0 {
+        return None;
+    }
+    series
+        .points
+        .iter()
+        .min_by_key(|p| p.0.abs_diff(time))
+        .copied()
+}
+#[test]
+fn preview_cursor_does_not_invent_pre_sample_values() {
+    let series = chat::ShareSeries {
+        label: "Kills".into(),
+        unit: "".into(),
+        points: vec![(1000, 0), (2000, 1), (3000, 2)],
+    };
+    assert_eq!(nearest(&series, 0), None);
+    assert_eq!(nearest(&series, 2800), Some((3000, 2)));
+}

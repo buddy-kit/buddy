@@ -157,6 +157,35 @@ impl Theme {
         style.visuals.widgets.noninteractive.bg_fill = footer.fill;
     }
 
+    /// Shared social geometry is fixed; a plugin may only supply its established colors and fonts.
+    pub fn social_frame(&self, style: &egui::Style) -> egui::Frame {
+        let frame = egui::Frame::popup(style).inner_margin(egui::Margin::same(6));
+        if let Some(p) = self.palette {
+            frame.fill(p[1]).stroke(egui::Stroke::new(1.0_f32, p[2]))
+        } else {
+            frame
+        }
+    }
+    pub fn apply_social(&self, ui: &mut egui::Ui) {
+        self.apply(ui);
+        let style = ui.style_mut();
+        for (key, size) in [
+            (TextStyle::Heading, 17.),
+            (TextStyle::Button, 13.),
+            (TextStyle::Body, 13.),
+            (TextStyle::Small, 11.),
+        ] {
+            let family = style
+                .text_styles
+                .get(&key)
+                .map(|f| f.family.clone())
+                .unwrap_or(FontFamily::Proportional);
+            style.text_styles.insert(key, FontId::new(size, family));
+        }
+        style.spacing.interact_size.y = 20.;
+        style.spacing.button_padding = egui::vec2(5., 2.);
+        style.spacing.item_spacing = egui::vec2(4., 2.);
+    }
     pub fn frame(&self, base: egui::Frame, center: bool) -> egui::Frame {
         match self.palette {
             Some(p) => {
@@ -252,5 +281,35 @@ fn footer_is_opt_in_and_keeps_body_type_and_compact_controls() {
                     assert!(ui.button("Ravenswatch").rect.height() <= 20.);
                 });
         }
+    });
+}
+
+#[test]
+fn social_layout_is_constant_across_themes() {
+    let theme = Theme {
+        palette: Some([Color32::GOLD; 7]),
+        heading: None,
+        footer: None,
+    };
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            theme.apply_social(ui);
+            let themed = (
+                ui.spacing().interact_size.y,
+                ui.spacing().button_padding,
+                ui.spacing().item_spacing,
+            );
+            assert_eq!(theme.social_frame(ui.style()).fill, Color32::GOLD);
+            Theme::default().apply_social(ui);
+            assert_eq!(
+                themed,
+                (
+                    ui.spacing().interact_size.y,
+                    ui.spacing().button_padding,
+                    ui.spacing().item_spacing
+                )
+            );
+        });
     });
 }

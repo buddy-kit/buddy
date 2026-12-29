@@ -102,7 +102,8 @@ pub fn row(
     });
     // Register after children so labels and image hover areas cannot swallow clicks.
     ui.interact(bounds, response.id.with("whole_card"), egui::Sense::click())
-        .on_hover_text(format!("{}\n{}",crate::app::game_label(&entry.game_id),entry.comment))
+         .on_hover_text(format!("{}\n{}\n{}",crate::app::game_label(&entry.game_id),entry.comment,
+            entry.author_id.as_ref().map(|id|format!("Buddy profile: {id}")).unwrap_or_else(||"Legacy report · unverified author".into())))
         .clicked()
 }
 

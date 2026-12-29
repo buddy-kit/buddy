@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "dk2b-reports-web"
-version = "0.1.2-rc2"
+version = "0.2.0-rc1"
 dependencies = [
  "dk2b-locales",
  "dk2b-report-types",
@@ -2119,7 +2119,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ravenswatch-buddy"
-version = "0.4.1"
+version = "0.7.0-rc1"
 dependencies = [
  "bcdec_rs",
  "blake3",

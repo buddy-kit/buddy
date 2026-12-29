@@ -10,10 +10,65 @@ use std::{
 };
 
 pub const ALPN: &[u8] = b"dk2b/report/1";
+/// Authenticated stable Buddy profile author header, then unchanged compressed archive.
+pub const PROFILE_ALPN: &[u8] = b"buddy/report/2";
+pub const MAX_AUTHOR_HEADER: usize = 8192;
+pub use buddy_net::{ProfileChain, ReportClaim, ReportRequest};
 /// Optional, authenticated lookup of a previously committed upload.
 pub const STATUS_ALPN: &[u8] = b"dk2b/report-status/1";
+/// Read the bounded author prefix on a v2 QUIC stream. Legacy has no prefix.
+pub async fn read_author_header(input: &mut iroh::endpoint::RecvStream) -> Result<ReportClaim> {
+    let mut len = [0u8; 4];
+    input.read_exact(&mut len).await?;
+    let n = u32::from_be_bytes(len) as usize;
+    ensure!(
+        n > 0 && n <= MAX_AUTHOR_HEADER,
+        "Invalid author header size"
+    );
+    let mut header = vec![0u8; n];
+    input.read_exact(&mut header).await?;
+    Ok(serde_json::from_slice(&header)?)
+}
 pub const MAX_COMPRESSED: usize = 96 * 1024 * 1024;
 const MAX_JSON: u64 = 768 * 1024 * 1024;
+
+/// Same persisted General settings path used by both hosted games. Portable
+/// profiles never read the real desktop user's existing destination.
+pub fn general_settings_path() -> Option<std::path::PathBuf> {
+    let default = directories::ProjectDirs::from("io", "Buddy", "Buddy")?;
+    let local = default.data_local_dir();
+    if let Some(root) = std::env::var_os("BUDDY_DATA_DIR") {
+        let root = std::path::PathBuf::from(root);
+        if root != local.join("platform-v1") {
+            return Some(root.join("general.json"));
+        }
+    }
+    Some(local.join("general.json"))
+}
+/// Read only the report destination field; do not copy unrelated preferences.
+pub fn configured_target() -> Result<Option<ReportTarget>> {
+    use std::io::Read as _;
+    let path = general_settings_path().context("No Buddy General settings directory")?;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1024 * 1024, "Oversized General settings");
+    #[derive(Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        report_endpoint: Option<String>,
+    }
+    let settings: Settings = serde_json::from_slice(&bytes)?;
+    settings
+        .report_endpoint
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| ReportTarget::parse(&s))
+        .transpose()
+}
 
 /// A frozen platform-configured delivery destination. The existing v1 upload
 /// and receipt wire formats are unchanged; callers own the compatible payload.
@@ -59,6 +114,42 @@ impl ReportTarget {
         progress: impl FnMut(usize) + Send,
     ) -> Result<()> {
         upload_with_progress(endpoint, self.0, bytes, report_id, progress).await
+    }
+    /// V2 explicitly uses the shared profile; never falls back to an unsigned legacy nickname.
+    pub async fn upload_profile_with_progress(
+        &self,
+        endpoint: &Endpoint,
+        bytes: &[u8],
+        report_id: &str,
+        progress: impl FnMut(usize) + Send,
+    ) -> Result<()> {
+        let profile = buddy_net::social::Store::current()?;
+        let request = ReportRequest {
+            report_id: report_id.into(),
+            digest: blake3::hash(bytes).to_hex().to_string(),
+            receiver: self.id(),
+            uploader: endpoint.id().to_string(),
+        };
+        let claim = profile.authorize_report(request.clone()).await?;
+        self.upload_claim_with_progress(endpoint, bytes, report_id, claim, progress)
+            .await
+    }
+    /// Upload an already-issued, archive-specific profile claim.
+    pub async fn upload_claim_with_progress(
+        &self,
+        endpoint: &Endpoint,
+        bytes: &[u8],
+        report_id: &str,
+        claim: ReportClaim,
+        progress: impl FnMut(usize) + Send,
+    ) -> Result<()> {
+        claim.verify(&ReportRequest {
+            report_id: report_id.into(),
+            digest: blake3::hash(bytes).to_hex().to_string(),
+            receiver: self.id(),
+            uploader: endpoint.id().to_string(),
+        })?;
+        upload_inner(endpoint, self.0, bytes, report_id, Some(claim), progress).await
     }
 }
 /// Cloneable handle supplied by the platform to all game plugins. A plugin
@@ -261,12 +352,24 @@ pub async fn upload(
     upload_with_progress(endpoint, server, bytes, report_id, |_| {}).await
 }
 
-/// Progress counts bytes queued to QUIC; delivery requires the final receipt.
+/// Legacy upload path for old clients, migration tools and existing tests.
 pub async fn upload_with_progress(
     endpoint: &Endpoint,
     server: EndpointId,
     bytes: &[u8],
     report_id: &str,
+    progress: impl FnMut(usize) + Send,
+) -> Result<()> {
+    upload_inner(endpoint, server, bytes, report_id, None, progress).await
+}
+
+/// Progress counts archive bytes queued to QUIC; delivery requires final receipt.
+async fn upload_inner(
+    endpoint: &Endpoint,
+    server: EndpointId,
+    bytes: &[u8],
+    report_id: &str,
+    author: Option<ReportClaim>,
     mut progress: impl FnMut(usize) + Send,
 ) -> Result<()> {
     ensure!(
@@ -287,9 +390,16 @@ pub async fn upload_with_progress(
         progress(bytes.len());
         return Ok(());
     }
-    let connection = connect_report(endpoint, server, report_id).await?;
+    let alpn = if author.is_some() { PROFILE_ALPN } else { ALPN };
+    let connection = connect_report(endpoint, server, report_id, alpn).await?;
     tokio::time::timeout(Duration::from_secs(300), async {
         let (mut outgoing, mut incoming) = connection.open_bi().await?;
+        if let Some(author) = &author {
+            let header = serde_json::to_vec(author)?;
+            ensure!(header.len() <= MAX_AUTHOR_HEADER, "Oversized profile authorization");
+            outgoing.write_all(&(header.len() as u32).to_be_bytes()).await?;
+            outgoing.write_all(&header).await?;
+        }
         for (index, chunk) in bytes.chunks(64 * 1024).enumerate() {
             outgoing.write_all(chunk).await?;
             progress(index * 64 * 1024 + chunk.len());
@@ -331,10 +441,11 @@ async fn connect_report(
     endpoint: &Endpoint,
     server: EndpointId,
     report_id: &str,
+    alpn: &[u8],
 ) -> Result<iroh::endpoint::Connection> {
     let mut last_error = None;
     for attempt in 1..=3 {
-        let result = tokio::time::timeout(Duration::from_secs(15), endpoint.connect(server, ALPN))
+        let result = tokio::time::timeout(Duration::from_secs(15), endpoint.connect(server, alpn))
             .await
             .context("Report endpoint connection timed out")
             .and_then(|result| result.map_err(anyhow::Error::from));
@@ -359,6 +470,88 @@ async fn connect_report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_profile_and_legacy_v1_uploads_on_real_loopback() -> Result<()> {
+        use iroh::{EndpointAddr, address_lookup::memory::MemoryLookup, endpoint::presets};
+        let server = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")?
+            .alpns(vec![
+                ALPN.to_vec(),
+                PROFILE_ALPN.to_vec(),
+                STATUS_ALPN.to_vec(),
+            ])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")?
+            .bind()
+            .await?;
+        let routes = MemoryLookup::new();
+        routes.set_endpoint_info(
+            EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]),
+        );
+        client.address_lookup()?.add(routes);
+        let root = tempfile::tempdir()?;
+        let profile = buddy_net::social::Store::at(root.path().join("social"));
+        profile.rename("Loopback player")?;
+        let id = "12345678-1234-1234-1234-123456789012";
+        let data = b"synthetic compressed report bytes";
+        let req = ReportRequest {
+            report_id: id.into(),
+            digest: blake3::hash(data).to_hex().to_string(),
+            receiver: server.id().to_string(),
+            uploader: client.id().to_string(),
+        };
+        let claim = profile.authorize_report(req.clone()).await?;
+        let stable = profile.id()?;
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            let req = req.clone();
+            async move {
+                let mut seen = 0;
+                while seen < 2 {
+                    let conn = server.accept().await.context("Server closed")?.await?;
+                    let (mut tx, mut rx) = conn.accept_bi().await?;
+                    if conn.alpn() == STATUS_ALPN {
+                        let _ = rx.read_to_end(1024).await?;
+                        tx.write_all(b"null").await?;
+                    } else {
+                        if conn.alpn() == PROFILE_ALPN {
+                            let auth = read_author_header(&mut rx).await?;
+                            auth.verify(&req)?;
+                            ensure!(
+                                auth.id() == stable && auth.name() == "Loopback player",
+                                "Wrong author"
+                            );
+                        } else {
+                            ensure!(conn.alpn() == ALPN, "Wrong protocol");
+                        }
+                        let bytes = rx.read_to_end(MAX_COMPRESSED).await?;
+                        ensure!(bytes == data, "Incorrect archive");
+                        tx.write_all(&serde_json::to_vec(&Receipt {
+                            id: req.report_id.clone(),
+                            digest: req.digest.clone(),
+                            error: None,
+                        })?)
+                        .await?;
+                        seen += 1;
+                    }
+                    tx.finish()?;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+        });
+        upload_inner(&client, server.id(), data, id, Some(claim), |_| {}).await?;
+        upload(&client, server.id(), data, id).await?;
+        tokio::time::timeout(Duration::from_secs(10), server_task).await???;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
 
     #[test]
     fn header_is_read_before_packets_and_legacy_order_still_works() {

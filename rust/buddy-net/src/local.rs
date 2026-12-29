@@ -31,6 +31,11 @@ enum Call {
     Pending,
     Answer(PairRequest, bool),
     Pair(String, String, String),
+    ForgetDevice(String),
+    ForwardChat(String, String, crate::chat::Payload),
+    ForwardRename(String),
+    ForwardInvisible(bool),
+    AuthorizeReport(crate::ReportRequest),
 }
 #[derive(Serialize, Deserialize)]
 struct Packet {
@@ -69,7 +74,18 @@ impl Client {
             #[cfg(unix)]
             let mut io = tokio::net::UnixStream::connect(&addr.endpoint).await?;
             #[cfg(windows)]
-            let mut io = ClientOptions::new().open(&addr.endpoint)?;
+            let mut io = loop {
+                // A concurrent heartbeat/UI request can momentarily occupy the
+                // sole listening instance before the server creates the next.
+                // Keep the existing authenticated channel and bounded timeout.
+                match ClientOptions::new().open(&addr.endpoint) {
+                    Ok(pipe) => break pipe,
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             write(
                 &mut io,
                 &Packet {
@@ -101,8 +117,32 @@ impl Client {
     pub async fn answer(&self, req: &PairRequest, yes: bool) -> Result<()> {
         self.call(Call::Answer(req.clone(), yes), 2).await
     }
+    pub async fn authorize_report(
+        &self,
+        request: crate::ReportRequest,
+    ) -> Result<crate::ReportClaim> {
+        self.call(Call::AuthorizeReport(request), 45).await
+    }
+    pub async fn forward_invisible(&self, invisible: bool) -> Result<()> {
+        self.call(Call::ForwardInvisible(invisible), 45).await
+    }
+    pub async fn forward_rename(&self, name: &str) -> Result<()> {
+        self.call(Call::ForwardRename(name.into()), 45).await
+    }
+    pub async fn forward_chat(
+        &self,
+        peer: &str,
+        id: &str,
+        payload: crate::chat::Payload,
+    ) -> Result<()> {
+        self.call(Call::ForwardChat(peer.into(), id.into(), payload), 45)
+            .await
+    }
+    pub async fn forget_device(&self, id: &str) -> Result<()> {
+        self.call(Call::ForgetDevice(id.into()), 45).await
+    }
     pub async fn pair(&self, id: &str, code: &str, name: &str) -> Result<bool> {
-        self.call(Call::Pair(id.into(), code.into(), name.into()), 305)
+        self.call(Call::Pair(id.into(), code.into(), name.into()), 345)
             .await
     }
 }
@@ -115,6 +155,15 @@ async fn dispatch(peer: &Replica, call: Call) -> Result<serde_json::Value> {
         Call::Invite => to_value(peer.open_pairing().await?)?,
         Call::Pending => to_value(peer.incoming_pair())?,
         Call::Answer(req, yes) => to_value(peer.answer_pair(&req, yes)?)?,
+        Call::ForgetDevice(id) => to_value(peer.forget_profile_device(&id).await?)?,
+        Call::ForwardInvisible(value) => to_value(peer.forward_profile_invisible(value).await?)?,
+        Call::ForwardRename(name) => to_value(peer.forward_profile_rename(&name).await?)?,
+        Call::AuthorizeReport(request) => {
+            to_value(peer.forward_report_authorization(request).await?)?
+        }
+        Call::ForwardChat(friend, id, payload) => {
+            to_value(peer.forward_profile_chat(&friend, &id, payload).await?)?
+        }
         Call::Pair(id, code, name) => {
             peer.prepare_pair_request()?;
             to_value(peer.request_pair(&id, &code, &name).await?)?

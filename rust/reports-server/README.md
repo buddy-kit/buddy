@@ -66,8 +66,12 @@ in browser storage or report history. CLI executables and their login live on
 the receiver. Switching CLI providers uses their own default executable, rather
 than the other provider's `DK2B_AI_CLI` override.
 
-Reports include the sender's configured party nickname. Older reports fall
-back to a shortened sender ID. Select reports using the sidebar checkboxes
+RC1 reports show the signed Buddy profile display name and stable public profile
+ID. The reporter filter uses that ID (renames do not split a profile; identical
+display names from different identities remain distinct). No computer nickname,
+transport endpoint ID, or private device roster is presented as author. Legacy
+v1 reports remain readable and are labeled **Legacy report** because their
+archive-supplied author name was never authenticated. Select reports using the sidebar checkboxes
 and **Delete** to remove their recordings, observations and conversations in
 one database operation. A confirmation shows the selected count. Queued and
 processing archives cannot be deleted while the worker is importing them;
@@ -154,3 +158,30 @@ forces three consecutive packet request failures, verifies that the last
 complete snapshot remains visible, and observes automatic recovery without a
 page reload at desktop and mobile viewport sizes. API mutations such as delete
 and analyst requests are never automatically retried.
+
+
+### Authenticated author protocol (Buddy RC1)
+
+New clients use QUIC ALPN `buddy/report/2`: a big-endian u32 length, up to
+8 KiB JSON profile authorization, then the existing gzip report archive.
+The authority signature binds the profile chain and display name to the
+report UUID, BLAKE3 digest, receiver endpoint, authenticated uploader
+endpoint, and ten-minute expiration. Paired secondary devices may request
+that one report-specific claim over their authenticated private-device RPC;
+the server does not receive the private membership. The signed claim never
+contains secret keys. The transport endpoint is only retained for receipt
+deduplication, not shown as the author. The receiver pins the latest
+observed authority chain transactionally; conflicting/stale chains cannot
+authorize new uploads once the successor has been observed. In this
+authority design, a server that has not seen the successor cannot independently
+know that transition yet; this is not a global revocation service.
+
+Legacy `dk2b/report/1` and `dk2b/report-status/1` remain supported.
+New clients intentionally do not silently downgrade an author claim to an
+unverified nickname; update the report server before the new plugins.
+
+The RC1 source and its lockfiles are validated against Dota `v0.2.0-rc1` and
+Ravenswatch `v0.7.0-rc1`. When authorized to release, publish those plugin
+tags first and then point the report-server workflow's pin inputs or repository
+variables at the published compatible tags. The existing workflow defaults
+are unchanged until those tags exist.
