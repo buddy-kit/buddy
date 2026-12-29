@@ -1382,6 +1382,63 @@ mod tests {
         Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alternate_sends_and_receives_after_first_contact_goes_offline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = Store::at(tmp.path().join("first/social"));
+        let b = Store::at(tmp.path().join("other/social"));
+        let x = Store::at(tmp.path().join("friend/social"));
+        let (aid, bid, xid) = (a.id()?, b.id()?, x.id()?);
+        let ad = SecretKey::generate().public().to_string();
+        let bd = SecretKey::generate().public().to_string();
+        put(&tmp.path().join("first/devices/trusted").join(&bd), &true)?;
+        put(&tmp.path().join("other/devices/trusted").join(&ad), &true)?;
+        a.test_confirm_friend(&x)?;
+        x.test_confirm_friend(&a)?;
+        b.merge_directory(&ad, a.directory()?, &[ad.clone()].into())?;
+        a.merge_directory(&bd, b.directory()?, &[bd.clone()].into())?;
+        let routes = MemoryLookup::new();
+        let (at, ar) = crate::loopback::open(crate::identity(&a.0)?, routes.clone()).await?;
+        let (bt, br) = crate::loopback::open(crate::identity(&b.0)?, routes.clone()).await?;
+        let (xt, xr) = crate::loopback::open(crate::identity(&x.0)?, routes).await?;
+        let (ac, aj) = start_local(a.clone(), at, ar)?;
+        let (xc, xj) = start_local(x.clone(), xt, xr)?;
+        wait(|| {
+            x.roster()
+                .is_ok_and(|r| r.links.get(&aid).is_some_and(|l| l.contains_key(&bid)))
+        })
+        .await?;
+        drop(ac);
+        aj.await??;
+        let (bc, bj) = start_local(b.clone(), bt, br)?;
+        wait(|| bc.snapshot().friends.contains_key(&xid)).await?;
+        bc.send_chat(xid.clone(), chat::Payload::Text("Ready?".into()))?;
+        wait(|| xc.chat_history(&aid).is_ok_and(|m| !m.is_empty())).await?;
+        assert_eq!(xc.snapshot().friends.len(), 1);
+        let to = xc.chat_history(&aid)?[0].id.clone();
+        xc.send_chat(
+            aid.clone(),
+            chat::Payload::Reply {
+                to,
+                text: "One more run!".into(),
+            },
+        )?;
+        wait(|| {
+            bc.chat_history(&xid).is_ok_and(|h| {
+                h.iter()
+                    .any(|m| matches!(m.payload, chat::Payload::Reply { .. }))
+            })
+        })
+        .await?;
+        b.forget(&xid)?;
+        a.merge_directory(&bd, b.directory()?, &[bd.clone()].into())?;
+        assert!(a.friends()?.is_empty());
+        drop(bc);
+        drop(xc);
+        bj.await??;
+        xj.await??;
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_controller_observes_both_sides_without_restarting() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let a = Store::at(tmp.path().join("a"));

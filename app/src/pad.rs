@@ -240,3 +240,61 @@ fn shoulder_then_confirm_activates_a_native_button() {
     }
     assert_eq!(clicks, 1);
 }
+
+#[test]
+fn chat_preserves_reply_quick_and_direction_buttons() {
+    let mut pad = Pad {
+        chat: true,
+        ..Default::default()
+    };
+    let mut input = egui::RawInput::default();
+    for button in [
+        None,
+        Some(2),
+        Some(2),
+        None,
+        Some(3),
+        None,
+        Some(13),
+        None,
+        Some(14),
+        None,
+        Some(1),
+    ] {
+        let mut keys = [false; 15];
+        if let Some(i) = button {
+            keys[i] = true;
+        }
+        pad.translate(
+            &mut input,
+            Sample {
+                keys,
+                x: 0,
+                y: 0,
+                right_y: 0,
+                triggers: [0; 2],
+                family: Device::Xbox,
+            },
+        );
+    }
+    let pressed: Vec<_> = input
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::Key {
+                key, pressed: true, ..
+            } => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pressed,
+        [
+            Key::F8,
+            Key::F9,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Escape
+        ]
+    );
+}

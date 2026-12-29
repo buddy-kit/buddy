@@ -296,3 +296,49 @@ fn keyboard_and_shortcuts_reach_each_action() {
     assert_ne!(phrases(true, true), phrases(false, true));
     assert_ne!(phrases(false, false), phrases(false, true));
 }
+
+#[test]
+fn selecting_a_phrase_only_prepares_a_draft() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = Controller::start(buddy_net::social::Store::at(tmp.path().join("social")))?;
+    let ctx = egui::Context::default();
+    let mut chat = ChatUi {
+        inline: true,
+        ..ChatUi::default()
+    };
+    chat.open("fixture".into(), "Example".into());
+    let mut step = |key| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 800.),
+            )),
+            ..Default::default()
+        };
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(raw, |ctx| {
+            chat.conversation(ctx, &c, "fixture", "Example", &Theme::default(), &[])
+        });
+        (
+            chat.panel.mode == Mode::Confirm,
+            chat.text.clone(),
+            chat.status.clone(),
+        )
+    };
+    step(Key::F9);
+    step(Key::ArrowDown);
+    assert_eq!(
+        step(Key::Enter),
+        (true, phrases(false, false)[1].into(), String::new())
+    );
+    assert!(!step(Key::Escape).0);
+    Ok(())
+}
