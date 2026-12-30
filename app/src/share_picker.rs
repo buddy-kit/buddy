@@ -312,6 +312,7 @@ fn preview_requires_a_fresh_confirm_and_never_sends_after_removal() {
             name: "Friend".into(),
             game_peers: Default::default(),
             avatar_digest: None,
+            avatar_version: None,
         },
     );
     let draft = Draft {

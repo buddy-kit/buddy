@@ -155,6 +155,11 @@ impl Replica {
             {
                 let former = s.private_members()?;
                 s.private_accept(&head, &local, &bundle, false)?;
+                if bundle.avatar_sync {
+                    let _ = self
+                        .sync_personal_avatar(net, &head, bundle.avatar_version.clone())
+                        .await;
+                }
                 for removed in former
                     .into_iter()
                     .filter(|id| id != &local && !s.has_private_member(id).unwrap_or(true))
@@ -369,23 +374,45 @@ mod tests {
             let a = a.clone();
             async move {
                 while let Some(req) = incoming.recv().await {
-                    let Some(body) = req.bytes.strip_prefix(profile::PREFIX) else {
-                        continue;
-                    };
-                    let _ = req.reply.send(a.profile_response(&req.peer, body));
+                    if let Some(body) = req
+                        .bytes
+                        .strip_prefix(super::super::personal::AVATAR_PREFIX)
+                    {
+                        if let Ok(reply) = a.personal_avatar_response(&req.peer, body) {
+                            let _ = req.reply.send(reply);
+                        }
+                    } else if let Some(body) = req.bytes.strip_prefix(profile::PREFIX) {
+                        let _ = req.reply.send(a.profile_response(&req.peer, body));
+                    }
                 }
             }
         });
         // Unknown authenticated device still needs explicit/private approval.
         let denied = rpc(&outsider, &aid, Call::Join(bsocial.private_member()?)).await;
         assert!(denied.is_err());
+        let portrait = crate::social::Avatar::from_rgba(
+            &[44; crate::social::AVATAR_SIDE * crate::social::AVATAR_SIDE * 4],
+        )?;
+        bsocial.set_avatar(&portrait)?;
+        let avatar_packet = serde_json::to_vec(&bsocial.shared_avatar()?)?;
+        assert!(
+            a.personal_avatar_response(&outsider.local_id(), &avatar_packet)
+                .is_err()
+        );
         a.approved_pair(&bid)?;
         b.approved_pair(&aid)?;
+        // Legacy pairing approval alone does not enroll the user profile.
+        // Unlike personal mode, the signed private membership is also required.
+        assert!(a.personal_avatar_response(&bid, &avatar_packet).is_err());
+        assert!(asocial.avatar()?.is_none());
         b.join_profile(&bn, &aid).await?;
         assert_eq!(bsocial.id()?, profile_id);
         assert_eq!(bsocial.name(), "Personal Profile");
         assert_ne!(asocial.route_id()?, bsocial.route_id()?);
         assert!(!bsocial.authoritative()?);
+        assert!(asocial.avatar()?.is_none());
+        b.profile_tick(&bn).await?;
+        assert_eq!(asocial.avatar()?, Some(portrait));
         let friend = Store::at(tmp.path().join("remote-friend"));
         let friend_id = friend.id()?;
         asocial.test_confirm_friend(&friend)?;

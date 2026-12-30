@@ -22,7 +22,8 @@ use tokio::{
 };
 
 mod avatar;
-pub use avatar::{AVATAR_SIDE, Avatar};
+pub(crate) use avatar::SharedAvatar;
+pub use avatar::{AVATAR_SIDE, Avatar, AvatarVersion};
 mod directory;
 pub(crate) use directory::Directory;
 const PROTOCOL: &[u8] = b"buddy/social/2";
@@ -39,6 +40,8 @@ pub struct Friend {
     pub game_peers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_version: Option<AvatarVersion>,
 }
 
 fn game_key(game: &str) -> bool {
@@ -62,7 +65,28 @@ impl Friend {
                 .is_none_or(avatar::valid_digest),
             "Invalid portrait digest"
         );
+        if let Some(version) = &self.avatar_version {
+            version.validate()?;
+            ensure!(
+                self.avatar_digest.is_some(),
+                "Avatar revision without portrait"
+            );
+        }
         Ok(self)
+    }
+    /// An absent avatar is an observation failure or an older peer, not a
+    /// deletion. Versioned positive updates outrank older/legacy updates.
+    fn preserve_newer_avatar(&mut self, old: &Friend) {
+        let keep = self.avatar_digest.is_none()
+            || old.avatar_version.as_ref().is_some_and(|version| {
+                self.avatar_version
+                    .as_ref()
+                    .is_none_or(|incoming| incoming <= version)
+            });
+        if keep && old.avatar_digest.is_some() {
+            self.avatar_digest = old.avatar_digest.clone();
+            self.avatar_version = old.avatar_version.clone();
+        }
     }
 }
 
@@ -255,6 +279,12 @@ impl Store {
             .bundle(serde_json::to_value(roster)?, self.name())?;
         bundle.chat_history = history;
         bundle.presence = self.presence_map()?;
+        bundle.avatar_sync = true;
+        bundle.avatar_version = self
+            .shared_avatar_unlocked()
+            .ok()
+            .flatten()
+            .map(|value| value.version);
         Ok(bundle)
     }
     pub(crate) fn private_head(&self) -> Result<Option<String>> {
@@ -278,6 +308,12 @@ impl Store {
                 .handle(peer, call, serde_json::to_value(roster)?, self.name())?;
         bundle.chat_history = history;
         bundle.presence = self.presence_map()?;
+        bundle.avatar_sync = true;
+        bundle.avatar_version = self
+            .shared_avatar_unlocked()
+            .ok()
+            .flatten()
+            .map(|value| value.version);
         Ok(bundle)
     }
     pub(crate) fn private_accept(
@@ -288,7 +324,7 @@ impl Store {
         join: bool,
     ) -> Result<()> {
         let _lock = self.lock()?;
-        let roster: Roster = serde_json::from_value(bundle.roster.clone())?;
+        let mut roster: Roster = serde_json::from_value(bundle.roster.clone())?;
         let name = device_identity::normalize(&bundle.name)?;
         for (id, friend) in &roster.friends {
             ensure!(canonical_id(id)? == *id, "Invalid friend ID");
@@ -301,6 +337,12 @@ impl Store {
             join,
             self.roster()?.friends.is_empty(),
         )?;
+        let old_roster = self.roster()?;
+        for (id, friend) in &mut roster.friends {
+            if let Some(old) = old_roster.friends.get(id) {
+                friend.preserve_newer_avatar(old);
+            }
+        }
         put(&self.0.join("friends-v1.json"), &roster)?;
         put(&self.0.join("name.json"), &name)?;
         let mut presence = bundle.presence.clone();
@@ -452,14 +494,14 @@ impl Store {
         Ok(())
     }
     fn profile(&self) -> Result<Friend> {
+        let portrait = self.shared_avatar().ok().flatten();
         Friend {
             name: self.name(),
             game_peers: read(&self.0.join("game-peers.json"))?,
-            avatar_digest: self
-                .avatar()
-                .ok()
-                .flatten()
-                .and_then(|avatar| avatar.digest().ok()),
+            avatar_digest: portrait
+                .as_ref()
+                .and_then(|value| value.avatar.digest().ok()),
+            avatar_version: portrait.map(|value| value.version),
         }
         .validate()
     }
@@ -488,7 +530,7 @@ impl Store {
         );
         ensure!(proof.id() == id, "Wrong friend profile");
         proof.verify(&proof.route)?;
-        let profile = profile.validate()?;
+        let mut profile = profile.validate()?;
         self.mutate(|r| {
             ensure!(
                 r.routes.get(&id).is_none_or(|old| proof.accepts(old)),
@@ -502,6 +544,9 @@ impl Store {
             if !r.friends.contains_key(&id) {
                 r.changed(&id, false)?;
             }
+            if let Some(old) = r.friends.get(&id) {
+                profile.preserve_newer_avatar(old);
+            }
             r.friends.insert(id.clone(), profile);
             if let Some(v) = receipt {
                 r.receipts.insert(id, v);
@@ -513,7 +558,7 @@ impl Store {
         if proof.id() != id {
             return self.verified_alternate(id, &proof, Some(profile));
         }
-        let profile = profile.validate()?;
+        let mut profile = profile.validate()?;
         let _guard = self.lock()?;
         let mut r = self.roster()?;
         ensure!(
@@ -526,6 +571,7 @@ impl Store {
         );
         proof.verify(&proof.route)?;
         let old = r.friends.get_mut(id).context("Not a confirmed friend")?;
+        profile.preserve_newer_avatar(old);
         let replace_proof = r.routes.get(id).is_none_or(|old| {
             old.chain != proof.chain || old.route != proof.route || proof.newer_visibility(old)
         });
@@ -812,6 +858,7 @@ impl Inbox {
                     name: req.name.clone(),
                     game_peers: BTreeMap::new(),
                     avatar_digest: None,
+                    avatar_version: None,
                 },
                 Some(Receipt {
                     code: req.code.clone(),
@@ -1624,11 +1671,74 @@ mod tests {
         let new = Avatar::from_rgba(&[20; AVATAR_SIDE * AVATAR_SIDE * 4])?;
         b.set_avatar(&new)?;
         a.update(&bid, b.profile()?, b.proof()?)?;
-        assert!(a.friend_avatar(&bid)?.is_none());
+        assert_eq!(a.friend_avatar(&bid)?, Some(image.clone()));
         assert!(a.cache_friend_avatar(&bid, image).is_err());
         a.cache_friend_avatar(&bid, new)?;
         a.forget(&bid)?;
         assert!(a.friend_avatar(&bid)?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn linked_friend_avatar_survives_omission_stale_update_and_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = Store::at(tmp.path().join("a"));
+        let b = Store::at(tmp.path().join("b"));
+        let c = Store::at(tmp.path().join("c"));
+        let x = Store::at(tmp.path().join("viewer"));
+        let stranger = Store::at(tmp.path().join("stranger"));
+        let first = Avatar::from_rgba(&[7; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        let next = Avatar::from_rgba(&[9; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        a.set_avatar(&first)?;
+        let aid = a.id()?;
+        x.test_confirm_friend(&a)?;
+        x.cache_friend_avatar(&aid, first.clone())?;
+        let old = a.profile()?;
+        let old_proof = a.proof()?;
+        let mut inbox = Inbox::new();
+        inbox.receive(
+            &x,
+            &a.route_id()?,
+            Call::Links(
+                BTreeMap::from([
+                    (aid.clone(), a.route_id()?),
+                    (b.id()?, b.route_id()?),
+                    (c.id()?, c.route_id()?),
+                ]),
+                a.proof()?,
+            ),
+        )?;
+        assert!(matches!(
+            inbox.receive(
+                &x,
+                &stranger.route_id()?,
+                Call::Profile(stranger.profile()?, stranger.proof()?)
+            )?,
+            Reply::Denied
+        ));
+        for device in [&b, &c, &a, &b] {
+            inbox.receive(
+                &x,
+                &device.route_id()?,
+                Call::Profile(device.profile()?, device.proof()?),
+            )?;
+            assert_eq!(x.friends()?.len(), 1);
+            assert_eq!(x.friend_avatar(&aid)?, Some(first.clone()));
+            assert_eq!(x.friends()?[&aid].avatar_digest, old.avatar_digest);
+        }
+        // Linked B learns the user's shared state and makes a real later edit.
+        b.merge_shared_avatar(a.shared_avatar()?)?;
+        b.set_avatar(&first)?;
+        b.set_avatar(&next)?;
+        inbox.receive(&x, &b.route_id()?, Call::Profile(b.profile()?, b.proof()?))?;
+        assert_eq!(x.friend_avatar(&aid)?, Some(first.clone())); // keep until verified replacement
+        x.cache_friend_avatar(&aid, next.clone())?;
+        let updated = x.friends()?[&aid].avatar_version.clone();
+        inbox.receive(&x, &a.route_id()?, Call::Profile(old, old_proof))?;
+        inbox.receive(&x, &c.route_id()?, Call::Profile(c.profile()?, c.proof()?))?;
+        let reopened = Store::at(x.0.clone());
+        assert_eq!(reopened.friends()?.len(), 1);
+        assert_eq!(reopened.friends()?[&aid].avatar_version, updated);
+        assert_eq!(reopened.friend_avatar(&aid)?, Some(next));
         Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -102,7 +102,11 @@ impl Store {
             if !local.friends.contains_key(&id) || local.changes.get(&id).is_none_or(|v| *v < event)
             {
                 proof.verify(&proof.route)?;
-                local.friends.insert(id.clone(), friend.clone().validate()?);
+                let mut friend = friend.clone().validate()?;
+                if let Some(old) = local.friends.get(&id) {
+                    friend.preserve_newer_avatar(old);
+                }
+                local.friends.insert(id.clone(), friend);
                 local.routes.insert(id.clone(), proof.clone());
                 local.changes.insert(id.clone(), event);
                 dirty = true;
@@ -190,7 +194,10 @@ impl Store {
         let mut dirty = r.active.get(id) != Some(&proof.route);
         r.active.insert(id.into(), proof.route.clone());
         if let Some(friend) = friend {
-            let friend = friend.validate()?;
+            let mut friend = friend.validate()?;
+            if let Some(old) = r.friends.get(id) {
+                friend.preserve_newer_avatar(old);
+            }
             dirty |= r.friends.get(id) != Some(&friend);
             r.friends.insert(id.into(), friend);
         }
