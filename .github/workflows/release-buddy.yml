@@ -48,7 +48,7 @@ jobs:
         shell: bash
         run: echo "BUDDY_CATALOG_URL=https://$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]').github.io/index.json" >> "$GITHUB_ENV"
       - name: Test release
-        run: cargo test --locked --release --target "$TARGET" -p buddy -p buddy-plugin-api
+        run: cargo test --locked --release --target "$TARGET" -p buddy -p buddy-plugin-api -p buddy-net
         shell: bash
       - name: Build binary
         shell: bash
