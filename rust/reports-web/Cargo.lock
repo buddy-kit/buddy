@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "dk2b-reports-web"
-version = "0.2.0-rc1"
+version = "0.4.1"
 dependencies = [
  "dk2b-locales",
  "dk2b-report-types",

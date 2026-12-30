@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+- Synchronize durable user avatars across trusted devices independently of active plugins; never erase a known avatar with an empty presence update.
+- Shared game cards carry lightweight inventory timelines and open full recordings on demand.
+- Report Server supports signed v2 and legacy v1 submissions, compiles the stable Dota 0.2.0 renderer and Ravenswatch 0.7.0 adapter, and displays its actual build version.
+- Report viewer reuses the native Dota review dashboard, party outlines, and recorded recommendations; raw data stays behind a compact explicit action.
+
 ## [0.4.0] - 2026-12-30
 
 Open Social with Options, Menu, + or F7. Chat with friends, exchange runs and builds, and switch between games without leaving Buddy. Existing Plugin API 1 packages remain compatible.

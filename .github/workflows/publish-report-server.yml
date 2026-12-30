@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
-          DOTA_REF: ${{ inputs.dota_ref || vars.BUDDY_REPORT_DOTA_REF || 'v0.2.0-rc2' }}
+          DOTA_REF: ${{ inputs.dota_ref || vars.BUDDY_REPORT_DOTA_REF || 'v0.2.0' }}
           RAVEN_REF: ${{ inputs.ravenswatch_ref || vars.BUDDY_REPORT_RAVENSWATCH_REF || 'v0.7.0' }}
         shell: bash
         run: |
