@@ -21,3 +21,13 @@ The opt-in Dota implementation stages `buddy-background-v1` containing `dota-vul
 ## Official publishing
 
 See [Plugin Releases](Plugin-Releases.md) for the ZIP layout, native platform matrix, exact release/SDK tag rules, catalog generation, optional immediate Pages refresh and backup. The GitHub catalog is generated from verified immutable releases; user-defined external catalogs are not part of the current official trust model.
+
+### Sharing a build
+
+Plugins with replay sharing enabled can offer a separate UTF-8 `.buddybuild` via the same staging directory and `share::offer`. Use `buddy_plugin_api::build::FORMAT` (`buddybuild-v1`) for the draft, the same title as the build name, and up to two preview cells. Keep the existing replay capability in `buddy-share.json`.
+
+```json
+{"format":"buddy.build","version":1,"plugin":"example","build_version":1,"name":"Starter","build":{"talents":["Sprint"]}}
+```
+
+Validate with `Build::parse` before offering. The host checks the envelope, plugin ID, file size (64 KiB), nesting and duplicate keys. Only include public goals and catalog identifiers. Never embed a save, player identity or full recording. Recipients can inspect the plan, save a copy or copy its inner JSON even without a viewer. The receiving plugin owns game-specific validation and any explicit import. Opening a card never activates a plan.

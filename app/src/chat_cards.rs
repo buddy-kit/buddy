@@ -612,11 +612,15 @@ pub(super) fn draw_card(
     } else if enabled {
         (
             if is_build(&card.format) {
-                "View build ›"
+                "[ ... ]"
             } else {
                 "View replay ›"
             },
-            "Open with the game plugin",
+            if is_build(&card.format) {
+                "View build"
+            } else {
+                "Open with the game plugin"
+            },
         )
     } else {
         (
@@ -767,7 +771,35 @@ pub(super) fn draw_card(
             .filter(|c| !c.label.eq_ignore_ascii_case("hero"))
             .collect();
         let size = ((right - left - 5. * 3.) / 6.).min(25.).max(12.);
-        if dota {
+        if is_build(&card.format) {
+            for (i, cell) in others.into_iter().take(2).enumerate() {
+                let w = (right - left) / 2.;
+                let x = left + i as f32 * w;
+                let icon = cell.icon_png_hex.is_some();
+                if icon {
+                    paint_cell(
+                        ui,
+                        &p,
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::splat(size)),
+                        cache,
+                        Some(cell),
+                        &card.recording_ref,
+                        i,
+                    );
+                }
+                text(
+                    &p,
+                    Rect::from_min_max(
+                        Pos2::new(x + if icon { size + 4. } else { 0. }, y),
+                        Pos2::new(x + w - 4., y + 25.),
+                    ),
+                    Align2::LEFT_CENTER,
+                    &cell.value,
+                    11.,
+                    color(ui),
+                );
+            }
+        } else if dota {
             let mut slots: [Option<&ShareCell>; 6] = [None; 6];
             for cell in others {
                 let slot = cell

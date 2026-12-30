@@ -1,4 +1,6 @@
 //! Host-owned chat windows, plugin share drafts and on-demand recording views.
+#[path = "build_view.rs"]
+mod build_view;
 #[path = "chat_cards.rs"]
 mod cards;
 #[path = "couch.rs"]
@@ -79,7 +81,9 @@ pub struct ChatUi {
     next_history: Instant,
     offers_seen: BTreeSet<PathBuf>,
     next_offers: Instant,
+    preview: Option<build_view::Preview>,
     offer: Option<Offer>,
+    save_selected: bool,
     target: Option<String>,
     staged: Option<mpsc::Receiver<StageResult>>,
     status: String,
@@ -116,7 +120,9 @@ impl Default for ChatUi {
             next_history: Instant::now(),
             offers_seen: BTreeSet::new(),
             next_offers: Instant::now(),
+            preview: None,
             offer: None,
+            save_selected: false,
             target: None,
             staged: None,
             status: String::new(),
@@ -281,11 +287,18 @@ impl ChatUi {
                     continue;
                 };
                 if !source.starts_with(&dir)
-                    || draft.format != cap.format
+                    || if is_build(&draft.format) {
+                        !buddy_plugin_api::build::Build::read(&source, &plugin.manifest.id)
+                            .is_ok_and(|plan| plan.name == draft.title)
+                    } else {
+                        draft.format != cap.format
+                    }
                     || draft.path.is_symlink()
                 {
                     continue;
                 }
+                self.status.clear();
+                self.save_selected = false;
                 self.offers_seen.insert(path.clone());
                 self.offer = Some(Offer {
                     plugin: plugin.manifest.id.clone(),
@@ -339,18 +352,35 @@ impl ChatUi {
             self.downloading = false;
             match result {
                 Ok((card, path)) => {
-                    if compatible(installed, &card) {
+                    if is_build(&card.format) {
+                        self.download_at = None;
+                        match build_view::Preview::load(&card, &path) {
+                            Ok(preview) => {
+                                self.preview = Some(preview);
+                                self.status.clear();
+                            }
+                            Err(e) => self.status = e,
+                        }
+                    } else if compatible(installed, &card) {
                         self.status.clear();
                         return Some(OpenShared {
                             card,
                             path,
                             at_ms: self.download_at.take(),
                         });
+                    } else {
+                        self.status = "Install the matching plugin to view this recording.".into();
                     }
-                    self.status = "Install the matching plugin to view this recording.".into();
                 }
                 Err(e) => self.status = e,
             }
+        }
+        if let Some(preview) = &mut self.preview {
+            if preview.show(ctx, theme) {
+                self.preview = None;
+                ctx.request_repaint();
+            }
+            return None;
         }
         self.offer_dialog(ctx, root, c, theme);
         let Some((peer, name)) = self.peer.clone() else {
@@ -436,6 +466,27 @@ impl ChatUi {
                 for (label, value) in &offer.draft.stats {
                     ui.label(format!("{label}: {value}"));
                 }
+                let choosing = egui::Popup::is_any_open(ctx);
+                let key = |k| !choosing && ctx.input(|i| i.key_pressed(k));
+                let build = is_build(&offer.draft.format);
+                if build && (key(egui::Key::ArrowLeft) || key(egui::Key::ArrowRight)) {
+                    self.save_selected = !self.save_selected;
+                }
+                let down = key(egui::Key::ArrowDown) || (!build && key(egui::Key::ArrowRight));
+                if down || key(egui::Key::ArrowUp) || (!build && key(egui::Key::ArrowLeft)) {
+                    let ids: Vec<_> = s.friends.keys().collect();
+                    if !ids.is_empty() {
+                        let at = ids.iter().position(|id| Some(*id) == self.target.as_ref());
+                        let next = at.map_or(0, |i| {
+                            if down {
+                                (i + 1) % ids.len()
+                            } else {
+                                (i + ids.len() - 1) % ids.len()
+                            }
+                        });
+                        self.target = Some(ids[next].clone());
+                    }
+                }
                 let selected = self
                     .target
                     .as_ref()
@@ -450,14 +501,32 @@ impl ChatUi {
                         }
                     });
                 ui.horizontal(|ui| {
+                    let accept = key(egui::Key::Enter) && !egui::Popup::is_any_open(ctx);
+                    let button = |label, selected| {
+                        egui::Button::new(label)
+                            .selected(selected)
+                            .sense(egui::Sense::click() - egui::Sense::focusable_noninteractive())
+                    };
+                    let ready = s.authoritative
+                        && self
+                            .target
+                            .as_ref()
+                            .is_some_and(|id| s.friends.contains_key(id));
                     send = ui
-                        .add_enabled(
-                            self.target.is_some() && s.authoritative,
-                            egui::Button::new("Send"),
-                        )
-                        .clicked();
-                    cancel = ui.button("Cancel").clicked();
+                        .add_enabled(ready, button("Send", !self.save_selected))
+                        .clicked()
+                        || (ready && accept && !self.save_selected);
+                    if build
+                        && (ui.add(button("Save a copy", self.save_selected)).clicked()
+                            || (self.save_selected && accept))
+                    {
+                        self.status = build_view::save_draft(&offer.draft.path, &offer.plugin);
+                    }
+                    cancel = ui.add(button("Cancel", false)).clicked() || key(egui::Key::Escape);
                 });
+                if is_build(&offer.draft.format) && !self.status.is_empty() {
+                    ui.weak(&self.status);
+                }
             });
             if cancel {
                 if let Some(o) = self.offer.take() {
@@ -827,7 +896,7 @@ fn chat_action_icon(ui: &mut egui::Ui, icon: &str, enabled: bool) -> egui::Respo
     response
 }
 fn is_build(format: &str) -> bool {
-    format == "buddybuild-v1"
+    format == buddy_plugin_api::build::FORMAT
 }
 
 fn can_view(
@@ -836,7 +905,13 @@ fn can_view(
     card: &ShareCard,
     downloading: bool,
 ) -> bool {
-    direction == Direction::Incoming && !downloading && compatible(installed, card)
+    direction == Direction::Incoming
+        && !downloading
+        && if is_build(&card.format) {
+            card.size_bytes <= buddy_plugin_api::build::MAX as u64
+        } else {
+            compatible(installed, card)
+        }
 }
 
 fn compatible(installed: &[Installed], card: &ShareCard) -> bool {
@@ -867,10 +942,15 @@ fn decode_icon(hex: &str) -> Option<egui::ColorImage> {
     ))
 }
 
-/// A separate game-owned read-only viewer. Never launch the recording until
+/// An opt-in embedded replay or a standalone game viewer. Never launch the recording until
 /// the selected installed plugin matches its capability and the cache path is
 /// verified inside this profile. No remote command or arbitrary path.
-pub fn launch_viewer(root: &Path, plugin: &Installed, open: OpenShared) -> anyhow::Result<()> {
+pub fn launch_viewer(
+    ctx: &egui::Context,
+    root: &Path,
+    plugin: &Installed,
+    open: OpenShared,
+) -> anyhow::Result<Option<crate::embedded::ChatReplay>> {
     anyhow::ensure!(
         plugin.manifest.id == open.card.plugin_id
             && capability(plugin).is_some_and(|c| c.format == open.card.format),
@@ -882,6 +962,9 @@ pub fn launch_viewer(root: &Path, plugin: &Installed, open: OpenShared) -> anyho
         path.starts_with(&cache) && open.path.symlink_metadata()?.is_file(),
         "Invalid shared recording"
     );
+    if crate::embedded::window(plugin).is_some_and(|w| w.chat_replay_v1) {
+        return crate::embedded::ChatReplay::open(plugin, ctx, root, &path, open.at_ms).map(Some);
+    }
     let mut command = std::process::Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
     command
         .current_dir(&plugin.dir)
@@ -902,7 +985,7 @@ pub fn launch_viewer(root: &Path, plugin: &Installed, open: OpenShared) -> anyho
         command.creation_flags(0x08000000);
     }
     command.spawn()?;
-    Ok(())
+    Ok(None)
 }
 fn format_clock(ms: u32) -> String {
     let seconds = ms / 1000;
@@ -1020,6 +1103,6 @@ fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Resu
     ] {
         assert!(text.contains(expected), "{expected} missing from {text}");
     }
-    assert_eq!(text.matches("Preview only").count(), 2);
+    assert_eq!(text.matches("Preview only").count(), 1);
     Ok(())
 }

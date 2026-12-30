@@ -28,7 +28,7 @@ fn compact_desktop(controller: bool) -> bool {
     !controller && !crate::gamescope()
 }
 
-pub(crate) const DESKTOP_FOOTER: f32 = 42.;
+pub(crate) const DESKTOP_FOOTER: f32 = 36.;
 pub(crate) const LARGE_FOOTER: f32 = 52.;
 
 fn expanded_height(compact: bool) -> f32 {
@@ -42,7 +42,7 @@ fn expanded_height(compact: bool) -> f32 {
 impl Social {
     pub fn footer_height(&self) -> f32 {
         if self.expanded() {
-            expanded_height(compact_desktop(self.device.is_some()))
+            expanded_height(self.device.is_none())
         } else {
             36.
         }
@@ -56,7 +56,8 @@ pub(crate) fn panel(
     contents: impl FnOnce(&mut Ui),
 ) -> bool {
     let compact = compact_desktop(controller);
-    let footer = expanded_height(compact);
+    let footer = expanded_height(!controller);
+    let dense = compact && theme.dense();
     let area =
         egui::Modal::default_area(egui::Id::new(id)).anchor(Align2::LEFT_BOTTOM, vec2(0., -footer));
     let frame = theme
@@ -97,7 +98,13 @@ pub(crate) fn panel(
             let r = frame
                 .show(ui, |ui| {
                     theme.apply_social(ui);
-                    ui.set_width(width(ctx).min(if compact { 320. } else { 405. }));
+                    ui.set_width(width(ctx).min(if dense {
+                        288.
+                    } else if compact {
+                        320.
+                    } else {
+                        405.
+                    }));
                     // Anchored areas remember their previous size. Measure against the viewport.
                     ui.set_max_height((ctx.content_rect().height() - 88.).max(156.));
                     contents(ui);
@@ -195,7 +202,13 @@ pub(crate) fn header(
             if r.width() >= 360. || !back_visible {
                 ui.heading(
                     RichText::new("Social")
-                        .size(if compact { 21. } else { 29. })
+                        .size(if r.width() <= 288. {
+                            16.
+                        } else if compact {
+                            21.
+                        } else {
+                            29.
+                        })
                         .color(gold),
                 );
             }
@@ -498,7 +511,9 @@ impl Social {
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                let size = if compact {
+                let size = if compact && theme.dense() {
+                    15.
+                } else if compact {
                     19.
                 } else if w >= 123. {
                     24.
@@ -674,7 +689,10 @@ impl Social {
             r.left_center() + vec2(offset, 0.),
             Align2::LEFT_CENTER,
             label,
-            FontId::new(21., TextStyle::Heading.resolve(ui.style()).family),
+            FontId::new(
+                if compact && theme.dense() { 15. } else { 21. },
+                TextStyle::Heading.resolve(ui.style()).family,
+            ),
             accent,
         );
         if selected == ADD {
@@ -1010,14 +1028,26 @@ impl Profile {
         let name = ui.painter().layout_no_wrap(
             label.to_string(),
             FontId::new(
-                if compact { 19. } else { 22. },
+                if compact && theme.dense() {
+                    15.
+                } else if compact {
+                    19.
+                } else {
+                    22.
+                },
                 TextStyle::Heading.resolve(ui.style()).family,
             ),
             ui.visuals().text_color(),
         );
         let status = ui.painter().layout_no_wrap(
             state.into(),
-            FontId::proportional(if compact { 14. } else { 15. }),
+            FontId::proportional(if compact && theme.dense() {
+                12.
+            } else if compact {
+                14.
+            } else {
+                15.
+            }),
             ui.visuals().weak_text_color(),
         );
         let text_w = name
@@ -1259,8 +1289,18 @@ pub(super) fn outline(ui: &Ui, r: Rect) {
 fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) -> egui::Response {
     use buddy_widgets::connections::Device;
     let compact = ui.available_width() <= 360.;
+    let dense = ui.available_width() <= 288.;
     let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if compact { 50. } else { 83. }),
+        vec2(
+            ui.available_width(),
+            if dense {
+                43.
+            } else if compact {
+                50.
+            } else {
+                83.
+            },
+        ),
         Sense::click(),
     );
     response.widget_info(|| {
@@ -1319,7 +1359,16 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
         area.left_top() + vec2(0., if compact { 3. } else { 10. }),
         Align2::LEFT_TOP,
         &item.name,
-        FontId::new(if compact { 18. } else { 24. }, name.family),
+        FontId::new(
+            if dense {
+                15.
+            } else if compact {
+                18.
+            } else {
+                24.
+            },
+            name.family,
+        ),
         if active {
             gold
         } else {
@@ -1330,7 +1379,13 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
         area.left_bottom() - vec2(0., if compact { 4. } else { 11. }),
         Align2::LEFT_BOTTOM,
         item.status,
-        FontId::proportional(if compact { 14. } else { 17. }),
+        FontId::proportional(if dense {
+            12.
+        } else if compact {
+            14.
+        } else {
+            17.
+        }),
         color,
     );
     if item.count > 0 {
@@ -1497,7 +1552,7 @@ fn roster_geometry_switches_with_input_without_changing_the_viewport() {
         let compact = !controller && !crate::gamescope();
         let _ = ctx.run(Default::default(), |ctx| {
             panel(ctx, &theme, "roster-test", controller, |ui| {
-                assert_eq!(ui.available_width(), if compact { 320. } else { 405. });
+                assert_eq!(ui.available_width(), if compact { 288. } else { 405. });
                 let entry = Entry {
                     id: LOCAL.into(),
                     name: "Desktop".into(),
@@ -1506,9 +1561,22 @@ fn roster_geometry_switches_with_input_without_changing_the_viewport() {
                 };
                 for people in [true, false] {
                     let r = row(ui, &entry, false, people, DeviceHint::default());
-                    assert_eq!(r.rect.height(), if compact { 50. } else { 83. });
+                    assert_eq!(r.rect.height(), if compact { 43. } else { 83. });
                 }
             });
         });
     }
+}
+
+#[test]
+fn desktop_drawer_preserves_footer_height_until_controller_input() {
+    let mut social = Social::default();
+    let closed = social.footer_height();
+    social.drawer.open = true;
+    assert!(social.expanded());
+    assert_eq!(social.footer_height(), closed);
+    social.device = Some(crate::pad::Device::Xbox);
+    assert_eq!(social.footer_height(), LARGE_FOOTER);
+    social.device = None;
+    assert_eq!(social.footer_height(), closed);
 }

@@ -157,6 +157,7 @@ struct App {
     catalog_draft: String,
     settings: bool,
     preview: Option<embedded::Preview>,
+    replay: Option<embedded::ChatReplay>,
     // Never spawn another Dota UI while its advertised background child lives.
     retained_dota: Option<embedded::Preview>,
     #[cfg(any(windows, target_os = "linux"))]
@@ -295,6 +296,7 @@ impl App {
             catalog_draft,
             settings: false,
             preview: None,
+            replay: None,
             retained_dota: None,
             #[cfg(any(windows, target_os = "linux"))]
             tray: None,
@@ -818,14 +820,14 @@ fn version_labels(name: &str, version: &str) -> (String, String) {
     let host = env!("CARGO_PKG_VERSION");
     let api = plugins::API;
     (
-        format!("Buddy v{host} · {name} v{version} · API {api}"),
-        format!("v{host} · v{version} · API {api}"),
+        format!("{name} v{version} · Buddy v{host} · API {api}"),
+        format!("v{version} · v{host} · API {api}"),
     )
 }
 #[test]
 fn footer_keeps_both_versions_and_api() {
     let (full, short) = version_labels("Example", "1.2.3-rc5");
-    assert!(full.contains("Example v1.2.3-rc5"));
+    assert!(full.starts_with("Example v1.2.3-rc5"));
     for label in [full, short] {
         assert!(label.contains(env!("CARGO_PKG_VERSION")));
         assert!(label.contains("1.2.3-rc5"));
@@ -1152,6 +1154,15 @@ impl eframe::App for App {
         {
             self.close_pending |= tray::intercept_root_close(input, self.exiting);
         }
+        if self.replay.is_some() {
+            self.pad.footer = false;
+            self.pad.chat = false;
+            self.pad.invite = false;
+            self.pad.roster = false;
+            self.pad.row_navigation = true;
+            self.pad.poll(ctx, input, true);
+            return;
+        }
         let popup = egui::Popup::is_any_open(ctx);
         let picker = self.social.picker.is_some();
         let footer = self.social.expanded() && !self.network.open;
@@ -1161,6 +1172,7 @@ impl eframe::App for App {
         self.pad.invite = footer && !picker && self.social.invite_active();
         self.pad.roster = footer && !picker && self.social.roster_active() && !self.pad.chat;
         let offer = self.social.offer_active();
+        self.pad.row_navigation |= offer;
         self.pad.poll(
             ctx,
             input,
@@ -1256,6 +1268,12 @@ impl eframe::App for App {
         #[cfg(any(windows, target_os = "linux"))]
         if self.tray_events(ctx) || self.exiting { return; }
         self.pad.schedule_poll(ctx);
+        if let Some(replay) = &mut self.replay {
+            if replay.draw(ctx, self.network.mode()) {
+                self.replay = None;
+            }
+            return;
+        }
         if self.network.show(
             ctx,
             &self.root,
@@ -1310,8 +1328,12 @@ impl eframe::App for App {
                 })
                 .cloned()
             {
-                if let Err(e) = chat_ui::launch_viewer(&self.root, &p, open) {
-                    self.message = format!("Could not open shared recording: {e}");
+                match chat_ui::launch_viewer(ctx, &self.root, &p, open) {
+                    Ok(view) => {
+                        self.replay = view;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => self.message = format!("Could not open shared recording: {e}"),
                 }
             }
         }
@@ -1393,7 +1415,7 @@ impl eframe::App for App {
                                 self.network.open = true;
                                 ctx.request_repaint();
                             }
-                            if expanded {
+                            if expanded && self.social.device.is_some() {
                                 self.social.guide(ui);
                                 return;
                             }
@@ -1579,7 +1601,11 @@ impl eframe::App for App {
                         }
                         self.social.bumper(ui, true);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.social.guide(ui)
+                            if self.social.device.is_some() {
+                                self.social.guide(ui)
+                            } else {
+                                ui.weak(format!("Buddy v{} · API {}", env!("CARGO_PKG_VERSION"), plugins::API));
+                            }
                         });
                         return;
                     }
@@ -1606,7 +1632,7 @@ impl eframe::App for App {
                         return;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(hint) = self.pad.family {
+                        if self.social.device.is_some() && let Some(hint) = self.pad.family {
                             ui.weak(hint);
                         } else {
                             ui.weak(format!(
@@ -1724,10 +1750,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Buddy",
         options,
-        Box::new(move |cc| {
+        Box::new(move |_cc| {
             #[cfg(any(windows, target_os = "linux"))]
             {
-                app.tray = match tray::create(cc) {
+                app.tray = match tray::create(_cc) {
                     Ok(tray) => Some(tray),
                     Err(e) => { eprintln!("Buddy tray unavailable; closing will minimize: {e}"); None }
                 };

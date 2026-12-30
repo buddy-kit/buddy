@@ -280,3 +280,11 @@ The review branches use the minor-version RC convention for new capabilities. Na
 ### Hosted macOS controller input
 
 The plugin API services GameController callbacks on the main thread in the hosted request loop. Keep the loop on the main thread and respect the input frame's focus flag when sampling a controller. Buddy delegates focus back to the plugin when Social closes. Standalone AppKit applications already have their own run loop.
+
+### Social density
+
+Use `--buddy-social-density: compact` or `regular` in the plugin theme to select desktop Social sizing. The default is compact without a palette and regular with one. Controller and Gamescope layouts retain large targets. With keyboard and mouse the footer stays at its resting height and shows the plugin, Buddy and API versions. Controller navigation replaces the versions with action hints.
+
+### Returning from chat replays
+
+Set `chat_replay_v1: true` in `buddy-window.json` only if the plugin supports a separate read-only renderer with `--buddy-plugin-ui --buddy-open-share PATH [--buddy-share-at MS]`. It must accept the same window protocol as its normal view. Buddy keeps the conversation and active plugin alive and provides Back to chat, Escape and controller Back. The host still uses standalone viewers for plugins without this flag.
