@@ -278,7 +278,13 @@ impl Settings {
         }
         self.check = Instant::now() + Duration::from_secs(2);
     }
-    pub fn show(&mut self, ctx: &egui::Context, root: &Path, theme: &theme::Theme) -> bool {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        theme: &theme::Theme,
+        gamepad: bool,
+    ) -> bool {
         if Instant::now() >= self.check {
             self.refresh(root);
         }
@@ -297,6 +303,15 @@ impl Settings {
             ctx.request_repaint();
             return true;
         }
+        // The pad traverses the row. A keyboard keeps the text cursor.
+        let horizontal = if gamepad {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as isize
+                    - i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as isize
+            })
+        } else {
+            0
+        };
         let entering = self.device_name.is_none();
         let mut rows = Vec::new();
         let mut initial = None;
@@ -381,13 +396,17 @@ impl Settings {
                                     };
                                 let button = egui::Button::new(
                                     egui::RichText::new(format!(
-                                        "{}{}{suffix}\n{desc}",
-                                        if selected { "✓  " } else { "" },
+                                        "{}{suffix}\n{desc}",
                                         mode.label()
                                     ))
                                     .size(17.),
                                 )
                                 .selected(selected)
+                                .fill(if selected {
+                                    ui.visuals().selection.bg_fill
+                                } else {
+                                    ui.visuals().widgets.inactive.weak_bg_fill
+                                })
                                 .corner_radius(7)
                                 .min_size(egui::vec2(ui.available_width(), 60.));
                                 let response = ui.add_enabled(enabled, button);
@@ -483,6 +502,20 @@ impl Settings {
                             });
                         });
                         if self.open {
+                            if horizontal != 0 {
+                                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                                for row in &rows {
+                                    if let Some(col) =
+                                        row.iter().position(egui::Response::has_focus)
+                                    {
+                                        let target = col
+                                            .saturating_add_signed(horizontal)
+                                            .min(row.len() - 1);
+                                        row[target].request_focus();
+                                        break;
+                                    }
+                                }
+                            }
                             super::focus_rows(ui, &rows, initial, entering);
                         }
                     });
@@ -545,7 +578,7 @@ fn down_advances_one_enabled_network_row_without_applying() {
             });
         }
         let _ = ctx.run(raw, |ctx| {
-            settings.show(ctx, tmp.path(), &theme::Theme::default());
+            settings.show(ctx, tmp.path(), &theme::Theme::default(), false);
         });
         ctx.memory(|m| m.focused()).unwrap()
     };

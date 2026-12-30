@@ -59,6 +59,7 @@ pub struct Pad {
     initialized: bool,
     previous: Option<[bool; 15]>,
     repeat: Option<Instant>,
+    next_poll: Option<Duration>,
     pub back: bool,
     pub held: bool,
     pub keyboard: bool,
@@ -78,7 +79,15 @@ pub struct Pad {
     pub family: Option<&'static str>,
 }
 impl Pad {
+    // egui resets repaint deadlines after raw_input_hook, at the start of each pass.
+    pub fn schedule_poll(&self, ctx: &egui::Context) {
+        if let Some(delay) = self.next_poll {
+            ctx.request_repaint_after(delay);
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, owned: bool) {
+        self.next_poll = None;
         self.back = false;
         self.social = false;
         self.switch = false;
@@ -125,15 +134,9 @@ impl Pad {
             self.held = false;
             self.family = None;
             self.device = None;
-            ctx.request_repaint_after(Duration::from_millis(400));
+            self.next_poll = Some(Duration::from_millis(400));
             return;
         };
-        // A short menu press must also register while the plugin owns focus.
-        ctx.request_repaint_after(Duration::from_millis(if owned || self.held {
-            16
-        } else {
-            33
-        }));
         self.family = Some(match sample.family {
             Device::PlayStation | Device::DualSense => "×  Select     ○  Back",
             Device::Switch => "B  Select     A  Back",
@@ -169,6 +172,12 @@ impl Pad {
         }
     }
     fn route(&mut self, raw: &mut egui::RawInput, sample: Sample, owned: bool) {
+        // egui subtracts one predicted frame from nonzero delays.
+        self.next_poll = Some(Duration::from_millis(if owned || self.held {
+            33
+        } else {
+            50
+        }));
         let edge = |i: usize| self.previous.is_some_and(|p| sample.keys[i] && !p[i]);
         self.social = edge(6);
         self.help = edge(8);
@@ -431,5 +440,103 @@ fn chat_preserves_reply_quick_and_direction_buttons() {
             Key::ArrowRight,
             Key::Escape
         ]
+    );
+}
+
+#[test]
+fn networking_pad_moves_one_control_at_a_time_and_cancels() {
+    use buddy_plugin_api::NetworkMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = tmp.path().join("network-v1.json");
+    crate::atomic_json(&policy, &NetworkMode::Disabled).unwrap();
+    let original = std::fs::read(&policy).unwrap();
+    let mut screen = crate::network::Settings::new(tmp.path());
+    screen.open = true;
+    let ctx = egui::Context::default();
+    let mut pad = Pad {
+        row_navigation: true,
+        device: Some(Device::PlayStation),
+        ..Default::default()
+    };
+    let mut frame = |button: Option<usize>, y: i16| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 800.),
+            )),
+            ..Default::default()
+        };
+        let sample = Sample {
+            keys: std::array::from_fn(|i| Some(i) == button),
+            x: 0,
+            y,
+            right_y: 0,
+            triggers: [0; 2],
+            family: Device::PlayStation,
+        };
+        pad.route(&mut raw, sample, true);
+        let output = ctx.run(raw, |ctx| {
+            pad.schedule_poll(ctx);
+            screen.show(ctx, tmp.path(), &crate::theme::Theme::default(), true);
+        });
+        let focused = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id))
+            .map(|r| r.rect.center());
+        (
+            focused,
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        )
+    };
+    for _ in 0..6 {
+        frame(None, 0);
+    }
+    let (mode, delay) = frame(None, 0);
+    let mode = mode.unwrap();
+    let enabled = frame(Some(11), 0).0.unwrap();
+    assert!(enabled.y < mode.y);
+    assert_eq!(frame(Some(11), 0).0.unwrap(), enabled);
+    frame(None, 0);
+    // The top row may follow one or two enabled networking choices.
+    let mut name = enabled;
+    for _ in 0..3 {
+        name = frame(Some(11), 0).0.unwrap();
+        frame(None, 0);
+    }
+    assert!(name.y < enabled.y);
+    let save = frame(Some(14), 0).0.unwrap();
+    assert!(
+        save.x > name.x && save.y == name.y,
+        "Name {name:?}, Save {save:?}"
+    );
+    frame(None, 0);
+    assert_eq!(frame(Some(13), 0).0.unwrap(), name);
+    frame(None, 0);
+    for _ in 0..2 {
+        let next = frame(Some(12), 0).0.unwrap();
+        frame(None, 0);
+        if next == enabled {
+            break;
+        }
+    }
+    assert_eq!(frame(None, 0).0.unwrap(), enabled);
+    frame(Some(0), 0);
+    frame(None, 0);
+    assert_eq!(frame(None, 25000).0.unwrap(), mode);
+    frame(None, 0);
+    let apply = frame(Some(12), 0).0.unwrap();
+    assert!(apply.y > mode.y);
+    frame(None, 0);
+    let cancel = frame(Some(14), 0).0.unwrap();
+    assert!(cancel.x > apply.x && cancel.y == apply.y);
+    frame(None, 0);
+    assert_eq!(frame(Some(13), 0).0.unwrap(), apply);
+    frame(None, 0);
+    frame(Some(1), 0);
+    assert!(!screen.open);
+    assert_eq!(std::fs::read(policy).unwrap(), original);
+    assert!(
+        delay <= Duration::from_millis(33),
+        "Idle controller poll delay {delay:?}"
     );
 }

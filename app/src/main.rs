@@ -1152,7 +1152,13 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.network.show(ctx, &self.root, &self.theme) {
+        self.pad.schedule_poll(ctx);
+        if self.network.show(
+            ctx,
+            &self.root,
+            &self.theme,
+            self.pad.device.is_some() && !self.pad.keyboard,
+        ) {
             return;
         }
         if !self.initialized {
