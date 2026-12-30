@@ -538,7 +538,9 @@ pub(super) fn draw_card(
     let width = (ui.available_width() - 23.).clamp(55., CARD_MAX);
     let lead = super::layout::hint(card, "@lead").unwrap_or("Hero");
     let positions = super::layout::slots(card);
-    let strip = positions.is_some()
+    let dynamic = card.inventory.as_ref();
+    let strip = dynamic.is_some()
+        || positions.is_some()
         || card
             .cells
             .iter()
@@ -547,7 +549,7 @@ pub(super) fn draw_card(
         && card.cells.iter().any(|cell| {
             !cell.label.eq_ignore_ascii_case(lead) && slot_texture(ui, cache, cell).is_none()
         });
-    let extra = if labeled_slots && positions.is_some_and(|n| n > 3) {
+    let extra = if dynamic.is_some() || (labeled_slots && positions.is_some_and(|n| n > 3)) {
         27.
     } else {
         0.
@@ -770,8 +772,64 @@ pub(super) fn draw_card(
             .collect::<Vec<_>>()
             .join(" | ")
     ));
-    let mut y = hero_y + 32.;
-    if strip {
+    let y = hero_y + 32.;
+    // Evaluate chart interaction first so the inventory and numeric values use
+    // the same cursor in this frame, including transient hover.
+    let cursor = if !card.series.is_empty() {
+        plots(
+            ui,
+            &p,
+            card,
+            selected,
+            Rect::from_min_size(
+                Pos2::new(left, y + if strip { 27. + extra } else { 0. }),
+                Vec2::new(right - left, PLOT_H),
+            ),
+            a,
+        )
+    } else {
+        *selected
+    };
+    if let Some(inventory) = dynamic {
+        let width = ((right - left - 6.) / 3.).max(1.);
+        for (i, index) in inventory.at(cursor).into_iter().enumerate() {
+            let cell = index.and_then(|index| {
+                inventory
+                    .items
+                    .get(usize::from(index))
+                    .map(|name| ShareCell {
+                        label: "Item".into(),
+                        value: name.clone(),
+                        tooltip: Some(name.clone()),
+                        icon_key: None,
+                        icon_png_hex: inventory.icons.get(&index).cloned().or_else(|| {
+                            card.cells
+                                .iter()
+                                .find(|c| c.value == *name && !c.label.eq_ignore_ascii_case(lead))
+                                .and_then(|c| c.icon_png_hex.clone())
+                        }),
+                    })
+            });
+            let pos = Pos2::new(
+                left + (i % 3) as f32 * (width + 3.),
+                y + (i / 3) as f32 * 27.,
+            );
+            let w = if cell.as_ref().is_some_and(|c| c.icon_png_hex.is_some()) {
+                width.min(34.)
+            } else {
+                width
+            };
+            paint_cell(
+                ui,
+                &p,
+                Rect::from_min_size(pos + Vec2::new((width - w) / 2., 0.), Vec2::new(w, 25.)),
+                cache,
+                cell.as_ref(),
+                &card.recording_ref,
+                i,
+            );
+        }
+    } else if strip {
         let others: Vec<_> = card
             .cells
             .iter()
@@ -837,17 +895,6 @@ pub(super) fn draw_card(
                 );
             }
         }
-        y += 27. + extra;
-    }
-    if !card.series.is_empty() {
-        plots(
-            ui,
-            &p,
-            card,
-            selected,
-            Rect::from_min_size(Pos2::new(left, y), Vec2::new(right - left, PLOT_H)),
-            a,
-        );
     }
     if outgoing {
         delivery(
@@ -868,22 +915,33 @@ fn plots(
     selected: &mut u32,
     area: Rect,
     accent: Color32,
-) {
+) -> u32 {
     let series = &card.series;
     let Some(start) = series
         .iter()
         .filter_map(|s| s.points.first().map(|x| x.0))
         .min()
     else {
-        return;
+        return *selected;
     };
+    let start = card
+        .inventory
+        .as_ref()
+        .and_then(|i| i.changes.first())
+        .map_or(start, |e| start.min(e.0));
     let end = series
         .iter()
         .filter_map(|s| s.points.last().map(|x| x.0))
+        .chain(
+            card.inventory
+                .as_ref()
+                .and_then(|i| i.changes.last())
+                .map(|e| e.0),
+        )
         .max()
         .unwrap_or(start);
     if end <= start {
-        return;
+        return *selected;
     }
     let width =
         (area.width() - GAP * (series.len().saturating_sub(1) as f32)) / series.len() as f32;
@@ -994,6 +1052,7 @@ fn plots(
             ));
         }
     }
+    time
 }
 #[cfg(test)]
 mod tests {
@@ -1016,6 +1075,7 @@ mod tests {
 #[test]
 fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
     let card = ShareCard {
+        inventory: None,
         plugin_id: "dota2".into(),
         format: "dota-match-v1".into(),
         title: "Sniper · Win".into(),
@@ -1090,6 +1150,69 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
                 assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == cell.value)), "missing {}", cell.value);
             }
         }
+    }
+}
+
+#[test]
+fn inventory_card_only_draws_items_at_selected_chart_time() {
+    let card = ShareCard {
+        inventory: Some(buddy_net::chat::InventoryTimeline {
+            items: vec!["Boots".into(), "Blink".into()],
+            icons: BTreeMap::new(),
+            changes: vec![(0, 0, Some(0)), (1000, 0, None), (1000, 1, Some(1))],
+        }),
+        plugin_id: "dota2".into(),
+        format: "dota-match-v1".into(),
+        title: "Sniper".into(),
+        stats: vec![],
+        cells: vec![],
+        accent: None,
+        series: vec![buddy_net::chat::ShareSeries {
+            label: "GPM".into(),
+            unit: "gold/min".into(),
+            points: vec![(0, 100), (2000, 200)],
+        }],
+        recording_ref: "inventory-test".into(),
+        size_bytes: 2048,
+        blake3: "0".repeat(64),
+    };
+    let msg:Message=serde_json::from_value(serde_json::json!({"id":"a".repeat(32),"peer":"b","direction":"Incoming","created":1,"payload":{"Share":card.clone()},"delivered":true})).unwrap();
+    for (time, shown, hidden) in [(999, "Boots", "Blink"), (1000, "Blink", "Boots")] {
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700., 500.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut selected = time;
+                    let mut cache = BTreeMap::new();
+                    let action = draw_card(
+                        ui,
+                        &msg,
+                        &card,
+                        &[],
+                        &mut cache,
+                        &mut selected,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (action.rect.unwrap().height() - (card_height(true, true) + 29.)).abs()
+                            < 0.1
+                    );
+                });
+            },
+        );
+        let has = |value| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==value))
+        };
+        assert!(has(shown));
+        assert!(!has(hidden));
     }
 }
 

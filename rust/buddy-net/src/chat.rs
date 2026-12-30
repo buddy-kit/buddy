@@ -18,6 +18,8 @@ const MAX_PENDING: usize = 64;
 const MAX_CHATS: usize = 256;
 const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WIRE_BYTES: usize = 24 * 1024;
+const MAX_INVENTORY_BYTES: usize = 8 * 1024;
+const MAX_CARD_BYTES: usize = MAX_WIRE_BYTES + MAX_INVENTORY_BYTES;
 pub const MAX_SHARE_BYTES: u64 = 128 * 1024 * 1024;
 pub const SHARE_CHUNK_BYTES: usize = 12 * 1024;
 
@@ -73,8 +75,15 @@ pub struct ShareCard {
     pub accent: Option<[u8; 3]>,
     #[serde(default)]
     pub series: Vec<ShareSeries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<InventoryTimeline>,
 }
 impl ShareCard {
+    pub fn legacy(&self) -> Self {
+        let mut card = self.clone();
+        card.inventory = None;
+        card
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(token(&self.plugin_id, 64, true), "Invalid plugin ID");
         ensure!(token(&self.format, 64, true), "Invalid recording format");
@@ -116,7 +125,82 @@ impl ShareCard {
         for series in &self.series {
             series.validate()?;
         }
+        if let Some(inventory) = &self.inventory {
+            inventory.validate()?;
+            ensure!(!self.series.is_empty(), "Inventory requires a chart cursor");
+        }
         Ok(())
+    }
+}
+
+/// Dictionary-indexed six-slot changes, strictly ordered by (time, slot).
+/// None clears a slot. The first state contains only observed occupied slots.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryTimeline {
+    pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<u8, String>,
+    pub changes: Vec<(u32, u8, Option<u8>)>,
+}
+impl InventoryTimeline {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.items.len() <= 64 && self.changes.len() <= 384,
+            "Inventory exceeds bounds"
+        );
+        ensure!(
+            self.items.iter().all(|s| printable(s, 64, 32)),
+            "Invalid inventory label"
+        );
+        ensure!(
+            self.items.iter().collect::<BTreeSet<_>>().len() == self.items.len(),
+            "Duplicate inventory item"
+        );
+        ensure!(
+            self.icons.len() <= self.items.len(),
+            "Too many inventory icons"
+        );
+        for (index, png) in &self.icons {
+            ensure!(usize::from(*index) < self.items.len(), "Invalid icon index");
+            png_icon_bytes(png)?;
+        }
+        let mut slots = [None; 6];
+        let mut last = None;
+        for &(time, slot, item) in &self.changes {
+            ensure!(
+                time <= 604_800_000 && slot < 6,
+                "Invalid inventory position"
+            );
+            ensure!(last.is_none_or(|old| old < (time, slot)), "Inventory order");
+            ensure!(
+                item.is_none_or(|i| usize::from(i) < self.items.len()),
+                "Invalid inventory index"
+            );
+            ensure!(
+                slots[usize::from(slot)] != item,
+                "Redundant inventory change"
+            );
+            slots[usize::from(slot)] = item;
+            last = Some((time, slot));
+        }
+        ensure!(
+            serde_json::to_vec(self)?.len() <= MAX_INVENTORY_BYTES,
+            "Inventory exceeds wire budget"
+        );
+        Ok(())
+    }
+    pub fn at(&self, ms: u32) -> [Option<u8>; 6] {
+        let mut slots = [None; 6];
+        for &(time, slot, item) in &self.changes {
+            if time > ms {
+                break;
+            }
+            if let Some(s) = slots.get_mut(usize::from(slot)) {
+                *s = item;
+            }
+        }
+        slots
     }
 }
 
@@ -166,6 +250,13 @@ pub struct WireMessage {
     pub payload: Payload,
 }
 impl WireMessage {
+    pub fn legacy(&self) -> Self {
+        let mut wire = self.clone();
+        if let Payload::Share(card) = &mut wire.payload {
+            card.inventory = None;
+        }
+        wire
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(valid_message_id(&self.id), "Invalid message ID");
         ensure!(
@@ -174,7 +265,7 @@ impl WireMessage {
         );
         self.payload.validate()?;
         ensure!(
-            serde_json::to_vec(self)?.len() <= MAX_WIRE_BYTES,
+            serde_json::to_vec(&self.legacy())?.len() <= MAX_WIRE_BYTES,
             "Message exceeds wire limit"
         );
         Ok(())
@@ -533,7 +624,8 @@ impl Store {
             .find(|m| m.direction == Direction::Incoming && m.id == wire.id)
         {
             ensure!(
-                existing.wire() == wire,
+                existing.wire().legacy() == wire.legacy()
+                    && (wire == wire.legacy() || existing.wire() == wire),
                 "Conflicting duplicate chat message"
             );
             return Ok(());
@@ -550,6 +642,43 @@ impl Store {
         });
         self.put(&peer, &messages)?;
         Ok(())
+    }
+    /// Optional enhancement may only attach to the same authenticated incoming
+    /// recording, never creating a message or authorizing a different replay.
+    pub fn attach_inventory(
+        &self,
+        peer: &str,
+        id: &str,
+        reference: &str,
+        inventory: InventoryTimeline,
+        confirmed: bool,
+    ) -> Result<()> {
+        ensure!(
+            confirmed && valid_message_id(id),
+            "Invalid inventory sender or message"
+        );
+        let peer = canonical_id(peer)?;
+        inventory.validate()?;
+        let _guard = self.lock()?;
+        let mut messages = self.read(&peer)?;
+        let m = messages
+            .iter_mut()
+            .find(|m| m.direction == Direction::Incoming && m.id == id)
+            .context("No incoming share")?;
+        let Payload::Share(card) = &mut m.payload else {
+            anyhow::bail!("Not a share")
+        };
+        ensure!(
+            card.recording_ref == reference,
+            "Inventory recording mismatch"
+        );
+        if let Some(old) = &card.inventory {
+            ensure!(*old == inventory, "Conflicting inventory extension");
+            return Ok(());
+        }
+        card.inventory = Some(inventory);
+        card.validate()?;
+        self.put(&peer, &messages)
     }
     /// Acknowledgment is associated with sender's outgoing message to this
     /// exact authenticated profile only. Cannot ack other chats or incoming.
@@ -589,14 +718,14 @@ impl Store {
                 ensure!(
                     meta.is_file()
                         && !meta.file_type().is_symlink()
-                        && meta.len() <= MAX_WIRE_BYTES as u64,
+                        && meta.len() <= MAX_CARD_BYTES as u64,
                     "Invalid recording grant"
                 );
                 let mut bytes = Vec::new();
                 fs::File::open(&path)?
-                    .take((MAX_WIRE_BYTES + 1) as u64)
+                    .take((MAX_CARD_BYTES + 1) as u64)
                     .read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= MAX_WIRE_BYTES, "Invalid recording grant");
+                ensure!(bytes.len() <= MAX_CARD_BYTES, "Invalid recording grant");
                 let card: ShareCard = serde_json::from_slice(&bytes)?;
                 card.validate()?;
                 ensure!(card.recording_ref == reference, "Recording grant mismatch");
@@ -654,14 +783,14 @@ impl Store {
         let (_, manifest) = self.staged(reference)?;
         let meta = fs::symlink_metadata(&manifest)?;
         ensure!(
-            meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_WIRE_BYTES as u64,
+            meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_CARD_BYTES as u64,
             "Invalid staged manifest"
         );
         let mut data = Vec::new();
         fs::File::open(&manifest)?
-            .take((MAX_WIRE_BYTES + 1) as u64)
+            .take((MAX_CARD_BYTES + 1) as u64)
             .read_to_end(&mut data)?;
-        ensure!(data.len() <= MAX_WIRE_BYTES, "Invalid staged manifest");
+        ensure!(data.len() <= MAX_CARD_BYTES, "Invalid staged manifest");
         let card: ShareCard = serde_json::from_slice(&data)?;
         card.validate()?;
         ensure!(card.recording_ref == reference, "Staged reference mismatch");
@@ -680,6 +809,32 @@ impl Store {
         cells: Vec<ShareCell>,
         accent: Option<[u8; 3]>,
         series: Vec<ShareSeries>,
+    ) -> Result<ShareCard> {
+        self.stage_share_with_inventory(
+            export_root,
+            source,
+            plugin_id,
+            format,
+            title,
+            stats,
+            cells,
+            accent,
+            series,
+            None,
+        )
+    }
+    pub fn stage_share_with_inventory(
+        &self,
+        export_root: &Path,
+        source: &Path,
+        plugin_id: String,
+        format: String,
+        title: String,
+        stats: Vec<(String, String)>,
+        cells: Vec<ShareCell>,
+        accent: Option<[u8; 3]>,
+        series: Vec<ShareSeries>,
+        inventory: Option<InventoryTimeline>,
     ) -> Result<ShareCard> {
         let root = export_root.canonicalize()?;
         ensure!(root.is_dir(), "Invalid plugin export directory");
@@ -703,6 +858,7 @@ impl Store {
             cells,
             accent,
             series,
+            inventory,
             recording_ref: message_id()?,
             size_bytes: meta.len(),
             blake3: "0".repeat(64),
@@ -807,7 +963,7 @@ impl Store {
             self.read(peer)?
                 .iter()
                 .any(|m| m.direction == Direction::Incoming
-                    && matches!(&m.payload,Payload::Share(c) if c==card)),
+                    && matches!(&m.payload,Payload::Share(c) if c==card || (card.inventory.is_none() && c.legacy()==*card))),
             "No received recording card"
         );
         Ok(())
@@ -889,7 +1045,7 @@ impl Store {
             self.read(&peer)?
                 .iter()
                 .any(|m| m.direction == Direction::Incoming
-                    && matches!(&m.payload,Payload::Share(c) if c==card)),
+                    && matches!(&m.payload,Payload::Share(c) if c==card || (card.inventory.is_none() && c.legacy()==*card))),
             "No received recording card"
         );
         let root = self.0.join("downloads").join(&peer).join(&card.plugin_id);
@@ -1123,6 +1279,7 @@ mod tests {
         let peer = profile();
         let store = Store::at(tmp.path().join("chat"));
         let card = ShareCard {
+            inventory: None,
             plugin_id: "ravenswatch".into(),
             format: "ravenswatch-run-v1".into(),
             title: "A good run".into(),
@@ -1173,6 +1330,88 @@ mod tests {
         );
         assert!(Payload::Text("\u{202e}spoof".into()).validate().is_err());
         assert!(store.history("../x").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_extension_is_bounded_exact_and_lazy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = profile();
+        let b = profile();
+        let other = profile();
+        let send = Store::at(tmp.path().join("send"));
+        let recv = Store::at(tmp.path().join("recv"));
+        let export = tmp.path().join("export");
+        fs::create_dir(&export)?;
+        let file = export.join("run");
+        fs::write(&file, b"real recording")?;
+        let inventory = InventoryTimeline {
+            items: vec!["Boots".into(), "Blink".into()],
+            icons: BTreeMap::new(),
+            changes: vec![(1000, 0, Some(0)), (2000, 1, Some(1)), (3000, 0, None)],
+        };
+        assert_eq!(inventory.at(999), [None; 6]);
+        assert_eq!(inventory.at(1000)[0], Some(0));
+        assert_eq!(inventory.at(2000)[1], Some(1));
+        assert_eq!(inventory.at(3000)[0], None);
+        let card = send.stage_share_with_inventory(
+            &export,
+            &file,
+            "dota2".into(),
+            "native".into(),
+            "Match".into(),
+            vec![],
+            vec![],
+            None,
+            vec![ShareSeries {
+                label: "GPM".into(),
+                unit: "gold/min".into(),
+                points: vec![(0, 100), (4000, 200)],
+            }],
+            Some(inventory.clone()),
+        )?;
+        let wire = send.queue(&b, Payload::Share(card.clone()), true)?;
+        let legacy = wire.legacy();
+        assert!(!serde_json::to_string(&legacy)?.contains("inventory"));
+        recv.receive(&a, legacy.clone(), true)?;
+        assert!(
+            recv.attach_inventory(
+                &other,
+                &wire.id,
+                &card.recording_ref,
+                inventory.clone(),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            recv.attach_inventory(&a, &wire.id, "wrong", inventory.clone(), true)
+                .is_err()
+        );
+        assert!(
+            recv.attach_inventory(&a, &wire.id, &card.recording_ref, inventory.clone(), false)
+                .is_err()
+        );
+        recv.attach_inventory(&a, &wire.id, &card.recording_ref, inventory.clone(), true)?;
+        recv.attach_inventory(&a, &wire.id, &card.recording_ref, inventory.clone(), true)?;
+        recv.receive(&a, legacy, true)?;
+        assert_eq!(recv.history(&a)?[0].payload, Payload::Share(card.clone()));
+        assert!(recv.cached_share(&a, &card, true)?.is_none());
+        let mut bad = inventory.clone();
+        bad.changes.push((3001, 0, None));
+        assert!(bad.validate().is_err());
+        let mut bad = inventory.clone();
+        bad.changes[0].2 = Some(99);
+        assert!(bad.validate().is_err());
+        let mut bad = inventory.clone();
+        bad.items = vec!["x".repeat(65)];
+        assert!(bad.validate().is_err());
+        let mut conflicting = inventory;
+        conflicting.items[0] = "Other".into();
+        assert!(
+            recv.attach_inventory(&a, &wire.id, &card.recording_ref, conflicting, true)
+                .is_err()
+        );
         Ok(())
     }
 
