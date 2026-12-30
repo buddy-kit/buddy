@@ -18,38 +18,95 @@ pub(super) struct Drawer {
     pub(super) open: bool,
     pub(super) returning: bool,
     page: Page,
+    rename: Option<String>,
     // Preserve identity when presence reorders the list.
     selected: [Option<String>; 2],
 }
 
-pub(crate) fn panel(ctx: &Context, theme: &Theme, id: &'static str) -> egui::Modal {
-    let modal = egui::Modal::new(egui::Id::new(id));
+const FOOTER: f32 = 52.;
+pub(crate) fn panel(
+    ctx: &Context,
+    theme: &Theme,
+    id: &'static str,
+    contents: impl FnOnce(&mut Ui),
+) -> bool {
     let area =
-        egui::Modal::default_area(egui::Id::new(id)).anchor(Align2::LEFT_BOTTOM, vec2(0., -42.));
-    modal
+        egui::Modal::default_area(egui::Id::new(id)).anchor(Align2::LEFT_BOTTOM, vec2(0., -FOOTER));
+    let frame = theme
+        .social_frame(&ctx.style())
+        .inner_margin(egui::Margin {
+            left: 19,
+            right: 20,
+            top: 1,
+            bottom: 13,
+        })
+        .corner_radius(egui::CornerRadius {
+            ne: 13,
+            ..Default::default()
+        })
+        .shadow(egui::epaint::Shadow::NONE);
+    egui::Modal::new(egui::Id::new(id))
         .area(area)
-        .backdrop_color(Color32::from_black_alpha(78))
-        .frame(
-            theme
-                .social_frame(&ctx.style())
-                .inner_margin(16)
-                .corner_radius(egui::CornerRadius {
-                    ne: 12,
-                    ..Default::default()
-                }),
-        )
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(egui::Frame::NONE)
+        .show(ctx, |ui| {
+            // Leave the active footer at full brightness.
+            let mut bg = ctx.content_rect();
+            bg.max.y -= FOOTER;
+            let p = ui.painter().with_clip_rect(bg);
+            let mut mesh = egui::Mesh::default();
+            for point in [
+                bg.left_top(),
+                bg.right_top(),
+                bg.right_bottom(),
+                bg.left_bottom(),
+            ] {
+                let alpha = if point.x == bg.left() { 196 } else { 80 };
+                mesh.colored_vertex(point, Color32::from_rgba_unmultiplied(8, 7, 13, alpha));
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(2, 3, 0);
+            p.add(mesh);
+            let r = frame
+                .show(ui, |ui| {
+                    theme.apply_social(ui);
+                    ui.set_width(width(ctx));
+                    contents(ui);
+                })
+                .response
+                .rect;
+            let c = theme.social.highlight.unwrap_or(frame.stroke.color);
+            ui.painter().hline(
+                r.left()..=r.right() - 12.,
+                r.top() + 1.,
+                Stroke::new(2_f32, c),
+            );
+        })
+        .backdrop_response
+        .clicked()
 }
 
 pub(crate) fn width(ctx: &Context) -> f32 {
-    (ctx.content_rect().width() - 36.).clamp(220., 410.)
+    (ctx.content_rect().width() - 41.).clamp(180., 405.)
 }
 
 pub(crate) fn back(ui: &mut Ui) -> bool {
-    let r = ui
-        .add_sized([40., 38.], egui::Button::new(""))
-        .on_hover_text("Back");
+    let (rect, r) = ui.allocate_exact_size(vec2(44., 42.), Sense::click());
+    let hot = r.hovered() || r.has_focus();
+    let fill = if hot {
+        ui.visuals().selection.bg_fill
+    } else {
+        ui.visuals().extreme_bg_color
+    };
+    let stroke = if hot {
+        Stroke::new(2_f32, ui.visuals().hyperlink_color)
+    } else {
+        ui.visuals().widgets.inactive.bg_stroke
+    };
+    ui.painter()
+        .rect(rect, 5., fill, stroke, egui::StrokeKind::Inside);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Back"));
-    let c = r.rect.center();
+    let c = rect.center();
     let stroke = Stroke::new(1.8_f32, ui.visuals().hyperlink_color);
     let p = ui.painter();
     p.line_segment([c + vec2(-9., 0.), c + vec2(9., 0.)], stroke);
@@ -60,12 +117,58 @@ pub(crate) fn back(ui: &mut Ui) -> bool {
     r.clicked()
 }
 
-pub(crate) fn title(ui: &mut Ui) {
+pub(crate) fn header(
+    ui: &mut Ui,
+    theme: &Theme,
+    back_visible: bool,
+    profile: impl FnOnce(&mut Ui),
+) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
+    let mut bar = r.expand2(vec2(19., 0.));
+    bar.max.x += 1.;
     let gold = ui.visuals().hyperlink_color;
-    let (r, _) = ui.allocate_exact_size(vec2(31., 38.), Sense::hover());
-    people_icon(ui.painter(), r.center(), gold, 1.9);
-    ui.heading(RichText::new("Social").size(28.).color(gold));
+    let p = ui.painter().with_clip_rect(ui.ctx().content_rect());
+    p.rect_filled(
+        bar,
+        egui::CornerRadius {
+            ne: 12,
+            ..Default::default()
+        },
+        theme.social.header.unwrap_or(ui.visuals().window_fill),
+    );
+    p.hline(
+        bar.x_range(),
+        bar.bottom() - 0.5,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+    let mut close = false;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(r)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            if back_visible {
+                close = back(ui);
+                ui.add_space(9.);
+            }
+            let icon = ui.allocate_exact_size(vec2(34., 38.), Sense::hover()).0;
+            icons::people(ui.painter(), icon.center(), gold, 30.);
+            if r.width() >= 360. || !back_visible {
+                ui.heading(RichText::new("Social").size(29.).color(gold));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), profile);
+        },
+    );
+    close
 }
+
+fn presence(p: &egui::Painter, r: Rect, color: Color32) {
+    let dot = r.right_bottom() - vec2(6., 6.);
+    p.circle_filled(dot, 9., Color32::from_rgb(34, 33, 38));
+    p.circle_filled(dot, 6., color);
+}
+const ONLINE: Color32 = Color32::from_rgb(99, 215, 180);
+const OFFLINE: Color32 = Color32::from_rgb(188, 175, 176);
 
 struct Entry {
     id: String,
@@ -92,31 +195,60 @@ impl Social {
     }
     pub fn toggle(&mut self) {
         self.auto_open = false;
+        self.drawer.rename = None;
         self.drawer.page = Page::List;
         self.drawer.open = !self.drawer.open;
+        self.chat.profile_settings = false;
         self.error.clear();
     }
-    pub fn guide(&self, pad: Option<&'static str>) -> &'static str {
+    pub fn expanded(&self) -> bool {
+        self.active() || self.chat_modal()
+    }
+    fn profile(&mut self, ui: &mut Ui, theme: &Theme, mode: NetworkMode, list: bool) {
+        let selected = list && self.drawer.selected[self.tab as usize].as_deref() == Some(GEAR);
+        if self.profile_view(mode).paint(ui, theme, selected) {
+            self.enter_page(Page::Settings);
+        }
+    }
+    fn profile_view(&self, mode: NetworkMode) -> Profile {
+        let label = if self.cached_name.is_empty() {
+            "Buddy player"
+        } else {
+            &self.cached_name
+        };
+        let state = if mode == NetworkMode::Disabled {
+            "Offline"
+        } else if self.last_invisible {
+            "Invisible"
+        } else {
+            "Online"
+        };
+        Profile {
+            name: label.into(),
+            state,
+            avatar: self.steam_avatar.clone(),
+        }
+    }
+    pub fn chat_context(&mut self, game: Option<&str>, mode: NetworkMode) {
         if self.chat.modal() {
-            return self
-                .chat
-                .hint
-                .unwrap_or("F8  Reply     F9  Quick replies     Esc  Back");
+            self.chat.profile = self.profile_view(mode);
+            self.chat.gamepad = self.device.is_some();
+            self.chat.active_game.clear();
+            self.chat.active_game.push_str(game.unwrap_or_default());
         }
-        if self.roster_active() {
-            return match pad {
-                Some("×  Select     ○  Back") => {
-                    "D-pad Browse    □ Options    × Open    ○ Close"
-                }
-                Some("B  Select     A  Back") => "D-pad Browse    Y Options    B Open    A Close",
-                Some(_) => "D-pad Browse    X Options    A Open    B Close",
-                None => "D-pad Browse    F8 Options    Enter Open    Esc Close",
-            };
+    }
+    pub(super) fn profile_from_chat(&mut self) {
+        self.enter_page(Page::Settings);
+    }
+    fn back_to_list(&mut self) {
+        self.enter_page(Page::List);
+        if std::mem::take(&mut self.chat.profile_settings) {
+            self.drawer.open = false;
         }
-        pad.unwrap_or("Enter  Select     Esc  Back")
     }
     fn enter_page(&mut self, page: Page) {
         self.error.clear();
+        self.drawer.rename = None;
         self.drawer.page = page;
         self.profile_open = false;
     }
@@ -135,12 +267,16 @@ impl Social {
             return false;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            if let Page::Confirm(id) = &self.drawer.page {
+            if self.drawer.rename.take().is_some() {
+                self.error.clear();
+            } else if self.profile_open {
+                self.profile_open = false;
+            } else if let Page::Confirm(id) = &self.drawer.page {
                 self.enter_page(Page::Contact(id.clone()));
             } else if self.drawer.page == Page::List {
                 self.toggle();
             } else {
-                self.enter_page(Page::List);
+                self.back_to_list();
             }
             ctx.memory_mut(|m| m.stop_text_input());
             ctx.request_repaint();
@@ -156,85 +292,19 @@ impl Social {
             });
         }
         let mut network = false;
-        let result = panel(ctx, theme, "buddy-social-drawer").show(ctx, |ui| {
-            theme.apply_social(ui);
-            ui.set_width(width(ctx));
+        let dismissed = panel(ctx, theme, "buddy-social-drawer", |ui| {
             let max_h = (ctx.content_rect().height() - 88.).max(156.);
             let list = self.drawer.page == Page::List;
-            let index = self.tab as usize;
-            ui.horizontal(|ui| {
-                if !list && back(ui) {
-                    self.enter_page(Page::List);
-                }
-                let gold = ui.visuals().hyperlink_color;
-                title(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let selected = list && self.drawer.selected[index].as_deref() == Some(GEAR);
-                    let gear = mini_icon(ui, "gear", selected).on_hover_text("Social settings");
-                    if gear.clicked() {
-                        self.enter_page(Page::Settings);
-                    }
-                    if selected {
-                        ui.painter().rect_stroke(
-                            gear.rect,
-                            5.,
-                            Stroke::new(2_f32, gold),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let label = if self.cached_name.is_empty() {
-                        "Buddy player"
-                    } else {
-                        &self.cached_name
-                    };
-                    let font = TextStyle::Heading.resolve(ui.style());
-                    let state = if mode == NetworkMode::Disabled {
-                        "Offline"
-                    } else if self.last_invisible {
-                        "Invisible"
-                    } else {
-                        "Online"
-                    };
-                    let label_w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            label.to_owned(),
-                            FontId::new(20., font.family.clone()),
-                            gold,
-                        )
-                        .size()
-                        .x;
-                    let width = label_w.clamp(72., (ui.available_width() - 50.).clamp(72., 155.));
-                    let (r, _) = ui.allocate_exact_size(vec2(width, 42.), Sense::hover());
-                    let p = ui.painter().with_clip_rect(r);
-                    p.text(
-                        r.left_top(),
-                        Align2::LEFT_TOP,
-                        label,
-                        FontId::new(20., font.family),
-                        ui.visuals().text_color(),
-                    );
-                    p.text(
-                        r.left_bottom(),
-                        Align2::LEFT_BOTTOM,
-                        state,
-                        FontId::proportional(14.),
-                        ui.visuals().weak_text_color(),
-                    );
-                    if let Some(t) = &self.steam_avatar {
-                        ui.add(egui::Image::new((t.id(), vec2(36., 36.))).corner_radius(5));
-                    } else {
-                        avatar_sized(ui, label, 34.);
-                    }
-                });
-            });
-            ui.separator();
+            if header(ui, theme, !list, |ui| self.profile(ui, theme, mode, list)) {
+                self.back_to_list();
+            }
             if list {
-                network = self.list(ui, mode, max_h);
+                network = self.list(ui, theme, mode, max_h);
             } else {
+                ui.add_space(8.);
                 egui::ScrollArea::vertical()
                     .id_salt("social-action")
-                    .max_height((max_h - 65.).max(80.))
+                    .max_height((max_h - 90.).max(80.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         match &self.drawer.page {
@@ -257,15 +327,13 @@ impl Social {
                 .on_hover_text(&self.error);
             }
         });
-        if result.backdrop_response.clicked() {
+        if dismissed {
             self.toggle();
         }
-        if network {
-            self.enter_page(Page::Settings);
-        }
+        // Keep the initiating page and selection while Networking owns input.
         network
     }
-    fn list(&mut self, ui: &mut Ui, mode: NetworkMode, max_h: f32) -> bool {
+    fn list(&mut self, ui: &mut Ui, theme: &Theme, mode: NetworkMode, max_h: f32) -> bool {
         let friends = self
             .friends
             .as_ref()
@@ -280,48 +348,77 @@ impl Social {
             self.local_name.clone_from(&devices.name);
         }
         let mut change = false;
-        let (left, right) = self.shoulders.unwrap_or(("PgUp", "PgDn"));
         let accent = ui.visuals().hyperlink_color;
+        ui.add_space(8.);
         ui.horizontal(|ui| {
-            let width = ((ui.available_width() - 104.) / 2.).max(60.);
-            for (i, key) in [left, right].iter().enumerate() {
-                if i == 0 {
-                    change |= ui
-                        .add_sized([40., 30.], egui::Button::new(RichText::new(*key).size(14.)))
-                        .clicked();
-                }
-                let tab = if i == 0 { Tab::Friends } else { Tab::Devices };
-                let title = if i == 0 {
-                    format!("Friends {}", friends.friends.len())
-                } else {
-                    format!("Devices {}", devices.peers.len() + 1)
-                };
+            let full = ui.available_width();
+            let gap = ((full - 80. - 286.) / 3.).max(2.);
+            ui.spacing_mut().item_spacing.x = gap;
+            let w = (full - 80. - 3. * gap) / 2.;
+            change |= icons::shoulder(ui, self.device, false);
+            for (tab, label, count) in [
+                (Tab::Friends, "Friends", friends.friends.len()),
+                (Tab::Devices, "Devices", devices.peers.len() + 1),
+            ] {
                 let active = self.tab == tab;
-                let b = ui.add_sized(
-                    [width, 44.],
-                    egui::Button::new(RichText::new(title).size(20.).color(if active {
-                        accent
-                    } else {
-                        ui.visuals().text_color()
-                    }))
-                    .selected(active)
-                    .frame_when_inactive(false),
-                );
-                if active {
-                    ui.painter().hline(
-                        b.rect.shrink(8.).x_range(),
-                        b.rect.bottom(),
-                        Stroke::new(2_f32, accent),
+                let (r, response) = ui.allocate_exact_size(vec2(w, 46.), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{label} {count}"),
+                    )
+                });
+                let p = ui.painter().with_clip_rect(r);
+                if active || response.hovered() {
+                    p.rect_filled(
+                        r,
+                        5.,
+                        theme.social.tab.unwrap_or(ui.visuals().selection.bg_fill),
                     );
                 }
-                change |= b.clicked() && !active;
-                if i == 1 {
-                    change |= ui
-                        .add_sized([40., 30.], egui::Button::new(RichText::new(*key).size(14.)))
-                        .clicked();
+                if active {
+                    p.hline(
+                        r.shrink(2.).x_range(),
+                        r.bottom() - 1.5,
+                        Stroke::new(3_f32, accent),
+                    );
                 }
+                let col = if active {
+                    accent
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let size = if w >= 123. {
+                    24.
+                } else if w >= 95. {
+                    19.
+                } else {
+                    15.
+                };
+                let title = p.layout_no_wrap(
+                    label.into(),
+                    FontId::new(size, TextStyle::Heading.resolve(ui.style()).family),
+                    col,
+                );
+                let n = p.layout_no_wrap(count.to_string(), FontId::proportional(16.), col);
+                let gap = if w >= 123. { 11. } else { 4. };
+                let x = r.center().x - (title.size().x + gap + n.size().x) / 2.;
+                p.galley(
+                    egui::pos2(x + title.size().x + gap, r.center().y - n.size().y / 2.),
+                    n,
+                    col,
+                );
+                p.galley(
+                    egui::pos2(x, r.center().y - title.size().y / 2. - 1.),
+                    title,
+                    col,
+                );
+                change |= response.clicked() && !active;
             }
+            change |= icons::shoulder(ui, self.device, true);
         });
+        ui.add_space(11.);
         let ctx = ui.ctx().clone();
         let press = |k| ctx.input(|i| i.key_pressed(k));
         if change
@@ -380,9 +477,9 @@ impl Social {
                 });
             }
             rows.extend(devices.peers.into_iter().map(|(id, name)| Entry {
+                status: devices.hints.get(&id).copied().unwrap_or_default().status(),
                 id,
                 name,
-                status: "Paired",
                 count: 0,
             }));
         }
@@ -395,7 +492,7 @@ impl Social {
         let accept = press(Key::Enter);
         let mut action = None;
         let mut network = false;
-        let limit = (max_h - 148.).max(84.);
+        let limit = (max_h - 211.).max(50.);
         egui::ScrollArea::vertical()
             .id_salt(("contacts", idx))
             .max_height(limit)
@@ -413,7 +510,13 @@ impl Social {
                 }
                 for item in &rows {
                     let active = selected == item.id;
-                    let r = row(ui, item, active, people);
+                    let r = row(
+                        ui,
+                        item,
+                        active,
+                        people,
+                        devices.hints.get(&item.id).copied().unwrap_or_default(),
+                    );
                     if active && (step != 0 || change) {
                         r.scroll_to_me(None);
                     }
@@ -430,18 +533,37 @@ impl Social {
         let label = if mode == NetworkMode::Disabled {
             "Networking"
         } else if people {
-            "+  Add friend"
+            "Add friend"
         } else {
-            "+  Add device"
+            "Add device"
         };
-        let add = ui.add_sized(
-            [ui.available_width(), 42.],
-            egui::Button::new(RichText::new(label).size(21.).color(accent))
-                .frame_when_inactive(false)
-                .selected(selected == ADD),
+        ui.add_space(3.);
+        let (r, add) = ui.allocate_exact_size(vec2(ui.available_width(), 43.), Sense::click());
+        add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let p = ui.painter();
+        if selected == ADD || add.hovered() {
+            p.rect_filled(r, 7., ui.visuals().selection.bg_fill);
+        }
+        let c = r.left_center() + vec2(23., 0.);
+        if mode != NetworkMode::Disabled {
+            for d in [vec2(7., 0.), vec2(0., 7.)] {
+                p.line_segment([c - d, c + d], Stroke::new(1.7_f32, accent));
+            }
+        }
+        let offset = if mode == NetworkMode::Disabled {
+            15.
+        } else {
+            42.
+        };
+        p.text(
+            r.left_center() + vec2(offset, 0.),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::new(21., TextStyle::Heading.resolve(ui.style()).family),
+            accent,
         );
         if selected == ADD {
-            outline(ui, add.rect);
+            outline(ui, r);
         }
         if add.clicked() || (accept && selected == ADD) {
             if mode == NetworkMode::Disabled {
@@ -497,6 +619,47 @@ impl Social {
             self.enter_page(Page::List);
             return;
         };
+        if !people && device_req.is_none() && !matches!(self.drawer.page, Page::Confirm(_)) {
+            device_card(
+                ui,
+                name,
+                devices.hints.get(&id).copied().unwrap_or_default(),
+            );
+            if let Some(value) = &mut self.drawer.rename {
+                let edit = ui.add_sized(
+                    [ui.available_width(), 40.],
+                    egui::TextEdit::singleline(value)
+                        .hint_text("Device nickname")
+                        .char_limit(64)
+                        .vertical_align(egui::Align::Center),
+                );
+                if std::mem::take(&mut self.name_focus) {
+                    edit.request_focus();
+                }
+                let [cancel, save] = actions(ui, ["Cancel", "Save"]);
+                if cancel {
+                    self.drawer.rename = None;
+                    self.error.clear();
+                } else if (save || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                    && let Some(c) = &self.devices
+                {
+                    self.error = err(c.registry.set_alias(&id, value));
+                    if self.error.is_empty() {
+                        self.drawer.rename = None;
+                        self.enter_page(Page::List);
+                    }
+                }
+            } else {
+                let [rename, forget] = actions(ui, ["Rename", "Forget device"]);
+                if rename {
+                    self.drawer.rename = Some(name.clone());
+                    self.name_focus = true;
+                } else if forget {
+                    self.enter_page(Page::Confirm(id));
+                }
+            }
+            return;
+        }
         ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
         let incoming = friend_req.is_some() || device_req.is_some();
         let confirm = matches!(self.drawer.page, Page::Confirm(_));
@@ -561,18 +724,27 @@ impl Social {
     }
 
     fn preferences(&mut self, ui: &mut Ui, mode: NetworkMode) -> bool {
-        let network = ui.button("Networking");
-        if ui.ctx().memory(|m| m.focused().is_none()) {
-            network.request_focus();
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (i, state) in ["Online", "Invisible", "Offline"].iter().enumerate() {
-                let active = if mode == NetworkMode::Disabled {
-                    2
-                } else {
-                    usize::from(self.last_invisible)
-                };
-                if ui.selectable_label(active == i, *state).clicked() {
+        let w = ui.available_width();
+        let accent = ui.visuals().hyperlink_color;
+        let active = if mode == NetworkMode::Disabled {
+            2
+        } else {
+            usize::from(self.last_invisible)
+        };
+        ui.label(RichText::new("Presence").heading().color(accent));
+        ui.horizontal(|ui| {
+            let width = (w - 2. * ui.spacing().item_spacing.x) / 3.;
+            for (i, label) in ["Online", "Invisible", "Offline"].iter().enumerate() {
+                let b = ui.add_sized(
+                    [width, 42.],
+                    egui::Button::new(*label)
+                        .selected(active == i)
+                        .corner_radius(6),
+                );
+                if active == i && ui.ctx().memory(|m| m.focused().is_none()) {
+                    b.request_focus();
+                }
+                if b.clicked() && active != i {
                     if i == 2 {
                         self.offline_change = Some(true);
                     } else {
@@ -584,35 +756,299 @@ impl Social {
                 }
             }
         });
+        ui.add_space(8.);
+        ui.label(RichText::new("Profile").heading().color(accent));
+        let button = |text: &str| egui::Button::new(text.to_owned()).corner_radius(6);
         if ui
-            .selectable_label(self.steam_sync, "Sync name with Steam")
+            .add_sized(
+                [w, 42.],
+                button(if self.steam_sync {
+                    "Sync name with Steam    ·    On"
+                } else {
+                    "Sync name with Steam    ·    Off"
+                }),
+            )
             .clicked()
         {
             self.set_steam_sync(!self.steam_sync);
         }
         if self.profile_open {
-            let edit = ui.add(egui::TextEdit::singleline(&mut self.friend_name).char_limit(64));
+            let edit = ui.add_sized(
+                [w, 40.],
+                egui::TextEdit::singleline(&mut self.friend_name)
+                    .vertical_align(egui::Align::Center)
+                    .char_limit(64),
+            );
             if std::mem::take(&mut self.name_focus) {
                 edit.request_focus();
             }
-            if ui.button("Save name").clicked()
-                || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-            {
-                self.save_profile_name();
-            }
-        } else if ui.button("Edit profile name").clicked() {
+            ui.horizontal(|ui| {
+                let size = [(w - ui.spacing().item_spacing.x) / 2., 42.];
+                if ui.add_sized(size, button("Cancel")).clicked() {
+                    self.profile_open = false;
+                }
+                if ui.add_sized(size, button("Save name")).clicked()
+                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
+                    self.save_profile_name();
+                }
+            });
+        } else if ui
+            .add_sized([w, 42.], button("Edit profile name"))
+            .clicked()
+        {
             self.friend_name = self.cached_name.clone();
             self.profile_open = true;
             self.name_focus = true;
         }
-        network.clicked()
+        ui.add_space(7.);
+        ui.separator();
+        ui.add_sized([w, 42.], button("Networking")).clicked()
     }
 }
 
+impl DeviceHint {
+    fn color(self) -> Color32 {
+        match self.online {
+            Some(true) => ONLINE,
+            Some(false) => OFFLINE,
+            None => Color32::GRAY,
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Profile {
+    name: String,
+    state: &'static str,
+    avatar: Option<egui::TextureHandle>,
+}
+impl Profile {
+    pub(crate) fn paint(&self, ui: &mut Ui, theme: &Theme, selected: bool) -> bool {
+        let label = &self.name;
+        let state = self.state;
+        let gold = ui.visuals().hyperlink_color;
+        let style = ui.visuals();
+        let normal = style.widgets.inactive.bg_stroke;
+        let active = style.selection.bg_fill;
+        let portrait = ui.available_width() >= 95.;
+        let name = ui.painter().layout_no_wrap(
+            label.to_string(),
+            FontId::new(22., TextStyle::Heading.resolve(ui.style()).family),
+            ui.visuals().text_color(),
+        );
+        let status = ui.painter().layout_no_wrap(
+            state.into(),
+            FontId::proportional(15.),
+            ui.visuals().weak_text_color(),
+        );
+        let text_w = name
+            .size()
+            .x
+            .max(status.size().x)
+            .min((ui.available_width() - 104.).clamp(0., 140.));
+        let w = if portrait { 104. + text_w } else { 44. };
+        let (r, b) = ui.allocate_exact_size(vec2(w, 46.), Sense::click());
+        b.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Social settings")
+        });
+        let p = ui.painter();
+        let settings = Rect::from_center_size(r.right_center() - vec2(22., 0.), vec2(44., 42.));
+        let hot = selected || b.hovered() || b.has_focus();
+        p.rect(
+            settings,
+            5.,
+            if hot {
+                active
+            } else {
+                ui.visuals().extreme_bg_color
+            },
+            if hot {
+                Stroke::new(2_f32, gold)
+            } else {
+                normal
+            },
+            egui::StrokeKind::Inside,
+        );
+        icons::gear(p, settings.center(), gold);
+        if portrait {
+            let picture = Rect::from_center_size(r.left_center() + vec2(19., 0.), vec2(38., 38.));
+            let radius = theme.social.avatar_radius.unwrap_or(5);
+            if let Some(t) = &self.avatar {
+                egui::Image::from_texture((t.id(), picture.size()))
+                    .corner_radius(radius)
+                    .paint_at(ui, picture);
+            } else {
+                p.rect_filled(picture, radius, active);
+                p.text(
+                    picture.center(),
+                    Align2::CENTER_CENTER,
+                    label.chars().next().unwrap_or('?'),
+                    FontId::proportional(20.),
+                    gold,
+                );
+            }
+            p.rect_stroke(
+                picture,
+                radius,
+                Stroke::new(1_f32, Color32::from_white_alpha(36)),
+                egui::StrokeKind::Inside,
+            );
+            presence(p, picture, if state == "Online" { ONLINE } else { OFFLINE });
+            let clip = Rect::from_min_size(r.min + vec2(45., 0.), vec2(text_w, 46.));
+            let p = p.with_clip_rect(clip);
+            p.galley(clip.left_top() + vec2(0., 1.), name, gold);
+            p.galley(
+                clip.left_bottom() - vec2(0., status.size().y + 1.),
+                status,
+                gold,
+            );
+        }
+        b.clicked()
+    }
+}
+pub(crate) fn title(ui: &mut Ui, name: &str, color: Color32, caption: &str) {
+    let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let p = ui.painter();
+    let ink = ui.visuals().text_color();
+    let dim = ui.visuals().weak_text_color();
+    let gold = ui.visuals().hyperlink_color;
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    let family = TextStyle::Heading.resolve(ui.style()).family;
+    let x = if !caption.is_empty() && heading.width() > 320. {
+        let cap = p.text(
+            heading.right_center(),
+            Align2::RIGHT_CENTER,
+            caption,
+            FontId::proportional(17.),
+            dim,
+        );
+        cap.left() - 13.
+    } else {
+        heading.right() - 8.
+    };
+    let text = p.layout_no_wrap(name.into(), FontId::new(27., family.clone()), ink);
+    let dot = (heading.left() + text.size().x + 14.).min(x - 30.);
+    p.with_clip_rect(Rect::from_min_max(
+        heading.min,
+        egui::pos2(dot - 9., heading.bottom()),
+    ))
+    .galley(
+        heading.left_center() - vec2(0., text.size().y / 2.),
+        text,
+        ink,
+    );
+    p.circle_filled(egui::pos2(dot, heading.center().y), 5.5, color);
+    let end = egui::pos2(x, heading.center().y);
+    p.hline(dot + 16. ..=x, end.y, line);
+    p.add(egui::Shape::closed_line(
+        vec![
+            end - vec2(5., 0.),
+            end - vec2(0., 5.),
+            end + vec2(5., 0.),
+            end + vec2(0., 5.),
+        ],
+        Stroke::new(1_f32, gold),
+    ));
+}
+fn device_card(ui: &mut Ui, name: &str, info: DeviceHint) {
+    use buddy_widgets::connections::Device;
+    title(ui, name, info.color(), "Device details");
+    let ink = ui.visuals().text_color();
+    let dim = ui.visuals().weak_text_color();
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    let family = TextStyle::Heading.resolve(ui.style()).family;
+    ui.add_space(9.);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        r,
+        8.,
+        ui.visuals().window_fill,
+        line,
+        egui::StrokeKind::Inside,
+    );
+    let icon = Rect::from_center_size(r.left_center() + vec2(52., 0.), vec2(78., 78.));
+    info.kind.paint(
+        p,
+        Rect::from_center_size(icon.center(), vec2(66., 66.)),
+        ink,
+    );
+    presence(p, icon, info.color());
+    let label = match info.kind {
+        Device::SteamDesktop => "SteamOS · Desktop",
+        Device::SteamHandheld => "SteamOS · Handheld",
+        Device::LinuxDesktop => "Linux · Desktop",
+        Device::LinuxLaptop => "Linux · Laptop",
+        Device::MacDesktop => "macOS · Desktop",
+        Device::MacLaptop => "macOS · Laptop",
+        Device::WindowsDesktop => "Windows · Desktop",
+        Device::WindowsLaptop => "Windows · Laptop",
+        Device::Unknown => info.status(),
+    };
+    let area = r.shrink(10.);
+    let p = p.with_clip_rect(area);
+    p.text(
+        r.left_center() + vec2(105., -15.),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::new(24., family),
+        ink,
+    );
+    p.text(
+        r.left_center() + vec2(105., 17.),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(16.),
+        dim,
+    );
+    // Keep room for future sync state without implying a successful sync.
+    ui.add_space(46.);
+}
+
+fn actions(ui: &mut Ui, labels: [&str; 2]) -> [bool; 2] {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.;
+        let w = (ui.available_width() - 10.) / 2.;
+        labels.map(|label| action(ui, label, w, None))
+    })
+    .inner
+}
+
+pub(crate) fn action(ui: &mut Ui, label: &str, w: f32, selected: Option<bool>) -> bool {
+    let (r, b) = ui.allocate_exact_size(vec2(w, 47.), Sense::click());
+    b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if selected.is_none() && ui.ctx().memory(|m| m.focused().is_none()) {
+        b.request_focus();
+    }
+    let hot = selected.unwrap_or_else(|| b.has_focus() || b.hovered());
+    let gold = ui.visuals().hyperlink_color;
+    let col = if hot { gold } else { ui.visuals().text_color() };
+    if hot {
+        ui.painter()
+            .rect_filled(r, 6., ui.visuals().selection.bg_fill);
+        outline(ui, r);
+    } else {
+        ui.painter().rect(
+            r,
+            6.,
+            ui.visuals()
+                .window_fill
+                .lerp_to_gamma(ui.visuals().text_color(), 0.05),
+            ui.visuals().widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let font = FontId::proportional(if w < 105. { 14. } else { 16. });
+    let text = ui.painter().layout(label.to_owned(), font, col, w - 6.);
+    ui.painter()
+        .with_clip_rect(r)
+        .galley(r.center() - text.size() / 2., text, col);
+    b.clicked()
+}
 fn outline(ui: &Ui, r: Rect) {
     let gold = ui.visuals().hyperlink_color;
     ui.painter()
-        .rect_stroke(r, 6., Stroke::new(2_f32, gold), egui::StrokeKind::Inside);
+        .rect_stroke(r, 7., Stroke::new(2_f32, gold), egui::StrokeKind::Inside);
     let p = r.left_center();
     ui.painter().add(egui::Shape::convex_polygon(
         vec![
@@ -625,9 +1061,9 @@ fn outline(ui: &Ui, r: Rect) {
         Stroke::NONE,
     ));
 }
-fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool) -> egui::Response {
+fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) -> egui::Response {
     use buddy_widgets::connections::Device;
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 77.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 83.), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -638,15 +1074,15 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool) -> egui::Response 
     let p = ui.painter();
     let gold = ui.visuals().hyperlink_color;
     if active || response.hovered() {
-        p.rect_filled(r, 6., ui.visuals().selection.bg_fill);
+        p.rect_filled(r, 7., ui.visuals().selection.bg_fill);
     }
     if active {
         outline(ui, r);
     }
-    let center = r.left_center() + vec2(41., 0.);
-    let rect = Rect::from_center_size(center, vec2(48., 48.));
+    let center = r.left_center() + vec2(44., 0.);
+    let rect = Rect::from_center_size(center, vec2(54., 54.));
     if people {
-        p.rect_filled(rect, 7., ui.visuals().extreme_bg_color);
+        p.rect_filled(rect, 10., ui.visuals().extreme_bg_color);
         p.text(
             center,
             Align2::CENTER_CENTER,
@@ -658,26 +1094,25 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool) -> egui::Response 
         let icon = if item.id == LOCAL {
             Device::local()
         } else {
-            Device::Unknown
+            hint.kind
         };
         icon.paint(p, rect, ui.visuals().text_color());
     }
     let color = match item.status {
-        "Online" | "This device" => Color32::from_rgb(99, 212, 182),
-        "Offline" => ui.visuals().weak_text_color(),
+        "Online" | "This device" => ONLINE,
+        "Offline" => OFFLINE,
         _ => gold,
     };
-    let dot = rect.right_bottom() - vec2(3., 4.);
-    p.circle(dot, 7., color, Stroke::new(2_f32, ui.visuals().panel_fill));
+    presence(p, rect, color);
     let right = r.right() - if item.count > 0 { 51. } else { 12. };
-    let area = Rect::from_min_max(r.min + vec2(82., 0.), egui::pos2(right, r.bottom()));
+    let area = Rect::from_min_max(r.min + vec2(87., 0.), egui::pos2(right, r.bottom()));
     let name = TextStyle::Heading.resolve(ui.style());
     let painter = p.with_clip_rect(area);
     painter.text(
         area.left_top() + vec2(0., 10.),
         Align2::LEFT_TOP,
         &item.name,
-        FontId::new(23., name.family),
+        FontId::new(24., name.family),
         if active {
             gold
         } else {
@@ -693,7 +1128,7 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool) -> egui::Response 
     );
     if item.count > 0 {
         let at = r.right_center() - vec2(26., 0.);
-        p.circle_filled(at, 14., gold);
+        p.circle_filled(at, 13., gold);
         p.text(
             at,
             Align2::CENTER_CENTER,
@@ -737,6 +1172,7 @@ fn roster_tracks_contacts_across_tabs_and_rejects_self_removal() {
     };
     assert_eq!(step(Key::PageDown), (true, true, Some(LOCAL.into())));
     assert_eq!(step(Key::F8), (true, true, Some(LOCAL.into())));
+    assert_eq!(step(Key::Enter), (true, true, Some(LOCAL.into())));
     assert_eq!(step(Key::ArrowDown), (true, true, Some(ADD.into())));
     assert!(!step(Key::ArrowLeft).0);
     assert_eq!(step(Key::ArrowRight), (true, true, Some(ADD.into())));

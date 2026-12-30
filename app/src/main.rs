@@ -727,6 +727,38 @@ fn footer_keeps_both_versions_and_api() {
     }
 }
 
+fn footer_game(ui: &mut egui::Ui, icon: &egui::TextureHandle, name: &str) -> egui::Response {
+    use egui::{Color32, TextStyle, vec2};
+    if ui.spacing().interact_size.y < 36. {
+        return ui.add(game_button(icon, name));
+    }
+    let label = ui.painter().layout_no_wrap(
+        name.into(),
+        TextStyle::Body.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    let width = (label.size().x + 33.).min((ui.available_width() * 0.32).max(28.));
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 30.), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    let p = ui.painter().with_clip_rect(rect);
+    let color = if r.hovered() || r.has_focus() {
+        ui.visuals().hyperlink_color
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    egui::Image::from_texture((icon.id(), vec2(27., 27.)))
+        .corner_radius(6)
+        .paint_at(
+            ui,
+            egui::Rect::from_center_size(rect.left_center() + vec2(13.5, 0.), vec2(27., 27.)),
+        );
+    p.galley(
+        rect.left_center() + vec2(33., -label.size().y / 2.),
+        label,
+        color,
+    );
+    r
+}
 fn game_button<'a>(icon: &'a egui::TextureHandle, name: &str) -> egui::Button<'a> {
     egui::Button::image_and_text(
         egui::Image::from_texture((icon.id(), egui::vec2(16., 16.))),
@@ -979,8 +1011,7 @@ impl eframe::App for App {
             input,
             self.manager || popup || self.network.open || modal || self.social.active(),
         );
-        self.social.hint(self.pad.chat_hint);
-        self.social.shoulders = self.pad.shoulders;
+        self.social.device = self.pad.device.filter(|_| !self.pad.keyboard);
         if chat {
             return;
         }
@@ -1052,6 +1083,10 @@ impl eframe::App for App {
         self.watch(ctx);
         self.social
             .update(ctx, &self.root, self.network.mode(), &self.installed);
+        self.social.chat_context(
+            self.preview.as_ref().map(|view| view.name.as_str()),
+            self.network.mode(),
+        );
         let handling_chat =
             self.social.chat_modal() || self.social.offer_active() || self.social.active();
         if let Some(open) = self
@@ -1100,24 +1135,12 @@ impl eframe::App for App {
             let mut switch = None;
             let mut manage = false;
             let popup_was_open = egui::Popup::is_any_open(ctx);
+            let expanded = self.social.expanded();
             egui::TopBottomPanel::bottom("embedded-platform-status")
-                .frame(self.theme.footer_frame(&ctx.style(), true))
-                .exact_height(if self.social.active() || self.social.chat_modal() {
-                    40.
-                } else {
-                    22.
-                })
+                .frame(self.theme.status_frame(&ctx.style(), true, expanded))
+                .exact_height(self.theme.footer_height(expanded))
                 .show(ctx, |ui| {
-                    self.theme.apply_footer(ui, true);
-                    if self.social.active() || self.social.chat_modal() {
-                        ui.spacing_mut().interact_size.y = 36.;
-                        ui.style_mut()
-                            .text_styles
-                            .insert(egui::TextStyle::Button, egui::FontId::proportional(17.));
-                        ui.style_mut()
-                            .text_styles
-                            .insert(egui::TextStyle::Body, egui::FontId::proportional(17.));
-                    }
+                    self.theme.status_style(ui, true, expanded);
                     ui.horizontal(|ui| {
                         if self.social.footer(ui, &self.theme, self.network.mode()) {
                             self.network.open = true;
@@ -1136,7 +1159,7 @@ impl eframe::App for App {
                                 p.manifest.id == view.id && p.manifest.version == view.version
                             }),
                         );
-                        let select = ui.add(game_button(&icon, &view.name));
+                        let select = footer_game(ui, &icon, &view.name);
                         if self.pad.switch {
                             egui::Popup::open_id(ctx, egui::Popup::default_response_id(&select));
                         }
@@ -1170,8 +1193,8 @@ impl eframe::App for App {
                                 self.network.open = true;
                                 ctx.request_repaint();
                             }
-                            if self.social.active() || self.social.chat_modal() {
-                                ui.label(self.social.guide(self.pad.family));
+                            if expanded {
+                                self.social.guide(ui);
                                 return;
                             }
                             let (full, compact) = version_labels(&view.name, &view.version);
@@ -1325,10 +1348,12 @@ impl eframe::App for App {
                     });
                 });
             });
+        let expanded = self.social.expanded();
         egui::TopBottomPanel::bottom("status")
-            .frame(self.theme.footer_frame(&ctx.style(), false))
+            .frame(self.theme.status_frame(&ctx.style(), false, expanded))
+            .exact_height(self.theme.footer_height(expanded))
             .show(ctx, |ui| {
-                self.theme.apply_footer(ui, false);
+                self.theme.status_style(ui, false, expanded);
                 ui.horizontal(|ui| {
                     if self.social.footer(ui, &self.theme, self.network.mode()) {
                         self.network.open = true;
@@ -1339,6 +1364,12 @@ impl eframe::App for App {
                             self.social.network_error(e.to_string());
                         }
                         ctx.request_repaint();
+                    }
+                    if expanded {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.social.guide(ui)
+                        });
+                        return;
                     }
                     ui.separator();
                     if let Some(transfer) = &self.transfer {

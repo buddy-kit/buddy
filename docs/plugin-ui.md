@@ -101,9 +101,9 @@ The same rule can opt into compact game and manager footers. Add these declarati
 --buddy-footer-font-size: 13px;
 ```
 
-The background enables styling. The size defaults to 13px and accepts 11–14px.
+The background enables styling. The size defaults to 13px and accepts 11–16px.
 The footer uses the proportional body font, palette colors and a compact game
-button. The game popup retains its heading font. Without a valid footer block
+button. The game popup uses the body font. Without a valid footer block
 Buddy preserves the previous appearance, including the manager progress bar.
 
 Include an optional licensed `buddy-heading.ttf` for headings and buttons.
@@ -116,10 +116,38 @@ select and east to go back. The right stick scrolls. Custom catalog URLs
 require text input. Linux uses SDL2 when available, Windows uses XInput
 and macOS uses Game Controller.
 
-### Host social menu (0.4 RC1)
+### Host social drawer
 
-Buddy renders the Friends and Devices tabs in its own footer for the manager and hosted games. Friends require explicit bilateral acceptance; the friend-only protocol is not a private device grant. Plugins read the shared friend roster from the SDK and register their own game peer identity. They may keep game-specific consent controls; they must never automatically grant telemetry or recording access. The social popup uses the game chooser palette and fonts. Both tabs use the same bounded width based on the profile and roster. Devices includes this computer first. Only remote entries have removal controls. The device tab controls a compatible SDK network worker via its local control endpoint. No plugin should render a second generic contacts menu in the embedded view.
+Buddy owns Social in the footer of both the manager and hosted games. Press
+R3 or F7 to open it. Use the shoulders or Page Up and Page Down to switch
+between Friends and Devices. The drawer remembers the selected row on each
+tab. Open your profile or its gear to change presence, name or networking.
 
+Devices lists this computer first. Opening it goes to Networking and Back
+returns to Devices. Remote device cards can show a type and status reported
+by a plugin. Rename sets a local nickname. Forget requires confirmation.
+Neither an online indicator nor a device name implies that data has synced.
+
+Friends require bilateral acceptance. A friend connection grants no private
+device access. Plugins use the SDK roster and register their own game peer
+identity. Keep game-specific consent controls in the plugin and require
+explicit consent to share telemetry or recordings. Leave generic contacts
+and device pairing to the host.
+
+To style the drawer, add any of these optional properties to the plugin
+palette. The avatar radius accepts whole pixels from 0 to 19. Buddy draws
+the controls and focus indicators and expands the footer while Social is open.
+
+```css
+--buddy-social-background: #201F25;
+--buddy-social-header: #262329;
+--buddy-social-edge: #89653E;
+--buddy-social-highlight: #BE904F;
+--buddy-social-tab: #513C2E;
+--buddy-social-focus: #523629;
+--buddy-social-footer: #17161C;
+--buddy-social-avatar-radius: 10px;
+```
 
 ### Global friend history
 
@@ -195,6 +223,14 @@ Start-menu executable-path AppID, macOS uses the Buddy bundle identifier.
 
 
 ### Compact chat and replies
+
+With a controller, move down from the latest message or use the north face
+button to select one of three suggested replies. The west button quotes the
+selected message. Suggestions use the last message or quote, the direction
+and age of a share, and the active game after six hours of silence. They
+stay fixed while selected. Review the draft before sending. With a keyboard
+or mouse, the same row becomes a text field. Enter submits a focused draft.
+Changing input methods keeps the draft.
 
 The card body uses bounded typed metadata and a fixed-height host layout, not executable plugin markup.
 One Hero cell and up to six inventory/talent cells are supported (per-icon and total PNG limits apply).

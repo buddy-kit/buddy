@@ -67,7 +67,10 @@ struct Offer {
 type StageResult = (String, PathBuf, anyhow::Result<ShareCard>);
 pub struct ChatUi {
     pub inline: bool,
-    pub hint: Option<&'static str>,
+    pub gamepad: bool,
+    pub active_game: String,
+    pub profile: crate::social_ui::drawer::Profile,
+    pub profile_settings: bool,
     panel: couch::Panel,
     peer: Option<(String, String)>,
     text: String,
@@ -101,7 +104,10 @@ impl Default for ChatUi {
         Self {
             peer: None,
             inline: false,
-            hint: None,
+            gamepad: false,
+            active_game: String::new(),
+            profile: Default::default(),
+            profile_settings: false,
             panel: Default::default(),
             text: String::new(),
             history: vec![],
@@ -540,28 +546,37 @@ impl ChatUi {
     ) {
         theme.apply_social(ui);
         ui.spacing_mut().item_spacing.y = 2.;
-        ui.horizontal(|ui| {
-            let online = c.snapshot().online.contains(peer);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
-            ui.painter().circle_filled(
-                r.center(),
-                3.,
-                if online {
-                    egui::Color32::from_rgb(74, 180, 118)
-                } else {
-                    ui.visuals().weak_text_color()
-                },
-            );
-            ui.add(
-                egui::Label::new(egui::RichText::new(name).heading().size(if self.inline {
-                    24.
-                } else {
-                    15.
-                }))
-                .truncate(),
-            );
-        });
-        ui.separator();
+        if self.inline {
+            let color = if c.snapshot().online.contains(peer) {
+                egui::Color32::from_rgb(99, 212, 182)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            crate::social_ui::drawer::title(ui, name, color, "");
+        } else {
+            ui.horizontal(|ui| {
+                let online = c.snapshot().online.contains(peer);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
+                ui.painter().circle_filled(
+                    r.center(),
+                    3.,
+                    if online {
+                        egui::Color32::from_rgb(74, 180, 118)
+                    } else {
+                        ui.visuals().weak_text_color()
+                    },
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(name).heading().size(if self.inline {
+                        24.
+                    } else {
+                        15.
+                    }))
+                    .truncate(),
+                );
+            });
+            ui.separator();
+        }
         let height = (ui.available_height()
             - self.reserve()
             - if self.reply_target.is_some() { 22. } else { 0. })
@@ -609,7 +624,7 @@ impl ChatUi {
                     }
                     if action.reply {
                         self.reply_target = Some(m.id.clone());
-                        self.reply_focus = !self.inline;
+                        self.reply_focus = !self.inline || !self.gamepad;
                         ui.ctx().request_repaint();
                     }
                     if let Some(jump) = action.jump {

@@ -17,11 +17,37 @@ use std::{
 };
 use tokio::sync::mpsc;
 pub(crate) mod drawer;
+mod icons;
+
+#[derive(Clone, Copy, Default)]
+struct DeviceHint {
+    kind: buddy_widgets::connections::Device,
+    online: Option<bool>,
+}
+impl DeviceHint {
+    fn read(store: &DeviceStore, id: &str) -> Self {
+        let Some((kind, age)) = store.observed_device(id) else {
+            return Self::default();
+        };
+        Self {
+            kind: serde_json::from_value(serde_json::Value::String(kind)).unwrap_or_default(),
+            online: Some(age < Duration::from_secs(24)),
+        }
+    }
+    fn status(self) -> &'static str {
+        match self.online {
+            Some(true) => "Online",
+            Some(false) => "Offline",
+            None => "Paired",
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct Devices {
     name: String,
     peers: BTreeMap<String, String>,
+    hints: BTreeMap<String, DeviceHint>,
     invite: Option<Published>,
     pending: Option<PairRequest>,
     message: String,
@@ -39,6 +65,7 @@ enum DeviceEvent {
     Done(anyhow::Result<String>),
 }
 struct DeviceController {
+    registry: DeviceStore,
     plugin: String,
     tx: mpsc::Sender<DeviceCommand>,
     state: Arc<Mutex<Devices>>,
@@ -48,6 +75,7 @@ impl DeviceController {
         let control = root.join("network-control").join(plugin);
         let store_root = root.join("devices");
         let store = DeviceStore::at(store_root.clone());
+        let registry = store.clone();
         let client = Client::new(&control);
         let (tx, mut commands) = mpsc::channel(16);
         let state = Arc::new(Mutex::new(Devices {
@@ -68,17 +96,21 @@ impl DeviceController {
                         _ = tick.tick() => {
                             let available = client.ping().await.is_ok();
                             let pending = if available {client.pending().await.ok().flatten()} else {None};
+                            let mut hints=BTreeMap::new();
                             let peers = store.trusted_devices().unwrap_or_default().into_iter()
                                 .map(|id| {
                                     let label = std::fs::read_to_string(store_root.join("names").join(&id))
                                         .ok().and_then(|v| buddy_net::device_identity::normalize(&v).ok())
                                         .unwrap_or_else(|| format!("Device {}", short(&id)));
-                                    (id, label)
+                                    hints.insert(id.clone(),DeviceHint::read(&store,&id));
+                                    let label=store.alias(&id).unwrap_or(label);
+                                    (id,label)
                                 }).collect();
                             let mut state = output.lock().unwrap();
                             state.ready = available;
                             state.name = store.name();
                             state.peers = peers;
+                            state.hints = hints;
                             state.pending = pending;
                             if state.invite.as_ref().is_some_and(|v| !v.valid()) {state.invite = None;}
                             if available && state.message == "Waiting for the shared device service…" {state.message.clear();}
@@ -126,6 +158,7 @@ impl DeviceController {
             });
         })?;
         Ok(Self {
+            registry,
             plugin: plugin.into(),
             tx,
             state,
@@ -163,7 +196,7 @@ pub struct Social {
     pending_device: Option<String>,
     auto_open: bool,
     drawer: drawer::Drawer,
-    pub shoulders: Option<(&'static str, &'static str)>,
+    pub device: Option<crate::pad::Device>,
     add_focus: bool,
     profile_open: bool,
     name_focus: bool,
@@ -197,7 +230,7 @@ impl Default for Social {
             pending_device: None,
             auto_open: false,
             drawer: Default::default(),
-            shoulders: None,
+            device: None,
             add_focus: false,
             profile_open: false,
             name_focus: false,
@@ -341,9 +374,6 @@ impl Social {
         self.last_pending = pending;
         self.pending_device = device;
     }
-    pub fn hint(&mut self, hint: Option<&'static str>) {
-        self.chat.hint = hint;
-    }
     pub fn chat_modal(&self) -> bool {
         self.chat.modal()
     }
@@ -357,11 +387,17 @@ impl Social {
         theme: &Theme,
         installed: &[plugins::Installed],
     ) -> Option<crate::chat_ui::OpenShared> {
+        if self.chat.profile_settings {
+            return None;
+        }
         let was_chat = self.chat.modal();
         let open = self
             .chat
             .show(ctx, root, self.friends.as_ref(), theme, installed);
         if was_chat && !self.chat.modal() {
+            if self.chat.profile_settings {
+                self.profile_from_chat();
+            }
             self.drawer.open = true;
             self.drawer.returning = true;
             ctx.request_repaint();
@@ -379,7 +415,7 @@ impl Social {
             usize::from(self.last_pending.is_some()) + usize::from(self.pending_device.is_some());
         let total = self.chat.unread_count();
         let show_badge = total + pending > 0;
-        let response = social_button(ui, show_badge)
+        let response = social_button(ui, show_badge, self.expanded())
             .on_hover_text(format!("Friends and devices • {total} unread • R3 / F7"));
         if show_badge {
             let pos = egui::pos2(response.rect.right() - 11., response.rect.center().y);
@@ -447,7 +483,7 @@ impl Social {
     }
     fn add_contents(&mut self, ui: &mut egui::Ui) {
         let focus = std::mem::take(&mut self.add_focus);
-        if self.chat.hint.is_some() {
+        if self.device.is_some() {
             ui.weak("Up/down Letter    Right Next    Left Delete");
         }
         match self.tab {
@@ -468,7 +504,7 @@ impl Social {
                         let enter = code_edit(ui, &mut self.friend_code, focus);
                         let ready = !s.busy && invites::normalize(&self.friend_code).is_ok();
                         if ui
-                            .add_enabled_ui(ready, |ui| mini_icon(ui, "check", false))
+                            .add_enabled_ui(ready, |ui| check_button(ui))
                             .inner
                             .clicked()
                             || (ready && enter)
@@ -499,7 +535,7 @@ impl Social {
                         let ready =
                             s.ready && !s.busy && invites::normalize(&self.device_code).is_ok();
                         if ui
-                            .add_enabled_ui(ready, |ui| mini_icon(ui, "check", false))
+                            .add_enabled_ui(ready, |ui| check_button(ui))
                             .inner
                             .clicked()
                             || (ready && enter)
@@ -515,72 +551,65 @@ impl Social {
     }
 }
 
-fn social_button(ui: &mut egui::Ui, badge: bool) -> egui::Response {
+fn social_button(ui: &mut egui::Ui, badge: bool, active: bool) -> egui::Response {
+    use egui::{Color32, Stroke, StrokeKind, vec2};
     let font = egui::TextStyle::Button.resolve(ui.style());
+    let large = ui.spacing().interact_size.y >= 36.;
     let label = ui
         .painter()
-        .layout_no_wrap("Social".into(), font, egui::Color32::PLACEHOLDER);
-    let margin = if badge { 24. } else { 7. };
-    let size = egui::vec2(23. + label.size().x + margin, 18.);
-    let r = ui.add_sized(size, egui::Button::new(""));
+        .layout_no_wrap("Social".into(), font, Color32::PLACEHOLDER);
+    let (offset, h) = if active {
+        (44., 37.)
+    } else if large {
+        (44., 30.)
+    } else {
+        (23., 18.)
+    };
+    let margin = if badge {
+        28.
+    } else if large {
+        12.
+    } else {
+        7.
+    };
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(offset + label.size().x + margin, h),
+        egui::Sense::click(),
+    );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Social"));
     let p = ui.painter();
-    let color = ui.style().interact(&r).fg_stroke.color;
-    let c = r.rect.left_center() + egui::vec2(11., 0.);
-    people_icon(p, c, color, 1.);
+    let highlight = active || r.hovered() || r.has_focus();
+    let color = if highlight {
+        ui.visuals().hyperlink_color
+    } else {
+        ui.visuals().text_color()
+    };
+    if highlight {
+        let fill = ui.visuals().selection.bg_fill;
+        p.rect(
+            rect,
+            5.,
+            fill,
+            Stroke::new(1_f32, fill.lerp_to_gamma(color, 0.42)),
+            StrokeKind::Inside,
+        );
+    }
+    icons::people(
+        p,
+        rect.left_center() + vec2(if large { 24. } else { 11. }, 0.),
+        color,
+        if large { 24. } else { 15. },
+    );
     p.galley(
-        r.rect.left_center() + egui::vec2(23., -label.size().y / 2.),
+        rect.left_center() + vec2(offset, -label.size().y / 2.),
         label,
         color,
     );
     r
 }
 
-fn people_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, scale: f32) {
-    let stroke = egui::Stroke::new(1.25_f32 * scale, color);
-    for (x, y, radius) in [(-2., -3., 2.2), (3.5, -2., 1.7)] {
-        p.circle_stroke(c + egui::vec2(x, y) * scale, radius * scale, stroke);
-    }
-    for (x, y, w) in [(-2., 4.5, 4.), (4.5, 4.5, 1.8)] {
-        let points = [
-            (-w, 0.),
-            (-w * 0.8, -2.4),
-            (0., -3.1),
-            (w * 0.8, -2.4),
-            (w, 0.),
-        ];
-        p.add(egui::Shape::line(
-            points
-                .into_iter()
-                .map(|(a, b)| c + egui::vec2(x + a, y + b) * scale)
-                .collect(),
-            stroke,
-        ));
-    }
-}
-
 fn err(result: anyhow::Result<()>) -> String {
     result.err().map(|e| e.to_string()).unwrap_or_default()
-}
-fn avatar_sized(ui: &mut egui::Ui, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let fill = ui.visuals().widgets.inactive.bg_fill;
-    let stroke = ui.visuals().widgets.inactive.bg_stroke;
-    ui.painter()
-        .circle(rect.center(), size / 2. - 1., fill, stroke);
-    let initial = name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .collect::<String>();
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(size * 0.48),
-        ui.visuals().text_color(),
-    );
 }
 fn invite_row(
     ui: &mut egui::Ui,
@@ -800,58 +829,18 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     );
     enter
 }
-fn mini_icon(ui: &mut egui::Ui, icon: &str, selected: bool) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new("")
-            .selected(selected)
-            .min_size(egui::vec2(36., 36.)),
-    );
-    let color = ui.style().interact(&r).fg_stroke.color;
+fn check_button(ui: &mut egui::Ui) -> egui::Response {
+    let r = ui.add_sized([36., 36.], egui::Button::new(""));
     let c = r.rect.center();
-    let p = ui.painter();
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        p.line_segment([c + egui::vec2(a.0, a.1), c + egui::vec2(b.0, b.1)], stroke);
-    };
-    match icon {
-        "plus" => {
-            line((-5., 0.), (5., 0.));
-            line((0., -5.), (0., 5.));
-        }
-        "check" => {
-            line((-5., 0.), (-1., 4.));
-            line((-1., 4.), (6., -4.));
-        }
-        "close" => {
-            line((-4., -4.), (4., 4.));
-            line((-4., 4.), (4., -4.));
-        }
-        "chat" => {
-            line((-6., -4.), (6., -4.));
-            line((6., -4.), (6., 3.));
-            line((6., 3.), (0., 3.));
-            line((0., 3.), (-4., 6.));
-            line((-4., 6.), (-4., 3.));
-            line((-4., 3.), (-6., 3.));
-            line((-6., 3.), (-6., -4.));
-        }
-        "pencil" => {
-            line((-5., 5.), (4., -4.));
-            line((-5., 5.), (-2., 5.));
-            line((-5., 5.), (-5., 2.));
-            line((-2., 5.), (6., -3.));
-            line((4., -4.), (6., -3.));
-        }
-        _ => {
-            p.circle_stroke(c, 4.5, stroke);
-            p.circle_stroke(c, 1.8, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::TAU / 8.;
-                let d = egui::vec2(a.cos(), a.sin());
-                p.line_segment([c + d * 4.5, c + d * 6.4], stroke);
-            }
-        }
-    }
+    let stroke = egui::Stroke::new(1.5_f32, ui.style().interact(&r).fg_stroke.color);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            c + egui::vec2(-5., 0.),
+            c + egui::vec2(-1., 4.),
+            c + egui::vec2(6., -4.),
+        ],
+        stroke,
+    ));
     r
 }
 #[test]
@@ -870,6 +859,7 @@ fn devices_menu_counts_the_local_row_but_only_peers_have_remove_actions() {
         tab: Tab::Devices,
         auto_open: true,
         devices: Some(DeviceController {
+            registry: DeviceStore::at(std::path::PathBuf::new()),
             plugin: "fixture".into(),
             tx,
             state: Arc::new(Mutex::new(Devices {
@@ -918,7 +908,10 @@ fn devices_menu_counts_the_local_row_but_only_peers_have_remove_actions() {
             .unwrap_or_else(|| panic!("Missing {text} in {layout:?}"))
             .1
     };
-    assert_eq!(pos("Devices 3").y, pos("Friends 0").y);
+    assert_eq!(pos("Devices").y, pos("Friends").y);
+    assert_eq!(pos("3").y, pos("0").y);
+    assert!(pos("Devices").x < pos("3").x);
+    assert!(pos("Friends").x < pos("0").x);
     assert!(pos("Laptop").y < pos("Desktop").y);
     assert!(pos("This device").y > pos("Laptop").y);
     assert_eq!(pos("Desktop").x, pos("Handheld").x);

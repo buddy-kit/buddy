@@ -694,11 +694,14 @@ pub(super) fn draw_card(
     let mut metrics = stats(card);
     let all = metrics.join(" · ");
     let available = (right - hero_left).max(0.);
-    let metric_width = if metrics.is_empty() {
-        0.
-    } else {
-        (available * 0.56).max(68.).min(available)
-    };
+    let measured = p
+        .layout_no_wrap(all.clone(), FontId::proportional(11.), weak(ui))
+        .size()
+        .x;
+    let metric_width = measured
+        .ceil()
+        .min((available * 0.56).max(68.))
+        .min(available);
     let split = right - metric_width;
     let hero_end = (split - 4.).max(hero_left);
     text(
@@ -734,12 +737,7 @@ pub(super) fn draw_card(
         10.,
         weak(ui),
     );
-    let metric_font = FontId::proportional(11.);
-    if p.layout_no_wrap(all.clone(), metric_font, weak(ui))
-        .size()
-        .x
-        <= metric_width
-    {
+    if measured <= metric_width {
         text(
             &p,
             Rect::from_min_max(Pos2::new(split, hero_y), Pos2::new(right, hero_y + 27.)),

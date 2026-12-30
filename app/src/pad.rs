@@ -16,7 +16,7 @@ use sdl::Controller;
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-enum Device {
+pub(crate) enum Device {
     Xbox,
     PlayStation,
     DualSense,
@@ -38,6 +38,8 @@ pub struct Pad {
     repeat: Option<Instant>,
     pub back: bool,
     pub held: bool,
+    pub keyboard: bool,
+    pointer: Option<egui::Pos2>,
     pub switch: bool,
     chord: bool,
     stick: bool,
@@ -45,8 +47,7 @@ pub struct Pad {
     pub social: bool,
     pub chat: bool,
     pub roster: bool,
-    pub shoulders: Option<(&'static str, &'static str)>,
-    pub chat_hint: Option<&'static str>,
+    pub device: Option<Device>,
     pub family: Option<&'static str>,
 }
 impl Pad {
@@ -61,6 +62,23 @@ impl Pad {
             self.previous = None;
             return;
         }
+        // Observe physical input before injecting navigation keys.
+        for event in &raw.events {
+            match event {
+                egui::Event::PointerMoved(pos) => {
+                    if self.pointer.is_some_and(|p| p.distance(*pos) > 2.) {
+                        self.keyboard = true;
+                    }
+                    self.pointer = Some(*pos);
+                }
+                egui::Event::Key { pressed: true, .. }
+                | egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::Paste(_)
+                | egui::Event::Text(_)
+                | egui::Event::MouseWheel { .. } => self.keyboard = true,
+                _ => {}
+            }
+        }
         if !self.initialized {
             self.controller = Controller::new();
             self.initialized = true;
@@ -73,8 +91,7 @@ impl Pad {
             self.held = false;
             self.family = None;
             self.stick = false;
-            self.chat_hint = None;
-            self.shoulders = None;
+            self.device = None;
             ctx.request_repaint_after(Duration::from_millis(400));
             return;
         };
@@ -88,16 +105,7 @@ impl Pad {
             Device::Switch => "B  Select     A  Back",
             Device::Xbox => "A  Select     B  Back",
         });
-        self.shoulders = Some(match sample.family {
-            Device::PlayStation | Device::DualSense => ("L1", "R1"),
-            Device::Switch => ("L", "R"),
-            Device::Xbox => ("LB", "RB"),
-        });
-        self.chat_hint = Some(match sample.family {
-            Device::PlayStation | Device::DualSense => "□ Reply    △ Quick    × Select    ○ Back",
-            Device::Switch => "Y Reply    X Quick    B Select    A Back",
-            Device::Xbox => "X Reply    Y Quick    A Select    B Back",
-        });
+        self.device = Some(sample.family);
         let chord = sample.keys[7] && sample.keys[8];
         // Wait for release so L3 + R3 still switches games.
         self.social = self.stick && !sample.keys[8] && !sample.keys[7] && !self.chord;
@@ -110,6 +118,9 @@ impl Pad {
                 || sample.x.unsigned_abs() > 16000
                 || sample.y.unsigned_abs() > 16000
                 || sample.triggers.iter().any(|v| *v > 16000));
+        if self.social || self.held || sample.right_y.unsigned_abs() > 11000 {
+            self.keyboard = false;
+        }
         if !owned {
             // Capture a baseline on release, before the drawer takes focus.
             self.previous = self.social.then_some(sample.keys);
