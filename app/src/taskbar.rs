@@ -179,7 +179,7 @@ fn apply(
     );
     let store = Store(ptr);
     let id = plugin.map(|p| p.manifest.id.as_str());
-    let icon = icon_file(root, identity::windows_window_icon(id, plugin))?;
+    let icon = icon_file(root, identity::window_icon(id, plugin))?;
     let mut resource = icon.into_os_string();
     resource.push(",0");
     let mut command = std::ffi::OsString::from("\"");
@@ -210,16 +210,16 @@ mod tests {
     #[test]
     fn cache_is_content_addressed_and_has_distinct_standard_ico_resources() {
         let temp = tempfile::tempdir().unwrap();
-        let dota = icon_file(temp.path(), identity::windows_window_icon(Some("dota2"), None)).unwrap();
+        let dota = icon_file(temp.path(), identity::window_icon(Some("dota2"), None)).unwrap();
         let raven = icon_file(
             temp.path(),
-            identity::windows_window_icon(Some("ravenswatch"), None),
+            identity::window_icon(Some("ravenswatch"), None),
         )
         .unwrap();
         assert_ne!(dota, raven);
         assert_eq!(
             dota,
-            icon_file(temp.path(), identity::windows_window_icon(Some("dota2"), None)).unwrap()
+            icon_file(temp.path(), identity::window_icon(Some("dota2"), None)).unwrap()
         );
         for path in [dota, raven] {
             let bytes = std::fs::read(path).unwrap();

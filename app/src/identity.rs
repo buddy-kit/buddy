@@ -43,13 +43,12 @@ pub fn buddy_icon() -> egui::IconData {
     decode(include_bytes!("../assets/buddy.png")).expect("embedded Buddy PNG")
 }
 
-// Windows uses an explicit nonempty icon even on a fresh install, and
-// old game packages without valid artwork get the appropriate known fallback.
-#[cfg(target_os = "windows")]
-pub fn windows_icon(
+// Game artwork is resolved independently of the Buddy identity. Known game
+// fallbacks serve legacy/broken packages, on every desktop platform.
+fn game_artwork(
     id: Option<&str>,
     plugin: Option<&crate::plugins::Installed>,
-) -> egui::IconData {
+) -> Option<egui::IconData> {
     plugin
         .filter(|p| Some(p.manifest.id.as_str()) == id)
         .and_then(|p| load(&p.dir))
@@ -58,20 +57,27 @@ pub fn windows_icon(
             Some("ravenswatch") => decode(include_bytes!("../assets/ravenswatch-fallback.png")),
             _ => None,
         })
-        .unwrap_or_else(buddy_icon)
 }
 
-// Only the Windows app/window identity is badged. The game-manager cards
-// keep the exact original plugin artwork.
+// The manager and game cards always receive the unmodified game artwork.
 #[cfg(target_os = "windows")]
-pub fn windows_window_icon(
+pub fn windows_icon(
     id: Option<&str>,
     plugin: Option<&crate::plugins::Installed>,
 ) -> egui::IconData {
-    let icon = windows_icon(id, plugin);
-    if id != Some("dota2") {
-        return icon;
-    }
+    game_artwork(id, plugin).unwrap_or_else(buddy_icon)
+}
+
+// All active plugin windows receive the same small Buddy mark. When no
+// plugin is selected or artwork cannot be resolved, use plain Buddy instead
+// of drawing Buddy over itself. The plugin never owns the badge artwork.
+pub fn window_icon(
+    id: Option<&str>,
+    plugin: Option<&crate::plugins::Installed>,
+) -> egui::IconData {
+    let Some(icon) = game_artwork(id, plugin) else {
+        return buddy_icon();
+    };
     let original = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba)
         .expect("decoded game icon dimensions");
     // Keep the artwork intact outside the small badge, including its alpha.
@@ -84,7 +90,7 @@ pub fn windows_window_icon(
     } else {
         image::imageops::resize(&original, side, side, filter)
     };
-    let brand = decode(include_bytes!("../assets/buddy.png")).expect("embedded Buddy PNG");
+    let brand = buddy_icon();
     let brand = image::RgbaImage::from_raw(brand.width, brand.height, brand.rgba)
         .expect("decoded Buddy icon dimensions");
     let badge_size = (side * 30 / 100).max(1);
@@ -122,11 +128,11 @@ pub fn apply(ctx: &egui::Context, plugin: Option<&crate::plugins::Installed>) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     #[cfg(target_os = "windows")]
     {
-        let icon = windows_window_icon(plugin.map(|p| p.manifest.id.as_str()), plugin);
+        let icon = window_icon(plugin.map(|p| p.manifest.id.as_str()), plugin);
         ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
     }
     #[cfg(not(target_os = "windows"))]
-    let icon = Some(plugin.and_then(|p| load(&p.dir)).unwrap_or_else(buddy_icon));
+    let icon = Some(window_icon(plugin.map(|p| p.manifest.id.as_str()), plugin));
     #[cfg(target_os = "macos")]
     dock(icon);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -194,50 +200,70 @@ mod tests {
     }
     #[cfg(target_os = "windows")]
     #[test]
-    fn only_dota_window_icon_carries_original_buddy_badge() {
-        for id in [None, Some("ravenswatch"), Some("unknown-game")] {
+    fn every_game_window_carries_original_buddy_badge() {
+        for id in [None, Some("unknown-game")] {
             assert_eq!(
-                windows_window_icon(id, None).rgba,
+                window_icon(id, None).rgba,
                 windows_icon(id, None).rgba
             );
         }
-        let game = windows_icon(Some("dota2"), None);
-        let window = windows_window_icon(Some("dota2"), None);
-        assert_eq!((game.width, game.height), (window.width, window.height));
-        assert_ne!(game.rgba, window.rgba);
-        let side = game.width as usize;
-        let corner = side - side * 30 / 100 - 2 * (side / 96).max(1) - (side / 32).max(1);
-        for y in 0..side {
-            for x in 0..side {
-                if x < corner || y < corner {
-                    let i = (y * side + x) * 4;
-                    assert_eq!(&game.rgba[i..i + 4], &window.rgba[i..i + 4]);
+        for id in ["dota2", "ravenswatch"] {
+            let game = windows_icon(Some(id), None);
+            let window = window_icon(Some(id), None);
+            assert_eq!((game.width, game.height), (window.width, window.height));
+            assert_ne!(game.rgba, window.rgba);
+            let side = game.width as usize;
+            let corner = side - side * 30 / 100 - 2 * (side / 96).max(1) - (side / 32).max(1);
+            for y in 0..side {
+                for x in 0..side {
+                    if x < corner || y < corner {
+                        let i = (y * side + x) * 4;
+                        assert_eq!(&game.rgba[i..i + 4], &window.rgba[i..i + 4]);
+                    }
                 }
             }
+            let brand = decode(include_bytes!("../assets/buddy.png")).unwrap();
+            let badge_x = corner + (side / 96).max(1);
+            let badge = image::imageops::resize(
+                &image::RgbaImage::from_raw(brand.width, brand.height, brand.rgba).unwrap(),
+                (side * 30 / 100) as u32,
+                (side * 30 / 100) as u32,
+                image::imageops::FilterType::Lanczos3,
+            );
+            let center = side * 30 / 200;
+            let i = ((badge_x + center) * side + badge_x + center) * 4;
+            assert_eq!(
+                &window.rgba[i..i + 4],
+                &badge.get_pixel(center as u32, center as u32).0
+            );
+            // The small Windows taskbar image still differs in the lower corner.
+            let original = image::RgbaImage::from_raw(game.width, game.height, game.rgba).unwrap();
+            let marked = image::RgbaImage::from_raw(window.width, window.height, window.rgba).unwrap();
+            let original =
+                image::imageops::resize(&original, 16, 16, image::imageops::FilterType::Lanczos3);
+            let marked =
+                image::imageops::resize(&marked, 16, 16, image::imageops::FilterType::Lanczos3);
+            assert_ne!(original.get_pixel(13, 13), marked.get_pixel(13, 13));
         }
-        let brand = decode(include_bytes!("../assets/buddy.png")).unwrap();
-        let badge_x = corner + (side / 96).max(1);
-        let badge = image::imageops::resize(
-            &image::RgbaImage::from_raw(brand.width, brand.height, brand.rgba).unwrap(),
-            (side * 30 / 100) as u32,
-            (side * 30 / 100) as u32,
-            image::imageops::FilterType::Lanczos3,
-        );
-        let center = side * 30 / 200;
-        let i = ((badge_x + center) * side + badge_x + center) * 4;
-        assert_eq!(
-            &window.rgba[i..i + 4],
-            &badge.get_pixel(center as u32, center as u32).0
-        );
-        // The small Windows taskbar image still differs in the lower corner.
-        let original = image::RgbaImage::from_raw(game.width, game.height, game.rgba).unwrap();
-        let marked = image::RgbaImage::from_raw(window.width, window.height, window.rgba).unwrap();
-        let original =
-            image::imageops::resize(&original, 16, 16, image::imageops::FilterType::Lanczos3);
-        let marked =
-            image::imageops::resize(&marked, 16, 16, image::imageops::FilterType::Lanczos3);
-        assert_ne!(original.get_pixel(13, 13), marked.get_pixel(13, 13));
     }
+    #[test]
+    fn third_party_game_art_automatically_gets_badged() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = crate::plugins::Installed {
+            dir: temp.path().into(),
+            manifest: serde_json::from_value(serde_json::json!({"id":"third-party","name":"Game","version":"1.0.0","api":1,"target":crate::plugins::target(),"entrypoint":"plugin.exe"})).unwrap(),
+        };
+        let original = image::RgbaImage::from_pixel(128, 128, image::Rgba([91, 24, 70, 255]));
+        original.save(game.dir.join("buddy-icon.png")).unwrap();
+        let plain = game_artwork(Some("third-party"), Some(&game)).unwrap();
+        assert_eq!(plain.rgba, original.into_raw());
+        let marked = window_icon(Some("third-party"), Some(&game));
+        assert_ne!(marked.rgba, plain.rgba);
+        assert_eq!(&marked.rgba[..4], &plain.rgba[..4]);
+        assert_eq!(window_icon(None, Some(&game)).rgba, buddy_icon().rgba);
+        assert_eq!(window_icon(Some("unknown-game"), Some(&game)).rgba, buddy_icon().rgba);
+    }
+
     #[test]
     fn switch_icons_and_fall_back_for_broken_or_missing_art() {
         let temp = tempfile::tempdir().unwrap();
