@@ -17,6 +17,8 @@ pub struct Window {
     pub network_host_v1: bool,
     #[serde(default)]
     pub bridge_v1: bool,
+    #[serde(default)]
+    pub chat_replay_v1: bool,
     pub title: String,
     pub size: [f32; 2],
     pub minimum: [f32; 2],
@@ -125,6 +127,16 @@ impl Preview {
         root: &std::path::Path,
         shared_path: Option<&std::path::Path>,
     ) -> anyhow::Result<Self> {
+        Self::start(plugin, ctx, root, shared_path, None)
+    }
+
+    fn start(
+        plugin: &Installed,
+        ctx: &egui::Context,
+        root: &std::path::Path,
+        shared_path: Option<&std::path::Path>,
+        replay: Option<ReplayStart>,
+    ) -> anyhow::Result<Self> {
         let config = window(plugin);
         let native = config.is_some();
         let background = dota_background_support(&plugin.dir, &plugin.manifest.id, cfg!(target_os = "linux"));
@@ -155,6 +167,9 @@ impl Preview {
                 crate::chat_ui::staging(root, &plugin.manifest.id)?,
             );
         }
+        if replay.is_some() {
+            command.arg("--buddy-plugin-ui");
+        }
         if let Some(path) = shared_path {
             let path = path.canonicalize()?;
             anyhow::ensure!(path.is_file(), "Shared recording missing");
@@ -164,8 +179,12 @@ impl Preview {
                     .ok_or_else(|| anyhow::anyhow!("Missing recording parent"))?,
             );
         }
+        match replay {
+            Some(ReplayStart(Some(at))) => { command.arg("--buddy-share-at").arg(at.to_string()); }
+            None => { command.arg("--buddy-plugin-ui"); }
+            _ => {}
+        }
         let mut child = command
-            .arg("--buddy-plugin-ui")
             .current_dir(&plugin.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -544,4 +563,113 @@ impl Preview {
                 .request_repaint_after(self.due.saturating_duration_since(Instant::now()));
         }
     }
+}
+
+struct ReplayStart(Option<u32>);
+
+pub struct ChatReplay {
+    view: Preview,
+    previous_zoom: f32,
+}
+
+fn replay_zoom(size: egui::Vec2, native: f32, gaming: bool) -> f32 {
+    let factor = if gaming { native } else { 1. };
+    let pixels = size * factor;
+    (pixels.x / 1100.).min(pixels.y / 720.).clamp(0.45, if gaming { 1.0 } else { 0.9 }) / factor
+}
+
+impl ChatReplay {
+    pub fn open(plugin: &Installed, ctx: &egui::Context, root: &std::path::Path,
+        path: &std::path::Path, at: Option<u32>) -> anyhow::Result<Self> {
+        Ok(Self {
+            view: Preview::start(plugin, ctx, root, Some(path), Some(ReplayStart(at)))?,
+            previous_zoom: ctx.zoom_factor(),
+        })
+    }
+
+    pub fn draw(&mut self, ctx: &egui::Context, mode: buddy_plugin_api::NetworkMode) -> bool {
+        let zoom = replay_zoom(ctx.content_rect().size() * ctx.zoom_factor(),
+            ctx.native_pixels_per_point().unwrap_or(1.), crate::gamescope());
+        let mut back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::TopBottomPanel::top("shared-replay").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                back |= ui.add_sized([144., 36.], egui::Button::new("Back to chat")
+                    .sense(egui::Sense::click() - egui::Sense::focusable_noninteractive())).clicked();
+                ui.label("Shared run · Read only");
+            });
+        });
+        if back {
+            ctx.set_zoom_factor(self.previous_zoom);
+            ctx.request_repaint();
+            return true;
+        }
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+            ctx.request_repaint();
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            self.view.draw(ui, false, General::default(), mode, true);
+        });
+        false
+    }
+}
+
+#[test]
+fn shared_replay_fits_deck_independent_of_desktop_dpi() {
+    for dpi in [1., 1.5, 2.] {
+        let size = egui::vec2(1280., 800.) / dpi;
+        assert_eq!(replay_zoom(size, dpi, true) * dpi, 1.);
+    }
+    assert!(replay_zoom(egui::vec2(850., 550.), 2., false) < 0.8);
+}
+
+#[test]
+#[ignore = "requires an installed opt-in plugin directory and a matching test replay"]
+fn embedded_replay_returns_to_chat() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("BUDDY_TEST_PLUGIN")?);
+    let path = std::path::PathBuf::from(std::env::var("BUDDY_TEST_REPLAY")?);
+    let plugin = Installed {
+        manifest: serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?,
+        dir,
+    };
+    assert!(window(&plugin).unwrap().chat_replay_v1);
+    let root = tempfile::tempdir()?;
+    for mouse in [false, true] {
+        let ctx = egui::Context::default();
+        let mut replay = ChatReplay::open(&plugin, &ctx, root.path(), &path, Some(500))?;
+        let mut closed = false;
+        let mut pressed = false;
+        for _ in 0..180 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.))),
+                focused: true,
+                ..Default::default()
+            };
+            if replay.view.frame.is_some() {
+                if mouse {
+                    let pos = egui::pos2(60., 18.);
+                    input.events.push(Event::PointerMoved(pos));
+                    input.events.push(Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: !pressed,
+                        modifiers: Default::default(),
+                    });
+                    pressed = true;
+                } else {
+                    input.events.push(Event::Key {
+                        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let _ = ctx.run(input, |ctx| {
+                closed |= replay.draw(ctx, buddy_plugin_api::NetworkMode::Disabled);
+            });
+            assert!(!replay.view.failed, "{:?}", replay.view.error);
+            if closed { break; }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(closed && replay.view.frame.is_some());
+        assert!(replay.view.shutdown());
+    }
+    Ok(())
 }

@@ -4,6 +4,10 @@
 
 ### Added
 
+- Open supported chat replays inside Buddy with a fitted view and return to the conversation with Back or Escape.
+- Preview portable `.buddybuild` plans in Social, save a copy or copy the game payload without installing the originating plugin.
+- Desktop themes can select compact or regular Social sizing. Mouse and keyboard navigation preserves footer height and shows the plugin version first, followed by Buddy and API versions.
+
 - Windows and Linux can keep Buddy in the tray. Linux falls back to minimizing if the tray is unavailable. Opted-in embedded games can keep their HUD running when hidden. Windows installers and window icons now use the Buddy artwork.
 
 - Plugins can sync run favorites across paired devices. Optional retention waits for every paired device and removes matching cached copies only after cleanup on the recording device.

@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 pub const PROTOCOL: u32 = 1;
 pub mod notifications;
 pub mod share;
+pub mod build;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     Render {

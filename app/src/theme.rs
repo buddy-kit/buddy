@@ -31,6 +31,7 @@ pub struct SocialStyle {
     pub tab: Option<Color32>,
     pub focus: Option<Color32>,
     pub footer: Option<Color32>,
+    pub dense: Option<bool>,
     pub avatar_radius: Option<u8>,
 }
 
@@ -53,6 +54,13 @@ fn social(css: &str) -> SocialStyle {
             continue;
         };
         match key.trim() {
+            "--buddy-social-density" => {
+                style.dense = match value.trim() {
+                    "compact" => Some(true),
+                    "regular" => Some(false),
+                    _ => None,
+                }
+            }
             "--buddy-social-background" => style.background = color(value),
             "--buddy-social-header" => style.header = color(value),
             "--buddy-social-edge" => style.edge = color(value),
@@ -137,6 +145,9 @@ fn parse(css: &str) -> Option<[Color32; 7]> {
         .ok()
 }
 impl Theme {
+    pub fn dense(&self) -> bool {
+        self.social.dense.unwrap_or(self.palette.is_none())
+    }
     pub fn load(ctx: &egui::Context, dir: &Path) -> Self {
         let css = asset(&dir.join("buddy-theme.css"), 8192);
         let css = css
@@ -166,7 +177,7 @@ impl Theme {
             palette,
             heading,
             footer,
-            social: palette.map(|_| social(css)).unwrap_or_default(),
+            social: social(css),
         }
     }
     pub fn footer_frame(&self, style: &egui::Style, embedded: bool) -> egui::Frame {
@@ -217,13 +228,10 @@ impl Theme {
         self.apply_footer(ui, embedded);
         let style = ui.style_mut();
         let size = if height > 36. {
-            if height == crate::social_ui::drawer::DESKTOP_FOOTER {
-                16.
-            } else {
-                18.
-            }
+            18.
         } else {
-            self.footer.map_or(16., |f| f.size)
+            self.footer
+                .map_or(if self.dense() { 13. } else { 16. }, |f| f.size)
         };
         for key in [TextStyle::Button, TextStyle::Body] {
             style.text_styles.insert(key, FontId::proportional(size));
@@ -236,7 +244,7 @@ impl Theme {
         };
         style.spacing.button_padding = egui::vec2(0., 0.);
     }
-    /// Shared social geometry is fixed; a plugin may only supply its established colors and fonts.
+    /// Apply the plugin palette and typography inside Social.
     pub fn social_frame(&self, style: &egui::Style) -> egui::Frame {
         let frame = egui::Frame::popup(style).inner_margin(egui::Margin::same(6));
         if let Some(p) = self.palette {
@@ -423,4 +431,17 @@ fn social_tokens_are_optional_and_bounded() {
     assert_eq!(t.header, None);
     assert_eq!(t.avatar_radius, Some(10));
     assert_eq!(social(&css.replace("10px", "20px")).avatar_radius, None);
+}
+
+#[test]
+fn desktop_density_follows_theme_override() {
+    let mut theme = Theme::default();
+    assert!(theme.dense());
+    theme.social = social(":root{--buddy-social-density:regular;}");
+    assert!(!theme.dense());
+    theme.palette = Some([Color32::GOLD; 7]);
+    theme.social = social(":root{--buddy-social-density:compact;}");
+    assert!(theme.dense());
+    theme.social = social(":root{--buddy-social-density:invalid;}");
+    assert!(!theme.dense());
 }
