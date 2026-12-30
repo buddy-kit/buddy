@@ -19,6 +19,12 @@ RUN python3 rust/reports-web/build.py --games "$BUDDY_REPORT_GAMES" \
     && cargo build --manifest-path rust/reports-server/Cargo.toml --locked --release --no-default-features --features "$BUDDY_REPORT_GAMES"
 
 FROM debian:bookworm-slim
+ARG BUDDY_REPORT_BUILD_REVISION
+ARG BUDDY_REPORT_DOTA_REVISION
+ARG BUDDY_REPORT_RAVEN_REVISION
+ENV BUDDY_REPORT_BUILD_REVISION=${BUDDY_REPORT_BUILD_REVISION} \
+    BUDDY_REPORT_DOTA_REVISION=${BUDDY_REPORT_DOTA_REVISION} \
+    BUDDY_REPORT_RAVEN_REVISION=${BUDDY_REPORT_RAVEN_REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* && useradd -m -u 10001 reports \
     && install -d -o reports -g reports /var/lib/dk2b

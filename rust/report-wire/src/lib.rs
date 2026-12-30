@@ -553,6 +553,111 @@ mod tests {
         Ok(())
     }
 
+    /// Exercise the same authenticated streaming and receipt path used by an
+    /// enriched recording of the reported size, with synthetic packet contents.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "large synthetic archive; run explicitly to avoid slowing the routine suite"]
+    async fn large_enriched_report_profile_upload_and_verified_receipt() -> Result<()> {
+        use iroh::{EndpointAddr, address_lookup::memory::MemoryLookup, endpoint::presets};
+        use dk2b_report_types::Packet;
+        let id = "12345678-1234-1234-1234-123456789013";
+        let mut report: Report = serde_json::from_value(json!({
+            "version":1,"game_id":"dota2","agent_version":"0.2.0-fixture","id":id,
+            "nickname":"","comment":"Synthetic large replay","created_ms":2,
+            "summary":{"dota_match_id":"123","hero":"sniper","mode":"turbo","result":"Win","first_seen":1,"last_seen":1024_000},
+            "cursor":{"packet_id":4096,"requested_clock":1024.0},
+            "packets":[],"plans":[],"teammates":[],"chat":null,"timeline":{}
+        }))?;
+        // A deterministic, deliberately high-entropy payload reaches the
+        // required compressed size without relying on a real private replay.
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut rng = 0x4d595df4d0f33173_u64;
+        for n in 1..=4096i64 {
+            let mut entropy = String::with_capacity(16_384);
+            for _ in 0..16_384 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                entropy.push(alphabet[((rng >> 32) % 62) as usize] as char);
+            }
+            let raw = json!({
+                "map":{"clock_time":n as f64 / 4.},
+                "hero":{"name":"npc_dota_hero_sniper","level":(n / 160).max(1)},
+                "player":{"gpm":400+n%300,"xpm":500+n%300},
+                "items":{"slot0":{"name":"item_boots"}},
+                "synthetic_enrichment":entropy
+            });
+            report.packets.push(Packet {
+                id:n,session_id:1,received_ms:n*250,clock:Some(n as f64/4.),
+                raw:serde_json::value::RawValue::from_string(raw.to_string())?,
+            });
+        }
+        let bytes = encode(&report)?;
+        assert!((45*1024*1024..=60*1024*1024).contains(&bytes.len()), "compressed {}", bytes.len());
+        eprintln!("Synthetic large report compressed_bytes={}", bytes.len());
+        drop(report);
+
+        let server = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports().bind_addr("127.0.0.1:0")?
+            .alpns(vec![PROFILE_ALPN.to_vec(), STATUS_ALPN.to_vec()]).bind().await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports().bind_addr("127.0.0.1:0")?.bind().await?;
+        let routes = MemoryLookup::new();
+        routes.set_endpoint_info(EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]));
+        client.address_lookup()?.add(routes);
+        let root = tempfile::tempdir()?;
+        let profile = buddy_net::social::Store::at(root.path().join("social"));
+        profile.rename("Synthetic player")?;
+        let request = ReportRequest {
+            report_id:id.into(),digest:blake3::hash(&bytes).to_hex().to_string(),
+            receiver:server.id().to_string(),uploader:client.id().to_string(),
+        };
+        let claim = profile.authorize_report(request.clone()).await?;
+        let server_task = tokio::spawn({
+            let server = server.clone();
+            let request = request.clone();
+            async move {
+                loop {
+                    let conn = server.accept().await.context("Server closed")?.await?;
+                    let (mut send, mut recv) = conn.accept_bi().await?;
+                    if conn.alpn() == STATUS_ALPN {
+                        let _ = recv.read_to_end(1024).await?;
+                        send.write_all(b"null").await?;
+                        send.finish()?;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+                        continue;
+                    }
+                    ensure!(conn.alpn() == PROFILE_ALPN, "Wrong profile protocol");
+                    read_author_header(&mut recv).await?.verify(&request)?;
+                    let received = recv.read_to_end(MAX_COMPRESSED).await?;
+                    assert_eq!(blake3::hash(&received).to_hex().to_string(), request.digest);
+                    let header = peek_header(&received)?;
+                    assert_eq!(header.id, request.report_id);
+                    let decoded = tokio::task::spawn_blocking(move || decode(&received)).await??;
+                    assert_eq!(decoded.packets.len(),4096);
+                    assert_eq!(decoded.cursor.packet_id,4096);
+                    send.write_all(&serde_json::to_vec(&Receipt {
+                        id:request.report_id,digest:request.digest,error:None,
+                    })?).await?;
+                    send.finish()?;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        });
+        let mut previous = 0;
+        let target = ReportTarget::parse(&server.id().to_string())?;
+        target.upload_claim_with_progress(&client, &bytes, id, claim, |sent| {
+            assert!(sent >= previous && sent <= bytes.len());
+            previous = sent;
+        }).await?;
+        assert_eq!(previous, bytes.len());
+        tokio::time::timeout(Duration::from_secs(20), server_task).await???;
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
     #[test]
     fn header_is_read_before_packets_and_legacy_order_still_works() {
         use std::io::Write;
