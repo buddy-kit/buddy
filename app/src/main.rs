@@ -776,7 +776,7 @@ fn footer_game(
     active: bool,
 ) -> egui::Response {
     use egui::{Color32, TextStyle, vec2};
-    let height = if ui.spacing().interact_size.y > 36. {
+    let height = if ui.spacing().interact_size.y == crate::social_ui::drawer::LARGE_FOOTER {
         37.
     } else {
         30.
@@ -1247,9 +1247,10 @@ impl eframe::App for App {
             let expanded = self.social.expanded();
             egui::TopBottomPanel::bottom("embedded-platform-status")
                 .frame(self.theme.status_frame(&ctx.style(), true, expanded))
-                .exact_height(self.theme.footer_height(expanded))
+                .exact_height(self.social.footer_height())
                 .show(ctx, |ui| {
-                    self.theme.status_style(ui, true, expanded);
+                    self.theme
+                        .status_style(ui, true, self.social.footer_height());
                     ui.horizontal(|ui| {
                         if self.social.footer(ui, &self.theme, self.network.mode()) {
                             self.network.open = true;
@@ -1451,9 +1452,10 @@ impl eframe::App for App {
         let expanded = self.social.expanded();
         egui::TopBottomPanel::bottom("status")
             .frame(self.theme.status_frame(&ctx.style(), false, expanded))
-            .exact_height(self.theme.footer_height(expanded))
+            .exact_height(self.social.footer_height())
             .show(ctx, |ui| {
-                self.theme.status_style(ui, false, expanded);
+                self.theme
+                    .status_style(ui, false, self.social.footer_height());
                 ui.horizontal(|ui| {
                     if self.social.footer(ui, &self.theme, self.network.mode()) {
                         self.network.open = true;

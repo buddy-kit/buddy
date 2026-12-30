@@ -636,7 +636,11 @@ fn social_button(ui: &mut egui::Ui, badge: bool, active: bool) -> egui::Response
         Color32::PLACEHOLDER,
     );
     let offset = 44.;
-    let h = if active { 37. } else { 30. };
+    let h = if active && ui.spacing().interact_size.y == crate::social_ui::drawer::LARGE_FOOTER {
+        37.
+    } else {
+        30.
+    };
     let margin = if badge { 49. } else { 12. };
     let (rect, r) = ui.allocate_exact_size(
         vec2(offset + label.size().x + margin, h),

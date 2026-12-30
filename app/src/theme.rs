@@ -200,9 +200,6 @@ impl Theme {
         style.visuals.widgets.noninteractive.bg_fill = footer.fill;
     }
 
-    pub fn footer_height(&self, expanded: bool) -> f32 {
-        if expanded { 52. } else { 36. }
-    }
     pub fn status_frame(&self, style: &egui::Style, embedded: bool, expanded: bool) -> egui::Frame {
         let mut frame = self.footer_frame(style, embedded);
         frame.inner_margin = egui::Margin {
@@ -216,12 +213,15 @@ impl Theme {
         }
         frame
     }
-    pub fn status_style(&self, ui: &mut egui::Ui, embedded: bool, expanded: bool) {
+    pub fn status_style(&self, ui: &mut egui::Ui, embedded: bool, height: f32) {
         self.apply_footer(ui, embedded);
-        let height = self.footer_height(expanded);
         let style = ui.style_mut();
-        let size = if expanded {
-            18.
+        let size = if height > 36. {
+            if height == crate::social_ui::drawer::DESKTOP_FOOTER {
+                16.
+            } else {
+                18.
+            }
         } else {
             self.footer.map_or(16., |f| f.size)
         };
@@ -229,7 +229,11 @@ impl Theme {
             style.text_styles.insert(key, FontId::proportional(size));
         }
         style.spacing.interact_size.y = height;
-        style.spacing.item_spacing.x = 14.;
+        style.spacing.item_spacing.x = if height == crate::social_ui::drawer::DESKTOP_FOOTER {
+            9.
+        } else {
+            14.
+        };
         style.spacing.button_padding = egui::vec2(0., 0.);
     }
     /// Shared social geometry is fixed; a plugin may only supply its established colors and fonts.
