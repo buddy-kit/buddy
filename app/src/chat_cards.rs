@@ -460,8 +460,7 @@ fn number_short(s: &str) -> String {
     s.to_owned()
 }
 fn stats(card: &ShareCard) -> Vec<String> {
-    card.stats
-        .iter()
+    super::layout::metrics(card)
         .map(|(key, value)| match key.to_ascii_lowercase().as_str() {
             "k/d/a" | "kda" | "time" | "duration" => value.clone(),
             "chapter" => format!("Ch{value}"),
@@ -524,17 +523,22 @@ pub(super) fn draw_card(
 ) -> MessageAction {
     let outgoing = m.direction == Direction::Outgoing;
     let width = (ui.available_width() - 23.).clamp(55., CARD_MAX);
-    let dota = card.plugin_id == "dota2";
-    let strip = dota
+    let lead = super::layout::hint(card, "@lead").unwrap_or("Hero");
+    let positions = super::layout::slots(card);
+    let strip = positions.is_some()
         || card
             .cells
             .iter()
-            .any(|c| !c.label.eq_ignore_ascii_case("hero"));
-    let labeled_slots = dota
+            .any(|c| !c.label.eq_ignore_ascii_case(lead));
+    let labeled_slots = positions.is_some()
         && card.cells.iter().any(|cell| {
-            !cell.label.eq_ignore_ascii_case("hero") && slot_texture(ui, cache, cell).is_none()
+            !cell.label.eq_ignore_ascii_case(lead) && slot_texture(ui, cache, cell).is_none()
         });
-    let extra = if labeled_slots { 27. } else { 0. };
+    let extra = if labeled_slots && positions.is_some_and(|n| n > 3) {
+        27.
+    } else {
+        0.
+    };
     let height = card_height(!card.series.is_empty(), strip) + extra;
     let (row, b) = row(ui, width, height, outgoing);
     let mut action = MessageAction {
@@ -647,7 +651,7 @@ pub(super) fn draw_card(
     let hero = card
         .cells
         .iter()
-        .find(|c| c.label.eq_ignore_ascii_case("hero"));
+        .find(|c| c.label.eq_ignore_ascii_case(lead));
     let hero_rect = Rect::from_min_size(Pos2::new(left, hero_y), Vec2::new(30., 27.));
     let portrait = hero.filter(|cell| slot_texture(ui, cache, cell).is_some());
     if let Some(hero) = portrait {
@@ -743,8 +747,7 @@ pub(super) fn draw_card(
     .on_hover_text(format!(
         "{}\n{}",
         card.title,
-        card.stats
-            .iter()
+        super::layout::metrics(card)
             .map(|(k, v)| format!("{k}: {v}"))
             .collect::<Vec<_>>()
             .join(" | ")
@@ -754,11 +757,11 @@ pub(super) fn draw_card(
         let others: Vec<_> = card
             .cells
             .iter()
-            .filter(|c| !c.label.eq_ignore_ascii_case("hero"))
+            .filter(|c| !c.label.eq_ignore_ascii_case(lead))
             .collect();
         let size = ((right - left - 5. * 3.) / 6.).min(25.).max(12.);
-        if dota {
-            let mut slots: [Option<&ShareCell>; 6] = [None; 6];
+        if let Some(count) = positions {
+            let mut slots = vec![None; count];
             for cell in others {
                 let slot = cell
                     .tooltip
@@ -766,7 +769,7 @@ pub(super) fn draw_card(
                     .and_then(|t| t.rsplit_once("Slot "))
                     .and_then(|(_, v)| v.trim().parse::<usize>().ok())
                     .and_then(|v| v.checked_sub(1))
-                    .filter(|n| *n < 6);
+                    .filter(|n| *n < count);
                 if let Some(index) = slot {
                     slots[index] = Some(cell);
                 } else if let Some(index) = slots.iter().position(|v| v.is_none()) {
@@ -926,7 +929,7 @@ fn plots(
             .iter()
             .map(|&(t, v)| Pos2::new(x(t), y(v)))
             .collect::<Vec<_>>();
-        let tint = if i == 1 && card.plugin_id == "dota2" {
+        let tint = if i == 1 {
             Color32::from_rgb(105, 174, 225)
         } else {
             accent
@@ -1205,21 +1208,11 @@ pub(super) fn build_card(
     let available = details.map_or(card.cells.len(), |d| {
         d.groups.iter().map(|(_, cells)| cells.len()).sum()
     });
+    let layout = super::layout::Layout::from_card(card);
     let total = if details.is_some() {
         available
     } else {
-        card.stats
-            .iter()
-            .filter(|(k, _)| {
-                matches!(
-                    k.to_ascii_lowercase().as_str(),
-                    "talents" | "items" | "boons" | "hammers"
-                )
-            })
-            .filter_map(|(_, n)| n.parse::<u16>().ok())
-            .map(usize::from)
-            .sum::<usize>()
-            .max(available)
+        layout.total(card).max(available)
     };
     let (side, shown, more) = build_strip(width - 22., available, total);
     let (row, b) = row(ui, width, side + 105., m.direction == Direction::Outgoing);
@@ -1235,11 +1228,12 @@ pub(super) fn build_card(
     action.view = enabled && response.clicked();
     let p = ui.painter().with_clip_rect(row);
     let a = accent(card, ui);
-    let bg = match card.plugin_id.as_str() {
-        "hades2" => Color32::from_rgb(34, 33, 52),
-        "ravenswatch" => Color32::from_rgb(48, 37, 35),
-        _ => ui.visuals().widgets.noninteractive.bg_fill,
-    };
+    let bg = ui
+        .visuals()
+        .widgets
+        .noninteractive
+        .bg_fill
+        .lerp_to_gamma(a, 0.075);
     let focused = highlight || response.hovered();
     p.rect(
         b,
@@ -1278,19 +1272,9 @@ pub(super) fn build_card(
         egui::TextStyle::Heading.resolve(ui.style()),
         Color32::from_rgb(255, 235, 207),
     );
-    let summary = details.map(|d| d.summary.clone()).unwrap_or_else(|| {
-        card.stats
-            .iter()
-            .map(|(k, v)| {
-                if k == "Aspect" {
-                    format!("Aspect of {v}")
-                } else {
-                    format!("{v} {k}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ·  ")
-    });
+    let summary = details
+        .map(|d| d.summary.clone())
+        .unwrap_or_else(|| layout.summary(card));
     text(
         &p,
         line(0., 49., 18.),

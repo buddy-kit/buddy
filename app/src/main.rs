@@ -1156,7 +1156,7 @@ impl eframe::App for App {
         }
         if self.replay.is_some() {
             self.pad.footer = false;
-            self.pad.chat = false;
+            self.pad.chat = true;
             self.pad.invite = false;
             self.pad.roster = false;
             self.pad.row_navigation = true;
@@ -1269,6 +1269,10 @@ impl eframe::App for App {
         if self.tray_events(ctx) || self.exiting { return; }
         self.pad.schedule_poll(ctx);
         if let Some(replay) = &mut self.replay {
+            let device = self.pad.device.filter(|_| !self.pad.keyboard);
+            if replay.build_dialog(ctx, &self.root, &self.theme, &self.installed, device) {
+                return;
+            }
             if replay.draw(ctx, self.network.mode()) {
                 self.replay = None;
             }

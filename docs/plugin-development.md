@@ -33,3 +33,24 @@ Plugins with replay sharing enabled can offer a separate UTF-8 `.buddybuild` via
 Validate with `Build::parse` before offering. The host checks the envelope, plugin ID, file size (64 KiB), nesting and duplicate keys. Only include public goals and catalog identifiers. Never embed a save, player identity or full recording. Recipients can inspect the plan even without a viewer. Import archives one copy per content hash in `builds/<plugin>/` under the platform data directory. The plugin owns game validation and activation. Import never switches the active plan.
 
 The optional local `build-art/<plugin>.json` index maps each goal ID (or `hero/id`) to `[display name, hex PNG]`. Keep this index under 4 MiB and each thumbnail under 1 KiB at up to 32×32. Buddy falls back to card thumbnails and then initials. Do not put artwork in the portable file. Local friend portraits use `portraits/<friend-id>.png` and stay on this device.
+
+### Optional card views and replay plans
+
+Use `share::CardView` to describe a card without requiring a game-specific renderer. Existing `share::offer` calls continue to work. A replay can use `lead` to identify a portrait cell by label and `slots` to reserve one to six inventory positions. Order cells by position or end each tooltip with ` | Slot N` (one-based). Missing artwork falls back to labels.
+
+For a plan, list ordered pairs of payload keys and section titles in `groups`. A group contains IDs or objects with `id` and an optional `count`. Use `scope` to name the scalar field that prefixes locally cached art keys. Provide count stats keyed by group for accurate overflow indicators before the file arrives.
+
+```rust
+share::CardView {
+    groups: &[("skills", "Skills"), ("gear", "Equipment")],
+    scope: Some("class"),
+    source_blake3: None,
+    ..Default::default()
+}.offer(draft)?;
+```
+
+Hints use the existing eight-stat budget. Each group, scope, lead label, slot count and optional source uses one entry. Keys starting with `@` are reserved. Older readers may display these entries as text.
+
+- To offer a standalone plan, omit the source. To link a previously shared run, supply the lowercase BLAKE3 digest of the exact sanitized replay file as `source_blake3`. Buddy keeps that digest local and looks up a matching outgoing replay for the chosen recipient and plugin. Only its message ID travels with the plan. Viewing the original requires a matching incoming card, a compatible viewer and an explicit action.
+- To expose a build inside an embedded replay, derive it after validating the received recording and call `share::replay_plan(&plan)` once. The host provides a session-specific output path, reads a bounded portable plan and removes the temporary directory when the viewer closes. Include the same group hints on the replay draft. An unavailable plan should leave replay playback usable.
+- In the viewer, F8 or the controller's west face button opens the derived plan. In a linked build, F9 or the north button opens the original replay. Back closes the plan without importing it.

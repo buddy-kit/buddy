@@ -4,6 +4,10 @@
 
 ### Added
 
+- Open a plugin-provided build while watching a shared replay. Return to the replay or import a private copy.
+- Jump from a build to a matching replay already shared in the conversation. Sharing a build alone keeps the recording private.
+- Let plugins choose card sections, artwork namespaces, lead cells and inventory layout.
+
 - Choose a friend from the sharing preview with the D-pad or mouse. Confirm the named recipient to queue the attachment and open the conversation.
 - Open supported chat replays inside Buddy with a fitted view and return to the conversation with Back or Escape.
 - Open shared builds from one Social card. Icons sit together in a compact row, with an ellipsis only when more goals are hidden. Scroll the grouped plan and import a private copy without changing the active build.

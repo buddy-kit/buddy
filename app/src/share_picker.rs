@@ -94,6 +94,7 @@ impl Picker {
                 let stats = draft
                     .stats
                     .iter()
+                    .filter(|(key, _)| !key.starts_with('@'))
                     .take(3)
                     .map(|(k, v)| format!("{k} {v}"))
                     .collect::<Vec<_>>()

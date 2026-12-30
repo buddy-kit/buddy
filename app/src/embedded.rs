@@ -167,7 +167,9 @@ impl Preview {
                 crate::chat_ui::staging(root, &plugin.manifest.id)?,
             );
         }
-        if replay.is_some() {
+        command.env_remove("BUDDY_REPLAY_PLAN");
+        if let Some(ReplayStart(_,path))=&replay {
+            command.env("BUDDY_REPLAY_PLAN",path);
             command.arg("--buddy-plugin-ui");
         }
         if let Some(path) = shared_path {
@@ -180,7 +182,7 @@ impl Preview {
             );
         }
         match replay {
-            Some(ReplayStart(Some(at))) => { command.arg("--buddy-share-at").arg(at.to_string()); }
+            Some(ReplayStart(Some(at),_)) => { command.arg("--buddy-share-at").arg(at.to_string()); }
             None => { command.arg("--buddy-plugin-ui"); }
             _ => {}
         }
@@ -565,9 +567,16 @@ impl Preview {
     }
 }
 
-struct ReplayStart(Option<u32>);
+struct ReplayStart(Option<u32>, std::path::PathBuf);
 
 pub struct ChatReplay {
+    plan_dir: tempfile::TempDir,
+    card: Option<buddy_net::chat::ShareCard>,
+    plan: Option<crate::chat_ui::build_view::Preview>,
+    viewing_plan: bool,
+    device: Option<crate::pad::Device>,
+    icons: BTreeMap<String, TextureHandle>,
+    status: String,
     view: Preview,
     previous_zoom: f32,
 }
@@ -575,27 +584,130 @@ pub struct ChatReplay {
 fn replay_zoom(size: egui::Vec2, native: f32, gaming: bool) -> f32 {
     let factor = if gaming { native } else { 1. };
     let pixels = size * factor;
-    (pixels.x / 1100.).min(pixels.y / 720.).clamp(0.45, if gaming { 1.0 } else { 0.9 }) / factor
+    (pixels.x / 1100.)
+        .min(pixels.y / 720.)
+        .clamp(0.45, if gaming { 1.0 } else { 0.9 })
+        / factor
 }
 
 impl ChatReplay {
-    pub fn open(plugin: &Installed, ctx: &egui::Context, root: &std::path::Path,
-        path: &std::path::Path, at: Option<u32>) -> anyhow::Result<Self> {
+    pub fn open(
+        plugin: &Installed,
+        ctx: &egui::Context,
+        root: &std::path::Path,
+        path: &std::path::Path,
+        at: Option<u32>,
+    ) -> anyhow::Result<Self> {
+        let plan_dir = tempfile::tempdir()?;
         Ok(Self {
-            view: Preview::start(plugin, ctx, root, Some(path), Some(ReplayStart(at)))?,
+            view: Preview::start(
+                plugin,
+                ctx,
+                root,
+                Some(path),
+                Some(ReplayStart(at, plan_dir.path().join("plan"))),
+            )?,
+            plan_dir,
+            device: None,
+            card: None,
+            plan: None,
+            viewing_plan: false,
+            icons: Default::default(),
+            status: String::new(),
             previous_zoom: ctx.zoom_factor(),
         })
     }
 
+    pub fn with_card(mut self, card: buddy_net::chat::ShareCard) -> Self {
+        self.card = Some(card);
+        self
+    }
+
+    pub fn build_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        app_root: &std::path::Path,
+        theme: &crate::theme::Theme,
+        installed: &[Installed],
+        device: Option<crate::pad::Device>,
+    ) -> bool {
+        self.device = device;
+        let path = self.plan_dir.path().join("plan");
+        if self.card.is_some()
+            && path.exists()
+            && let Some(card) = self.card.take()
+        {
+            match buddy_plugin_api::build::Build::read(&path, &card.plugin_id)
+                .and_then(|b| crate::chat_ui::build_view::Preview::from_plan(app_root, &card, b))
+            {
+                Ok(plan) => self.plan = Some(plan),
+                Err(e) => self.status = e,
+            }
+        }
+        let Some(plan) = &mut self.plan else {
+            return false;
+        };
+        if !self.viewing_plan && ctx.input(|i| i.key_pressed(egui::Key::F8)) {
+            self.viewing_plan = true;
+        }
+        if !self.viewing_plan {
+            return false;
+        }
+        let prompts = self.view.prompts.texture(ctx, device);
+        if plan.show(
+            ctx,
+            theme,
+            app_root,
+            (device, prompts),
+            installed,
+            &mut self.icons,
+        ) {
+            self.status = plan.status.clone();
+            plan.reset();
+            self.viewing_plan = false;
+            ctx.request_repaint();
+        }
+        true
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context, mode: buddy_plugin_api::NetworkMode) -> bool {
-        let zoom = replay_zoom(ctx.content_rect().size() * ctx.zoom_factor(),
-            ctx.native_pixels_per_point().unwrap_or(1.), crate::gamescope());
+        let zoom = replay_zoom(
+            ctx.content_rect().size() * ctx.zoom_factor(),
+            ctx.native_pixels_per_point().unwrap_or(1.),
+            crate::gamescope(),
+        );
         let mut back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::TopBottomPanel::top("shared-replay").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                back |= ui.add_sized([144., 36.], egui::Button::new("Back to chat")
-                    .sense(egui::Sense::click() - egui::Sense::focusable_noninteractive())).clicked();
+                back |= ui
+                    .add_sized(
+                        [144., 36.],
+                        egui::Button::new("Back to chat")
+                            .sense(egui::Sense::click() - egui::Sense::focusable_noninteractive()),
+                    )
+                    .clicked();
                 ui.label("Shared run · Read only");
+                if self.plan.is_some() {
+                    let button = ui.add_sized(
+                        [152., 36.],
+                        egui::Button::new("          View build")
+                            .sense(egui::Sense::click() - egui::Sense::focusable_noninteractive()),
+                    );
+                    let glyphs = self.view.prompts.texture(ctx, self.device);
+                    crate::social_ui::icons::Action::Options.paint(
+                        ui,
+                        button.rect.left_center() + egui::vec2(29., 0.),
+                        self.device,
+                        glyphs,
+                    );
+                    if button.clicked() {
+                        self.viewing_plan = true;
+                        ctx.request_repaint();
+                    }
+                }
+                if !self.status.is_empty() {
+                    ui.label(&self.status);
+                }
             });
         });
         if back {
@@ -607,9 +719,11 @@ impl ChatReplay {
             ctx.set_zoom_factor(zoom);
             ctx.request_repaint();
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-            self.view.draw(ui, false, General::default(), mode, true);
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                self.view.draw(ui, false, General::default(), mode, true);
+            });
         false
     }
 }
@@ -671,5 +785,73 @@ fn embedded_replay_returns_to_chat() -> anyhow::Result<()> {
         assert!(closed && replay.view.frame.is_some());
         assert!(replay.view.shutdown());
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an installed viewer and a replay that produces a plan"]
+fn replay_build_cancel_and_import() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("BUDDY_TEST_PLUGIN")?);
+    let path = std::path::PathBuf::from(std::env::var("BUDDY_TEST_REPLAY")?);
+    let plugin = Installed {
+        manifest: serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?,
+        dir,
+    };
+    let root = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut replay = ChatReplay::open(&plugin, &ctx, root.path(), &path, None)?.with_card(
+        buddy_net::chat::ShareCard {
+            plugin_id: plugin.manifest.id.clone(),
+            format: crate::chat_ui::capability(&plugin).unwrap().format,
+            title: "Sample".into(),
+            stats: vec![],
+            cells: vec![],
+            series: vec![],
+            accent: None,
+            recording_ref: "sample".into(),
+            size_bytes: 1,
+            blake3: "0".repeat(64),
+        },
+    );
+    for _ in 0..180 {
+        if replay.plan_dir.path().join("plan").exists() {
+            break;
+        }
+        let _ = ctx.run(Default::default(), |ctx| {
+            replay.draw(ctx, buddy_plugin_api::NetworkMode::Disabled);
+        });
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let imports = root.path().join("builds").join(&plugin.manifest.id);
+    for (key, visible) in [
+        (egui::Key::F8, true),
+        (egui::Key::Escape, false),
+        (egui::Key::F8, true),
+        (egui::Key::Enter, false),
+    ] {
+        assert!(!imports.exists());
+        let mut input = egui::RawInput::default();
+        for pressed in [true, false] {
+            input.events.push(Event::Key {
+                key,
+                pressed,
+                physical_key: None,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            replay.build_dialog(
+                ctx,
+                root.path(),
+                &crate::theme::Theme::default(),
+                std::slice::from_ref(&plugin),
+                Some(crate::pad::Device::PlayStation),
+            );
+        });
+        assert_eq!(replay.viewing_plan, visible, "{}", replay.status);
+    }
+    assert_eq!(std::fs::read_dir(imports)?.count(), 1);
+    assert!(replay.view.shutdown());
     Ok(())
 }
