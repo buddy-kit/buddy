@@ -7,10 +7,10 @@ url='https://github.com/buddy-kit/buddy'
 license=('custom:unspecified')
 depends=('gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxkbcommon' 'wayland' 'gtk3' 'libayatana-appindicator')
 conflicts=('dk2b-buddy')
-source=('buddy' 'buddy.desktop' 'buddy.svg')
+source=('buddy' 'buddy.desktop' 'buddy.png')
 sha256sums=('SKIP' 'SKIP' 'SKIP')
 package() {
   install -Dm755 "$srcdir/buddy" "$pkgdir/usr/bin/buddy"
   install -Dm644 "$srcdir/buddy.desktop" "$pkgdir/usr/share/applications/io.dk2b.Buddy.desktop"
-  install -Dm644 "$srcdir/buddy.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.dk2b.Buddy.svg"
+  install -Dm644 "$srcdir/buddy.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.dk2b.Buddy.png"
 }

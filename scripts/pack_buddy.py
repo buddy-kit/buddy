@@ -30,7 +30,9 @@ def package(args):
     if 'apple-darwin' in args.target:
         with tempfile.TemporaryDirectory() as work:
             folder=pathlib.Path(work);app=folder/'Buddy.app/Contents';macos=app/'MacOS';macos.mkdir(parents=True);shutil.copy2(binary,macos/'buddy');(macos/'buddy').chmod(0o755)
-            (app/'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'buddy','CFBundleIdentifier':'io.dk2b.Buddy','CFBundleName':'Buddy','CFBundlePackageType':'APPL','CFBundleShortVersionString':version,'CFBundleVersion':version,'NSHighResolutionCapable':True}))
+            (app/'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable':'buddy','CFBundleIdentifier':'io.dk2b.Buddy','CFBundleName':'Buddy','CFBundleIconFile':'AppIcon.icns','CFBundlePackageType':'APPL','CFBundleShortVersionString':version,'CFBundleVersion':version,'NSHighResolutionCapable':True}))
+            (app/'Resources').mkdir()
+            shutil.copy2(ROOT/'app/assets/AppIcon.icns', app/'Resources/AppIcon.icns')
             agents=app/'Library'/'LaunchAgents'
             agents.mkdir(parents=True)
             label='io.dk2b.Buddy.network'
@@ -44,7 +46,7 @@ def package(args):
             (folder/'Applications').symlink_to('/Applications');subprocess.run(['hdiutil','create','-volname','Buddy','-srcfolder',str(folder),'-ov','-format','UDZO',str(out/f'buddy-{version}-{args.target}.dmg')],check=True)
     if 'linux' in args.target:
         with tempfile.TemporaryDirectory() as work:
-            folder=pathlib.Path(work);shutil.copy2(binary,folder/'buddy');shutil.copy2(ROOT/'packaging/host/buddy.desktop',folder/'buddy.desktop');shutil.copy2(ROOT/'site/favicon.svg',folder/'buddy.svg')
+            folder=pathlib.Path(work);shutil.copy2(binary,folder/'buddy');shutil.copy2(ROOT/'packaging/host/buddy.desktop',folder/'buddy.desktop');shutil.copy2(ROOT/'app/assets/buddy.png',folder/'buddy.png')
             pkgver=version.replace('-', '').replace('+','.')
             (folder/'PKGBUILD').write_text((ROOT/'packaging/host/PKGBUILD').read_text().replace('pkgver=0.1.0',f'pkgver={pkgver}'))
             subprocess.run(['docker','run','--rm','-v',f'{folder}:/input:ro','-v',f'{out}:/out','archlinux:base-devel','bash','-ec','useradd -m builder; cp -r /input/. /home/builder/; chown -R builder:builder /home/builder; su builder -c "cd && makepkg --nodeps --noconfirm"; cp /home/builder/*.pkg.tar.zst /out/'],check=True)

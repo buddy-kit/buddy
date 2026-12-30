@@ -39,6 +39,10 @@ fn decode(bytes: &[u8]) -> Option<egui::IconData> {
     })
 }
 
+pub fn buddy_icon() -> egui::IconData {
+    decode(include_bytes!("../assets/buddy.png")).expect("embedded Buddy PNG")
+}
+
 // Windows uses an explicit nonempty icon even on a fresh install, and
 // old game packages without valid artwork get the appropriate known fallback.
 #[cfg(target_os = "windows")]
@@ -54,9 +58,7 @@ pub fn windows_icon(
             Some("ravenswatch") => decode(include_bytes!("../assets/ravenswatch-fallback.png")),
             _ => None,
         })
-        .unwrap_or_else(|| {
-            decode(include_bytes!("../assets/buddy.png")).expect("embedded Buddy PNG")
-        })
+        .unwrap_or_else(buddy_icon)
 }
 
 // Only the Windows app/window identity is badged. The game-manager cards
@@ -124,7 +126,7 @@ pub fn apply(ctx: &egui::Context, plugin: Option<&crate::plugins::Installed>) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
     }
     #[cfg(not(target_os = "windows"))]
-    let icon = plugin.and_then(|p| load(&p.dir));
+    let icon = Some(plugin.and_then(|p| load(&p.dir)).unwrap_or_else(buddy_icon));
     #[cfg(target_os = "macos")]
     dock(icon);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
