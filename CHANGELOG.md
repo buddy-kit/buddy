@@ -48,6 +48,8 @@
 
 ### Fixed
 
+- Show equipment names in two rows on Dota 2 replay cards missing item artwork. Omit duplicate hero labels when portraits are unavailable.
+
 - Center each line of wrapped Social quick replies within its button.
 
 - Center desktop chat controls and keep the message field and its border visible as drafts grow.
