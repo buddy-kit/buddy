@@ -296,7 +296,7 @@ impl ChatUi {
         let dismissed =
             crate::social_ui::drawer::panel(ctx, theme, "buddy-conversation", self.gamepad, |ui| {
                 ui.set_height((ctx.content_rect().height() - 88.).clamp(280., 470.));
-                close |= crate::social_ui::drawer::header(ui, theme, true, |ui| {
+                close |= crate::social_ui::drawer::header(ui, theme, true, self.gamepad, |ui| {
                     self.profile_settings |= self.profile.paint(ui, theme, false);
                 });
                 self.contents(ui, c, peer, name, theme, installed);

@@ -21,6 +21,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod avatar;
+pub use avatar::{AVATAR_SIDE, Avatar};
 mod directory;
 pub(crate) use directory::Directory;
 const PROTOCOL: &[u8] = b"buddy/social/2";
@@ -35,6 +37,8 @@ pub struct Friend {
     pub name: String,
     #[serde(default)]
     pub game_peers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_digest: Option<String>,
 }
 
 fn game_key(game: &str) -> bool {
@@ -52,6 +56,12 @@ impl Friend {
             ensure!(game_key(game), "Invalid game identifier");
             *id = canonical_id(id)?;
         }
+        ensure!(
+            self.avatar_digest
+                .as_deref()
+                .is_none_or(avatar::valid_digest),
+            "Invalid portrait digest"
+        );
         Ok(self)
     }
 }
@@ -445,6 +455,11 @@ impl Store {
         Friend {
             name: self.name(),
             game_peers: read(&self.0.join("game-peers.json"))?,
+            avatar_digest: self
+                .avatar()
+                .ok()
+                .flatten()
+                .and_then(|avatar| avatar.digest().ok()),
         }
         .validate()
     }
@@ -732,6 +747,7 @@ enum Call {
     },
     Links(BTreeMap<String, String>, profile::Proof),
     Profile(Friend, profile::Proof),
+    Portrait(profile::Proof),
     Remove(profile::Proof),
     Chat(chat::WireMessage, profile::Proof),
     ShareChunk {
@@ -749,6 +765,7 @@ enum Reply {
     Expired,
     Denied,
     Profile(Friend, profile::Proof),
+    Portrait(Option<Avatar>, profile::Proof),
     Removed,
     ChatAck(String, profile::Proof),
     ShareChunk(chat::ShareChunk, profile::Proof),
@@ -787,6 +804,7 @@ impl Inbox {
                 Friend {
                     name: req.name.clone(),
                     game_peers: BTreeMap::new(),
+                    avatar_digest: None,
                 },
                 Some(Receipt {
                     code: req.code.clone(),
@@ -813,6 +831,7 @@ impl Inbox {
             Call::Request { proof, .. }
             | Call::Links(_, proof)
             | Call::Profile(_, proof)
+            | Call::Portrait(proof)
             | Call::Remove(proof)
             | Call::Chat(_, proof)
             | Call::ShareChunk { proof, .. } => proof,
@@ -888,6 +907,13 @@ impl Inbox {
                 let _ = store.mark_online(&id, true);
                 Ok(Reply::Profile(store.profile()?, store.proof()?))
             }
+            Call::Portrait(proof) => {
+                if !store.friends()?.contains_key(&id) {
+                    return Ok(Reply::Denied);
+                }
+                store.accept_route(&id, proof)?;
+                Ok(Reply::Portrait(store.avatar()?, store.proof()?))
+            }
             Call::Chat(message, proof) => {
                 if !store.friends()?.contains_key(&id) {
                     return Ok(Reply::Denied);
@@ -936,7 +962,7 @@ impl Inbox {
 enum Event {
     Published(Result<Published>),
     Paired(Result<(String, Friend)>),
-    Profile(String, Result<(Friend, profile::Proof)>),
+    Profile(String, Result<(Friend, profile::Proof, Option<Avatar>)>),
     ChatSent(String, Result<()>),
     Forwarded(Result<()>),
     Renamed(Result<()>),
@@ -1302,7 +1328,11 @@ async fn run(
                     }
                     Event::Profile(id,result)=>{
                         refreshing.remove(&id);
-                        let online=result.and_then(|(profile,proof)|store.update(&id,profile,proof)).is_ok();
+                        let online=result.and_then(|(profile,proof,avatar)|{
+                            store.update(&id,profile,proof)?;
+                            if let Some(avatar)=avatar {let _=store.cache_friend_avatar(&id,avatar);}
+                            Ok(())
+                        }).is_ok();
                         let _=store.mark_online(&id,online);
                     }
                     Event::ChatSent(id,result)=>{sending.remove(&id);if let Err(e)=result{status=e.to_string();}else{let _=store.mark_online(&id,true);}}
@@ -1356,7 +1386,21 @@ async fn run(
                                     if links.len()>1 || caller.0.join("personal-routes.json").exists(){
                                         let _=timeout(Duration::from_secs(2),ask(&net,&route,&Call::Links(links,proof.clone()))).await;
                                     }
-                                    return Ok((person.validate()?,their_proof));
+                                    let person=person.validate()?;
+                                    // Only fetch new bytes when the confirmed friend advertises a different digest.
+                                    // A portrait failure never suppresses otherwise valid presence/profile data.
+                                    let mut avatar=None;
+                                    if let Some(digest)=person.avatar_digest.as_ref()
+                                        && caller.cached_avatar_digest(&id).as_ref()!=Some(digest)
+                                    {
+                                        if let Ok(Ok(Reply::Portrait(Some(candidate),portrait_proof)))=timeout(Duration::from_secs(3),ask(&net,&route,&Call::Portrait(proof.clone()))).await
+                                            && portrait_proof.verify(&route).is_ok()
+                                            && caller.roster()?.owner(&portrait_proof).is_ok_and(|owner| owner==id)
+                                            && portrait_proof.accepts(&their_proof)
+                                            && candidate.digest().is_ok_and(|actual| actual==*digest)
+                                        {avatar=Some(candidate);}
+                                    }
+                                    return Ok((person,their_proof,avatar));
                                 }
                                 bail!("Friend profile unavailable")
                             }.await;
@@ -1489,6 +1533,91 @@ mod tests {
         drop(xc);
         bj.await??;
         xj.await??;
+        Ok(())
+    }
+    #[test]
+    fn avatar_rejects_unapproved_peer_invalid_pixels_and_stale_cache() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = Store::at(tmp.path().join("a"));
+        let b = Store::at(tmp.path().join("b"));
+        let outsider = Store::at(tmp.path().join("outsider"));
+        let image = Avatar::from_rgba(&[10; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        assert!(Avatar::from_rgba(&[0; 17]).is_err());
+        let invalid: Avatar = serde_json::from_value(
+            serde_json::json!({"rgba_hex":"z".repeat(AVATAR_SIDE*AVATAR_SIDE*8)}),
+        )?;
+        assert!(invalid.pixels().is_err());
+        let bid = b.id()?;
+        b.set_avatar(&image)?;
+        assert!(matches!(
+            Inbox::new().receive(&b, &outsider.route_id()?, Call::Portrait(outsider.proof()?))?,
+            Reply::Denied
+        ));
+        assert!(a.friend_avatar(&bid)?.is_none());
+        a.test_confirm_friend(&b)?;
+        b.test_confirm_friend(&a)?;
+        assert!(
+            matches!(Inbox::new().receive(&b,&a.route_id()?,Call::Portrait(a.proof()?))?,Reply::Portrait(Some(v),_) if v==image)
+        );
+        a.cache_friend_avatar(&bid, image.clone())?;
+        assert_eq!(a.friend_avatar(&bid)?, Some(image.clone()));
+        let new = Avatar::from_rgba(&[20; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        b.set_avatar(&new)?;
+        a.update(&bid, b.profile()?, b.proof()?)?;
+        assert!(a.friend_avatar(&bid)?.is_none());
+        assert!(a.cache_friend_avatar(&bid, image).is_err());
+        a.cache_friend_avatar(&bid, new)?;
+        a.forget(&bid)?;
+        assert!(a.friend_avatar(&bid)?.is_none());
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paired_portraits_arrive_and_refresh_in_same_runtime() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = Store::at(tmp.path().join("a"));
+        let b = Store::at(tmp.path().join("b"));
+        // Equal names must not merge distinct identities or select another
+        // user's avatar. No Steam dependency / real profile is used here.
+        a.rename("Same display")?;
+        b.rename("Same display")?;
+        let aa = Avatar::from_rgba(&[12; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        let ba = Avatar::from_rgba(&[65; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        a.set_avatar(&aa)?;
+        b.set_avatar(&ba)?;
+        let routes = MemoryLookup::new();
+        let (at, ar) = crate::loopback::open(crate::identity(&a.0)?, routes.clone()).await?;
+        let (bt, br) = crate::loopback::open(crate::identity(&b.0)?, routes).await?;
+        let (ac, aj) = start_local(a.clone(), at, ar)?;
+        let (bc, bj) = start_local(b.clone(), bt, br)?;
+        let (aid, bid) = (a.id()?, b.id()?);
+        assert_ne!(aid, bid);
+        ac.send(Command::Arm(Published {
+            code: "ABCD-1234".into(),
+            expires: invites::now() + 60,
+        }))?;
+        wait(|| ac.snapshot().invite.is_some()).await?;
+        bc.send(Command::SubmitResolved(a.route_id()?, "ABCD-1234".into()))?;
+        wait(|| ac.snapshot().incoming.is_some()).await?;
+        assert!(a.friend_avatar(&bid)?.is_none());
+        ac.answer(ac.snapshot().incoming.unwrap(), true)?;
+        wait(|| {
+            a.friend_avatar(&bid).is_ok_and(|v| v.as_ref() == Some(&ba))
+                && b.friend_avatar(&aid).is_ok_and(|v| v.as_ref() == Some(&aa))
+        })
+        .await?;
+        let updated = Avatar::from_rgba(&[99; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        b.set_avatar(&updated)?;
+        wait(|| {
+            a.friend_avatar(&bid)
+                .is_ok_and(|v| v.as_ref() == Some(&updated))
+        })
+        .await?;
+        assert_eq!(ac.snapshot().friends.len(), 1);
+        drop(bc);
+        bj.await??;
+        assert_eq!(Store::at(a.0.clone()).friend_avatar(&bid)?, Some(updated));
+        drop(ac);
+        aj.await??;
         Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

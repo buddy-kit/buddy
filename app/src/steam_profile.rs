@@ -178,7 +178,9 @@ fn local_account() -> Option<(PathBuf, String, Option<String>)> {
         if file.take(1024 * 1024 + 1).read_to_string(&mut s).is_ok() && s.len() <= 1024 * 1024 {
             // The account number is used solely to select its own local cached image;
             // it is never returned from the public profile API or sent over the network.
-            return recent_account(&s).map(|(id, name)| (root, id, name));
+            if let Some((id, name)) = recent_account(&s) {
+                return Some((root, id, name));
+            }
         }
     }
     None
@@ -216,6 +218,25 @@ pub fn avatar() -> Option<eframe::egui::ColorImage> {
     }
     None
 }
+/// Only bounded pixels are published; Steam's account number and image metadata
+/// never leave this installation. The network crate validates exact dimensions.
+pub(crate) fn network_avatar(
+    image: &eframe::egui::ColorImage,
+) -> Option<buddy_net::social::Avatar> {
+    let [w, h] = image.size;
+    if w == 0 || h == 0 || w > 1024 || h > 1024 || image.pixels.len() != w * h {
+        return None;
+    }
+    let rgba = image
+        .pixels
+        .iter()
+        .flat_map(|p| p.to_srgba_unmultiplied())
+        .collect();
+    let rgba = image::RgbaImage::from_raw(w as u32, h as u32, rgba)?;
+    let side = buddy_net::social::AVATAR_SIDE as u32;
+    let small = image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Lanczos3);
+    buddy_net::social::Avatar::from_rgba(small.as_raw()).ok()
+}
 pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<eframe::egui::ColorImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -248,7 +269,11 @@ fn avatar_is_bounded_and_normalized() {
     ));
     let mut encoded = std::io::Cursor::new(Vec::new());
     img.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
-    assert_eq!(decode_avatar(encoded.get_ref()).unwrap().size, [64, 64]);
+    let decoded = decode_avatar(encoded.get_ref()).unwrap();
+    assert_eq!(decoded.size, [64, 64]);
+    let published = network_avatar(&decoded).unwrap();
+    assert_eq!(published.pixels().unwrap().len(), 32 * 32 * 4);
+    assert_eq!(&published.pixels().unwrap()[..4], &[1, 2, 3, 255]);
     assert!(decode_avatar(b"invalid").is_none());
 }
 #[test]

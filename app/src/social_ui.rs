@@ -234,6 +234,8 @@ pub struct Social {
     profile_open: bool,
     name_focus: bool,
     portraits: BTreeMap<String, egui::TextureHandle>,
+    synced_portraits: BTreeMap<String, String>,
+    portraits_refresh: Instant,
     steam_avatar: Option<egui::TextureHandle>,
     avatar_refresh: Instant,
     profile_store: Option<Store>,
@@ -278,6 +280,8 @@ impl Default for Social {
             profile_open: false,
             name_focus: false,
             portraits: Default::default(),
+            synced_portraits: Default::default(),
+            portraits_refresh: Instant::now(),
             steam_avatar: None,
             avatar_refresh: Instant::now(),
             profile_store: None,
@@ -357,6 +361,14 @@ impl Social {
         if Instant::now() >= self.avatar_refresh {
             self.avatar_refresh = Instant::now() + Duration::from_secs(60);
             if let Some(image) = crate::steam_profile::avatar() {
+                if let Some(store) = &self.profile_store
+                    && let Some(avatar) = crate::steam_profile::network_avatar(&image)
+                {
+                    // No overwrite by a non-controlling device; no clearing on
+                    // a temporarily empty Steam cache.
+                    let _ = store.set_avatar(&avatar);
+                }
+
                 if let Some(texture) = self.steam_avatar.as_mut() {
                     texture.set(image, egui::TextureOptions::LINEAR);
                 } else {
@@ -369,6 +381,10 @@ impl Social {
             } else {
                 self.steam_avatar = None;
             }
+        }
+        if Instant::now() >= self.portraits_refresh {
+            self.portraits_refresh = Instant::now() + Duration::from_secs(1);
+            self.refresh_portraits(ctx);
         }
         if mode == NetworkMode::Disabled {
             if let Some(controller) = self.friends.take() {
@@ -499,6 +515,52 @@ impl Social {
         }
         self.last_pending = pending;
         self.pending_device = device;
+    }
+    fn refresh_portraits(&mut self, ctx: &egui::Context) {
+        let Some(store) = &self.profile_store else {
+            return;
+        };
+        let Ok(friends) = store.friends() else {
+            return;
+        };
+        self.synced_portraits.retain(|id, digest| {
+            let current = friends
+                .get(id)
+                .and_then(|friend| friend.avatar_digest.as_ref());
+            if current == Some(digest) {
+                true
+            } else {
+                self.portraits.remove(id);
+                false
+            }
+        });
+        for (id, friend) in friends {
+            let Some(digest) = friend.avatar_digest else {
+                continue;
+            };
+            // Existing local custom override takes precedence; otherwise load
+            // a new verified cache entry even for friends added in this session.
+            if self.portraits.contains_key(&id) {
+                continue;
+            }
+            let Ok(Some(avatar)) = store.friend_avatar(&id) else {
+                continue;
+            };
+            let Ok(pixels) = avatar.pixels() else {
+                continue;
+            };
+            let side = buddy_net::social::AVATAR_SIDE;
+            let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &pixels);
+            self.portraits.insert(
+                id.clone(),
+                ctx.load_texture(
+                    format!("buddy-contact-{id}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ),
+            );
+            self.synced_portraits.insert(id, digest);
+        }
     }
     pub fn chat_modal(&self) -> bool {
         self.chat.modal()
@@ -1282,4 +1344,53 @@ fn friend_submission_reports_pending_acceptance_and_distinct_completion() {
         .unwrap();
     failed.poll();
     assert!(matches!(&failed.stage, SubmissionProgress::Complete(Err(e)) if e=="Declined"));
+}
+
+#[cfg(test)]
+#[test]
+fn synchronized_portraits_appear_and_change_without_reopening_social() -> anyhow::Result<()> {
+    use buddy_net::social::{AVATAR_SIDE, Avatar, Friend};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("social");
+    let id = "a".repeat(64);
+    let store = Store::at(root.clone());
+    // Isolated persisted network-cache fixture; the buddy-net loopback tests
+    // exercise the actual authenticated download and validation path.
+    store.id()?;
+    std::fs::create_dir_all(root.join("friend-avatars"))?;
+    let mut social = Social::default();
+    social.profile_store = Some(store);
+    let context = egui::Context::default();
+    let write = |value: u8| -> anyhow::Result<String> {
+        let a = Avatar::from_rgba(&vec![value; AVATAR_SIDE * AVATAR_SIDE * 4])?;
+        let digest = a.digest()?;
+        let friend = Friend {
+            name: "Friend".into(),
+            avatar_digest: Some(digest.clone()),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("friends-v1.json"),
+            serde_json::to_vec(&serde_json::json!({"friends":{(id.clone()): friend}}))?,
+        )?;
+        std::fs::write(
+            root.join("friend-avatars").join(format!("{id}.json")),
+            serde_json::to_vec(&a)?,
+        )?;
+        Ok(digest)
+    };
+    social.refresh_portraits(&context);
+    assert!(social.portraits.is_empty());
+    let digest = write(1)?;
+    social.refresh_portraits(&context);
+    assert_eq!(social.synced_portraits.get(&id), Some(&digest));
+    let first = social.portraits[&id].clone();
+    let digest = write(2)?;
+    social.refresh_portraits(&context);
+    assert_eq!(social.synced_portraits.get(&id), Some(&digest));
+    assert_ne!(social.portraits[&id].id(), first.id());
+    std::fs::write(root.join("friends-v1.json"), b"{}")?;
+    social.refresh_portraits(&context);
+    assert!(!social.portraits.contains_key(&id));
+    Ok(())
 }
