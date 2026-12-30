@@ -9,7 +9,7 @@ use eframe::egui::{
 use std::collections::BTreeMap;
 
 const GAP: f32 = 4.;
-const PAD: f32 = 7.;
+const CARD_PAD: f32 = 7.;
 const CARD_MAX: f32 = 355.;
 const PLOT_H: f32 = 44.;
 
@@ -142,42 +142,16 @@ fn row(ui: &mut egui::Ui, width: f32, height: f32, outgoing: bool) -> (Rect, Rec
         Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(width, height)),
     )
 }
-fn reply_arrow(ui: &mut egui::Ui, row: Rect, bubble: Rect, outgoing: bool, id: &str) -> bool {
-    let x = if outgoing {
-        bubble.left() - 18.
-    } else {
-        bubble.right() + 3.
-    };
-    let r = Rect::from_min_size(Pos2::new(x, bubble.top() + 4.), Vec2::new(15., 17.));
-    let resp = ui
-        .interact(r, ui.id().with(("reply", id)), Sense::click())
-        .on_hover_text("Reply");
-    let p = ui.painter();
-    let c = if resp.hovered() {
-        color(ui)
-    } else {
-        weak(ui).gamma_multiply(0.7)
-    };
-    let center = r.center();
-    let w = Stroke::new(1.4_f32, c);
-    p.add(egui::Shape::line(
-        vec![
-            center + Vec2::new(5., 3.),
-            center + Vec2::new(5., -1.),
-            center + Vec2::new(-4., -1.),
-        ],
-        w,
-    ));
-    p.line_segment(
-        [center + Vec2::new(-4., -1.), center + Vec2::new(0., -5.)],
-        w,
-    );
-    p.line_segment(
-        [center + Vec2::new(-4., -1.), center + Vec2::new(0., 3.)],
-        w,
-    );
-    let _ = row;
-    resp.clicked()
+fn reply_menu(ui: &mut egui::Ui, bubble: Rect, id: &str) -> bool {
+    let response = ui.interact(bubble, ui.id().with(("reply", id)), Sense::click());
+    let mut reply = false;
+    response.context_menu(|ui| {
+        if ui.button("Reply").clicked() {
+            reply = true;
+            ui.close();
+        }
+    });
+    reply
 }
 fn delivery(ui: &mut egui::Ui, r: Rect, delivered: bool, id: &str) {
     let c = r.center();
@@ -334,8 +308,16 @@ fn bubble_text(
         i += 1;
     }
     (
-        ui.painter()
-            .layout(visible, FontId::proportional(13.), color(ui), max),
+        ui.painter().layout(
+            visible,
+            FontId::proportional(if ui.available_width() >= 360. {
+                17.
+            } else {
+                13.
+            }),
+            color(ui),
+            max,
+        ),
         icons,
     )
 }
@@ -372,7 +354,8 @@ pub(super) fn draw_text(
     highlight: bool,
 ) -> MessageAction {
     let outgoing = m.direction == Direction::Outgoing;
-    let maximum = (ui.available_width() - 23.).clamp(45., 355.);
+    const PAD: f32 = 10.;
+    let maximum = ui.available_width().clamp(45., 355.);
     let (galley, icons) = bubble_text(
         ui,
         t,
@@ -405,6 +388,7 @@ pub(super) fn draw_text(
     if !ui.is_rect_visible(r) {
         return action;
     }
+    action.reply = reply_menu(ui, b, &m.id);
     let p = ui.painter().with_clip_rect(r);
     let fill = if outgoing {
         ui.visuals().selection.bg_fill.gamma_multiply(0.65)
@@ -464,7 +448,7 @@ pub(super) fn draw_text(
             &m.id,
         );
     }
-    action.reply = reply_arrow(ui, r, b, outgoing, &m.id);
+
     action
 }
 fn number_short(s: &str) -> String {
@@ -555,6 +539,7 @@ pub(super) fn draw_card(
     if !ui.is_rect_visible(row) {
         return action;
     }
+    action.reply = reply_menu(ui, b, &m.id);
     let p = ui.painter().with_clip_rect(row);
     let a = accent(card, ui);
     let fill = if outgoing {
@@ -568,8 +553,8 @@ pub(super) fn draw_card(
         stroke(ui)
     };
     p.rect(b, CornerRadius::same(5), fill, edge, StrokeKind::Inside);
-    let left = b.left() + PAD;
-    let right = b.right() - PAD;
+    let left = b.left() + CARD_PAD;
+    let right = b.right() - CARD_PAD;
     let top = b.top() + 5.;
     let logo = crate::game_icon(
         ui.ctx(),
@@ -686,11 +671,14 @@ pub(super) fn draw_card(
     let mut metrics = stats(card);
     let all = metrics.join(" · ");
     let available = (right - hero_left).max(0.);
-    let metric_width = if metrics.is_empty() {
-        0.
-    } else {
-        (available * 0.56).max(68.).min(available)
-    };
+    let measured = p
+        .layout_no_wrap(all.clone(), FontId::proportional(11.), weak(ui))
+        .size()
+        .x;
+    let metric_width = measured
+        .ceil()
+        .min((available * 0.56).max(68.))
+        .min(available);
     let split = right - metric_width;
     let hero_end = (split - 4.).max(hero_left);
     text(
@@ -726,12 +714,7 @@ pub(super) fn draw_card(
         10.,
         weak(ui),
     );
-    let metric_font = FontId::proportional(11.);
-    if p.layout_no_wrap(all.clone(), metric_font, weak(ui))
-        .size()
-        .x
-        <= metric_width
-    {
+    if measured <= metric_width {
         text(
             &p,
             Rect::from_min_max(Pos2::new(split, hero_y), Pos2::new(right, hero_y + 27.)),
@@ -850,7 +833,7 @@ pub(super) fn draw_card(
             &m.id,
         );
     }
-    action.reply = reply_arrow(ui, row, b, outgoing, &m.id);
+
     action
 }
 

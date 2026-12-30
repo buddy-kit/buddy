@@ -77,4 +77,8 @@ Use **Social → Friends** for another player. Personal devices exchange confirm
 
 ### Controller chat
 
-Open Social with R3 or F7. Use the D-pad to move, confirm to select and Back to return. In a code field, up and down change a character, right adds one and left deletes one. In chat, select a message with up and down. Left and right move through a recording in five-second steps. Use the west face button or F8 to reply and the north button or F9 for quick phrases. Confirm a draft with **Send**, edit it or discard it. Controller chat uses the same queue and verified downloads as desktop chat.
+Open **Social** with R3 or F7. The drawer opens above the footer. Use the shoulders, left and right, or Page Up and Page Down to switch between Friends and Devices. Up and down select a contact. Each tab remembers its selection. Move up from the first row to reach settings. The profile name is display only.
+
+Confirm opens a conversation or device details. The west button or F8 opens contact options. Remove and Forget require confirmation. This device opens networking settings and cannot remove itself. In a pairing code field, up and down change a character, right adds one and left deletes one.
+
+Move up and down through the conversation. On a replay card, left and right move five seconds at a time. Confirm opens a compatible replay. From the last message, move down to the three short replies and left or right to choose. The west button or F8 replies to a specific message. The north button or F9 opens more quick phrases. Confirm a draft with **Send**, edit it or discard it. Back returns to the previous level. Shift-click a friend to open a separate window on desktop.

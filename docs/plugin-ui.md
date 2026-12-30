@@ -101,25 +101,92 @@ The same rule can opt into compact game and manager footers. Add these declarati
 --buddy-footer-font-size: 13px;
 ```
 
-The background enables styling. The size defaults to 13px and accepts 11–14px.
+The background enables styling. The size defaults to 13px and accepts 11–16px.
 The footer uses the proportional body font, palette colors and a compact game
-button. The game popup retains its heading font. Without a valid footer block
+button. The game popup uses the body font. Without a valid footer block
 Buddy preserves the previous appearance, including the manager progress bar.
 
 Include an optional licensed `buddy-heading.ttf` for headings and buttons.
 Limits are 8 KiB for CSS and 1 MiB for the font. Use regular files.
 Controls, installation decisions and input routing remain in Buddy.
 
-Press both sticks together to open the game menu. Use the D-pad or left
-stick to move, shoulders or triggers to cycle focus, the south button to
-select and east to go back. The right stick scrolls. Custom catalog URLs
+Open Social with Options, Menu or +. Press either bumper to switch between
+Social and Plugins without losing your place in the drawer. Select Plugin Manager
+to manage installations. Use the triggers or Page Up and Page Down to toggle
+manager settings. Use the D-pad or left stick to move, the south button to
+select and east to go back. R3 or F1 shows controls for the current host page.
+Plugins own their own help when the footer is closed. The right stick scrolls. Custom catalog URLs
 require text input. Linux uses SDL2 when available, Windows uses XInput
 and macOS uses Game Controller.
 
-### Host social menu (0.4 RC1)
+### Host social drawer
 
-Buddy renders the Friends and Devices tabs in its own footer for the manager and hosted games. Friends require explicit bilateral acceptance; the friend-only protocol is not a private device grant. Plugins read the shared friend roster from the SDK and register their own game peer identity. They may keep game-specific consent controls; they must never automatically grant telemetry or recording access. The social popup uses the game chooser palette and fonts. Both tabs use the same bounded width based on the profile and roster. Devices includes this computer first. Only remote entries have removal controls. The device tab controls a compatible SDK network worker via its local control endpoint. No plugin should render a second generic contacts menu in the embedded view.
+Buddy owns Social in the footer of both the manager and hosted games. Press
+Options, Menu, + or F7 to toggle it. Use the triggers or Page Up and Page Down to switch
+between Friends and Devices. Only controllers show trigger hints beside the tabs.
+On either list, Square (Xbox X, Switch Y or F8) opens Social settings.
+In chat, use the triggers or click Details to manage the friendship.
+The drawer remembers the selected row on each
+tab. Use the gear for presence, name and networking. The avatar displays
+your profile. Invisible uses its own local color while friends see you offline.
+Back leaves the current page or discards a pending send confirmation. Choose
+Edit to resume that draft. Mouse input hides the shortcut strip.
 
+In Add friend and Add device, Up and Down change the underlined character.
+Right adds the next character and Left deletes the current one. Use Tab or
+either trigger to switch between the field and Copy or Retry.
+Left on an empty field also moves to that action. Down returns to the field.
+Circle, B on Xbox or Escape returns to the list without submitting the code.
+
+Both footers reserve 36 points when closed and 52 while Social is open.
+Desktop lists use closer spacing with a keyboard or mouse. Controllers and
+Gamescope keep the larger targets. Long lists scroll within the window.
+
+Devices lists this computer first. Open its card to rename it. Remote
+Rename sets a local nickname and Forget requires confirmation. An authenticated
+private sync updates the sender's activity and optional device kind, even when
+the plugin viewer is closed. Games can also report authenticated observations
+through `DeviceStore::observe_device`. Paired means no observation yet.
+After 24 seconds without contact the row shows Offline and keeps the last
+known icon. An online indicator does not establish that data has synced.
+
+#### Optional Social prompts
+
+The host passes a per-viewer temporary directory in `BUDDY_PROMPTS_V1`.
+To provide local control artwork, atomically write one uncompressed 640 by 64
+RGBA8 strip per input family. Use straight alpha, row-major order and ten
+64 by 64 cells. Files are `0.rgba` (keyboard), `1.rgba` (PS4), `2.rgba`
+(PS5), `3.rgba` (Xbox) and `4.rgba` (Switch). Cells are south, east,
+west, north, up, down, left, right, left shoulder and right shoulder.
+An optional companion strip named `1.extra.rgba` through `4.extra.rgba`
+holds four 64 by 64 cells in order, left trigger, right trigger, menu and
+right stick click. Publish each strip independently. Earlier hosts ignore these files.
+Keyboard cells 1 through 3 are blank keycaps for the host to label Esc,
+F8 and F9. The host checks for late arrivals and uses its built-in prompts
+if artwork is missing or malformed. Only supply artwork permitted for local use.
+
+#### Friends and theming
+
+Friends require bilateral acceptance. A friend connection grants no private
+device access. Plugins use the SDK roster and register their own game peer
+identity. Keep game-specific consent controls in the plugin and require
+explicit consent to share telemetry or recordings. Leave generic contacts
+and device pairing to the host.
+
+To style the drawer, add any of these optional properties to the plugin
+palette. The avatar radius accepts whole pixels from 0 to 19. Buddy draws
+the controls and focus indicators and expands the footer while Social is open.
+
+```css
+--buddy-social-background: #201F25;
+--buddy-social-header: #262329;
+--buddy-social-edge: #89653E;
+--buddy-social-highlight: #BE904F;
+--buddy-social-tab: #513C2E;
+--buddy-social-focus: #523629;
+--buddy-social-footer: #17161C;
+--buddy-social-avatar-radius: 10px;
+```
 
 ### Global friend history
 
@@ -196,8 +263,20 @@ Start-menu executable-path AppID, macOS uses the Buddy bundle identifier.
 
 ### Compact chat and replies
 
+With a controller, move down from the latest message or use the north face
+button to select one of three suggested replies. The west button quotes the
+selected message. Suggestions use the last message or quote, the direction
+and age of a share, and the active game after six hours of silence. They
+stay fixed while selected. Review the draft before sending. With a keyboard
+or mouse, the same row becomes a text field. Enter submits a focused draft.
+Changing input methods keeps the draft.
+
 The card body uses bounded typed metadata and a fixed-height host layout, not executable plugin markup.
 One Hero cell and up to six inventory/talent cells are supported (per-icon and total PNG limits apply).
 Charts carry recorded values only; names and values are painted inside distinct bounded plots.
 A reply carries only the target chat message ID and new message text. The receiver resolves the excerpt from the same authorized conversation; it never receives quoted private text or a new file grant.
 The review branches use the minor-version RC convention for new capabilities. Native API 1 remains negotiated with older packages; full social-profile/chat support requires updated Buddy peers.
+
+### Hosted macOS controller input
+
+The plugin API services GameController callbacks on the main thread in the hosted request loop. Keep the loop on the main thread and respect the input frame's focus flag when sampling a controller. Buddy delegates focus back to the plugin when Social closes. Standalone AppKit applications already have their own run loop.
