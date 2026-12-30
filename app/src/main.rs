@@ -193,6 +193,45 @@ fn fit_host(ctx: &egui::Context) {
     }
 }
 
+// Keep focus independent from the selected value and skip disabled rows.
+fn focus_rows(
+    ui: &egui::Ui,
+    rows: &[Vec<egui::Response>],
+    initial: Option<egui::Id>,
+    entering: bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let delta = ui.input(|i| {
+        i.key_pressed(egui::Key::ArrowDown) as isize - i.key_pressed(egui::Key::ArrowUp) as isize
+    });
+    if delta != 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    let focus = ui.memory(|m| m.focused());
+    let index = rows
+        .iter()
+        .enumerate()
+        .find_map(|(i, row)| row.iter().position(|b| Some(b.id) == focus).map(|j| (i, j)));
+    let selected = if let Some((i, j)) = index.filter(|_| !entering) {
+        let row = &rows[i.saturating_add_signed(delta).min(rows.len() - 1)];
+        &row[j.min(row.len() - 1)]
+    } else {
+        rows.iter()
+            .flatten()
+            .find(|r| Some(r.id) == initial)
+            .unwrap_or(&rows[0][0])
+    };
+    if !selected.has_focus() {
+        selected.request_focus();
+        ui.ctx().request_repaint();
+    }
+    if !ui.clip_rect().contains_rect(selected.rect) {
+        selected.scroll_to_me(None);
+    }
+}
+
 fn follow_focus(ui: &egui::Ui) {
     if let Some(id) = ui.ctx().memory(|m| m.focused())
         && let Some(r) = ui.ctx().read_response(id)
@@ -729,19 +768,22 @@ fn footer_keeps_both_versions_and_api() {
 
 fn footer_game(ui: &mut egui::Ui, icon: &egui::TextureHandle, name: &str) -> egui::Response {
     use egui::{Color32, TextStyle, vec2};
-    if ui.spacing().interact_size.y < 36. {
-        return ui.add(game_button(icon, name));
-    }
+    let height = if ui.spacing().interact_size.y > 36. {
+        37.
+    } else {
+        30.
+    };
     let label = ui.painter().layout_no_wrap(
         name.into(),
         TextStyle::Body.resolve(ui.style()),
         Color32::PLACEHOLDER,
     );
-    let width = (label.size().x + 33.).min((ui.available_width() * 0.32).max(28.));
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 30.), egui::Sense::click());
+    let width = (label.size().x + 49.).min((ui.available_width() * 0.32).max(28.));
+    let (rect, r) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
     let p = ui.painter().with_clip_rect(rect);
     let color = if r.hovered() || r.has_focus() {
+        social_ui::footer_highlight(ui, rect);
         ui.visuals().hyperlink_color
     } else {
         ui.visuals().weak_text_color()
@@ -750,10 +792,10 @@ fn footer_game(ui: &mut egui::Ui, icon: &egui::TextureHandle, name: &str) -> egu
         .corner_radius(6)
         .paint_at(
             ui,
-            egui::Rect::from_center_size(rect.left_center() + vec2(13.5, 0.), vec2(27., 27.)),
+            egui::Rect::from_center_size(rect.left_center() + vec2(21.5, 0.), vec2(27., 27.)),
         );
     p.galley(
-        rect.left_center() + vec2(33., -label.size().y / 2.),
+        rect.left_center() + vec2(41., -label.size().y / 2.),
         label,
         color,
     );
@@ -1004,6 +1046,8 @@ impl eframe::App for App {
         let popup = egui::Popup::is_any_open(ctx);
         let chat = self.social.chat_modal();
         self.pad.chat = chat;
+        self.pad.row_navigation = self.network.open || self.social.settings_active();
+        self.pad.invite = self.social.invite_active() && !self.network.open;
         self.pad.roster = self.social.roster_active() && !chat && !self.network.open;
         let modal = chat || self.social.offer_active();
         self.pad.poll(
@@ -1012,6 +1056,7 @@ impl eframe::App for App {
             self.manager || popup || self.network.open || modal || self.social.active(),
         );
         self.social.device = self.pad.device.filter(|_| !self.pad.keyboard);
+        self.social.mouse = self.pad.mouse;
         if chat {
             return;
         }
@@ -1061,7 +1106,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.network.show(ctx, &self.root) {
+        if self.network.show(ctx, &self.root, &self.theme) {
             return;
         }
         if !self.initialized {
@@ -1083,6 +1128,11 @@ impl eframe::App for App {
         self.watch(ctx);
         self.social
             .update(ctx, &self.root, self.network.mode(), &self.installed);
+        self.social.glyphs = self
+            .preview
+            .as_mut()
+            .filter(|_| self.social.expanded())
+            .and_then(|view| view.prompts.texture(ctx, self.social.device));
         self.social.chat_context(
             self.preview.as_ref().map(|view| view.name.as_str()),
             self.network.mode(),

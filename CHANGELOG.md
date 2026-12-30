@@ -18,15 +18,21 @@
 
 ### Changed
 
-- Social now expands the footer, matches the active game’s drawer theme and opens profile settings from the avatar or gear. Device cards show available platform and presence information, with local nicknames and confirmed removal for remote devices.
+- Social uses a compact desktop roster and larger handheld targets, matching blue unread badges and device details for the current computer. Invisible has its own local color.
+- Hosted games can supply local keyboard and controller artwork for Social prompts. Mouse input hides the shortcut strip.
+
+- Social now expands the footer, matches the active game’s drawer theme and opens profile settings from the gear. Device cards show available platform and presence information, with local nicknames and confirmed removal for remote devices.
 - Controller chat offers three contextual replies and keeps the selected message in view. Keyboard and mouse users get a full-width message field in the same space. Drafts survive input changes.
 - The footer pairs a Social icon with a body-font game switcher and shows Buddy, active plugin and API versions.
 - Friend conversations show messages and replay or build previews across games, even without the matching plugin. Only opening a full share requires a compatible viewer.
 
-- Private build Buddy 0.4.0-rc6, changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
+- Private build Buddy 0.4.0-rc8, changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
 - Game cards have explicitly bounded rows, an in-header View game action, six inventory slots where recorded and labeled chart plots.
 
 ### Fixed
+
+- Private device sync now refreshes the sender’s status and platform icon even with the viewer closed. Rapid presence changes wait for the previous Social worker to exit.
+- Social retains its height across page changes and keeps pairing codes visible. Controller focus skips disabled rows and Back discards a pending chat draft at confirmation.
 
 - Hosted macOS plugins now receive controller events while focused and resume polling after returning from Social.
 - The plugin manager fits the handheld display and follows keyboard and controller focus. Networking uses consistent action sizes.

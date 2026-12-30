@@ -3,7 +3,7 @@ use egui::{
     Align2, Color32, Context, FontId, Key, Rect, RichText, Sense, Stroke, TextStyle, Ui, vec2,
 };
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq, Hash)]
 enum Page {
     #[default]
     List,
@@ -18,6 +18,7 @@ pub(super) struct Drawer {
     pub(super) open: bool,
     pub(super) returning: bool,
     page: Page,
+    entering: bool,
     rename: Option<String>,
     // Preserve identity when presence reorders the list.
     selected: [Option<String>; 2],
@@ -28,6 +29,7 @@ pub(crate) fn panel(
     ctx: &Context,
     theme: &Theme,
     id: &'static str,
+    compact: bool,
     contents: impl FnOnce(&mut Ui),
 ) -> bool {
     let area =
@@ -70,7 +72,9 @@ pub(crate) fn panel(
             let r = frame
                 .show(ui, |ui| {
                     theme.apply_social(ui);
-                    ui.set_width(width(ctx));
+                    ui.set_width(width(ctx).min(if compact { 360. } else { 405. }));
+                    // Anchored areas remember their previous size. Measure against the viewport.
+                    ui.set_max_height((ctx.content_rect().height() - 88.).max(156.));
                     contents(ui);
                 })
                 .response
@@ -91,7 +95,10 @@ pub(crate) fn width(ctx: &Context) -> f32 {
 }
 
 pub(crate) fn back(ui: &mut Ui) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(44., 42.), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(44., 42.),
+        Sense::click() - Sense::focusable_noninteractive(),
+    );
     let hot = r.hovered() || r.has_focus();
     let fill = if hot {
         ui.visuals().selection.bg_fill
@@ -123,7 +130,11 @@ pub(crate) fn header(
     back_visible: bool,
     profile: impl FnOnce(&mut Ui),
 ) -> bool {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
+    let compact = ui.available_width() <= 360.;
+    let (r, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if compact { 56. } else { 68. }),
+        Sense::hover(),
+    );
     let mut bar = r.expand2(vec2(19., 0.));
     bar.max.x += 1.;
     let gold = ui.visuals().hyperlink_color;
@@ -154,7 +165,11 @@ pub(crate) fn header(
             let icon = ui.allocate_exact_size(vec2(34., 38.), Sense::hover()).0;
             icons::people(ui.painter(), icon.center(), gold, 30.);
             if r.width() >= 360. || !back_visible {
-                ui.heading(RichText::new("Social").size(29.).color(gold));
+                ui.heading(
+                    RichText::new("Social")
+                        .size(if compact { 24. } else { 29. })
+                        .color(gold),
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), profile);
         },
@@ -168,6 +183,7 @@ fn presence(p: &egui::Painter, r: Rect, color: Color32) {
     p.circle_filled(dot, 6., color);
 }
 const ONLINE: Color32 = Color32::from_rgb(99, 215, 180);
+const INVISIBLE: Color32 = Color32::from_rgb(181, 151, 233);
 const OFFLINE: Color32 = Color32::from_rgb(188, 175, 176);
 
 struct Entry {
@@ -189,6 +205,12 @@ fn move_to<'a>(ids: &[&'a str], current: Option<&str>, step: isize) -> &'a str {
 impl Social {
     pub fn active(&self) -> bool {
         self.drawer.open || self.auto_open
+    }
+    pub fn settings_active(&self) -> bool {
+        self.active() && self.drawer.page == Page::Settings
+    }
+    pub fn invite_active(&self) -> bool {
+        self.active() && self.drawer.page == Page::Invite
     }
     pub fn roster_active(&self) -> bool {
         self.active() && self.drawer.page == Page::List
@@ -218,7 +240,7 @@ impl Social {
         };
         let state = if mode == NetworkMode::Disabled {
             "Offline"
-        } else if self.last_invisible {
+        } else if self.invisible() {
             "Invisible"
         } else {
             "Online"
@@ -250,6 +272,7 @@ impl Social {
         self.error.clear();
         self.drawer.rename = None;
         self.drawer.page = page;
+        self.drawer.entering = true;
         self.profile_open = false;
     }
     pub(super) fn drawer_ui(&mut self, ctx: &Context, theme: &Theme, mode: NetworkMode) -> bool {
@@ -284,7 +307,8 @@ impl Social {
         }
         // Roster navigation has its own cursor. Never let a stale native focus
         // activate a second button on the same confirmation.
-        if self.drawer.page == Page::List {
+        let entering = std::mem::take(&mut self.drawer.entering);
+        if self.drawer.page == Page::List || entering {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -292,8 +316,11 @@ impl Social {
             });
         }
         let mut network = false;
-        let dismissed = panel(ctx, theme, "buddy-social-drawer", |ui| {
-            let max_h = (ctx.content_rect().height() - 88.).max(156.);
+        let compact = self.device.is_none() && !crate::gamescope();
+        let dismissed = panel(ctx, theme, "buddy-social-drawer", compact, |ui| {
+            let max_h =
+                (ctx.content_rect().height() - 88. - if self.error.is_empty() { 0. } else { 30. })
+                    .max(156.);
             let list = self.drawer.page == Page::List;
             if header(ui, theme, !list, |ui| self.profile(ui, theme, mode, list)) {
                 self.back_to_list();
@@ -302,8 +329,15 @@ impl Social {
                 network = self.list(ui, theme, mode, max_h);
             } else {
                 ui.add_space(8.);
-                egui::ScrollArea::vertical()
-                    .id_salt("social-action")
+                let mut scroll = egui::ScrollArea::vertical().id_salt((
+                    "social-action",
+                    &self.drawer.page,
+                    self.tab as usize,
+                ));
+                if entering {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                scroll
                     .max_height((max_h - 90.).max(80.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -347,21 +381,23 @@ impl Social {
         if !devices.name.is_empty() {
             self.local_name.clone_from(&devices.name);
         }
+        let compact = ui.available_width() <= 360.;
         let mut change = false;
         let accent = ui.visuals().hyperlink_color;
-        ui.add_space(8.);
+        ui.add_space(if compact { 3. } else { 8. });
         ui.horizontal(|ui| {
             let full = ui.available_width();
             let gap = ((full - 80. - 286.) / 3.).max(2.);
             ui.spacing_mut().item_spacing.x = gap;
             let w = (full - 80. - 3. * gap) / 2.;
-            change |= icons::shoulder(ui, self.device, false);
+            change |= icons::shoulder(ui, self.glyphs, self.device, false);
             for (tab, label, count) in [
                 (Tab::Friends, "Friends", friends.friends.len()),
                 (Tab::Devices, "Devices", devices.peers.len() + 1),
             ] {
                 let active = self.tab == tab;
-                let (r, response) = ui.allocate_exact_size(vec2(w, 46.), Sense::click());
+                let (r, response) = ui
+                    .allocate_exact_size(vec2(w, if compact { 37. } else { 46. }), Sense::click());
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
@@ -389,7 +425,9 @@ impl Social {
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                let size = if w >= 123. {
+                let size = if compact {
+                    19.
+                } else if w >= 123. {
                     24.
                 } else if w >= 95. {
                     19.
@@ -416,9 +454,9 @@ impl Social {
                 );
                 change |= response.clicked() && !active;
             }
-            change |= icons::shoulder(ui, self.device, true);
+            change |= icons::shoulder(ui, self.glyphs, self.device, true);
         });
-        ui.add_space(11.);
+        ui.add_space(if compact { 4. } else { 11. });
         let ctx = ui.ctx().clone();
         let press = |k| ctx.input(|i| i.key_pressed(k));
         if change
@@ -492,7 +530,7 @@ impl Social {
         let accept = press(Key::Enter);
         let mut action = None;
         let mut network = false;
-        let limit = (max_h - 211.).max(50.);
+        let limit = (max_h - if compact { 174. } else { 211. }).max(50.);
         egui::ScrollArea::vertical()
             .id_salt(("contacts", idx))
             .max_height(limit)
@@ -522,9 +560,7 @@ impl Social {
                     }
                     if r.clicked() || (active && accept) {
                         action = Some(item);
-                    } else if item.id != LOCAL
-                        && (r.secondary_clicked() || (active && press(Key::F8)))
-                    {
+                    } else if r.secondary_clicked() || (active && press(Key::F8)) {
                         self.drawer.selected[idx] = Some(item.id.clone());
                         self.enter_page(Page::Contact(item.id.clone()));
                     }
@@ -538,7 +574,10 @@ impl Social {
             "Add device"
         };
         ui.add_space(3.);
-        let (r, add) = ui.allocate_exact_size(vec2(ui.available_width(), 43.), Sense::click());
+        let (r, add) = ui.allocate_exact_size(
+            vec2(ui.available_width(), if compact { 36. } else { 43. }),
+            Sense::click(),
+        );
         add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         let p = ui.painter();
         if selected == ADD || add.hovered() {
@@ -571,15 +610,13 @@ impl Social {
             } else {
                 self.enter_page(Page::Invite);
                 self.add_focus = true;
-                self.publish_if_needed();
+                self.invite_pending = true;
             }
         } else if selected == GEAR && accept {
             self.enter_page(Page::Settings);
         } else if let Some(item) = action {
             self.drawer.selected[idx] = Some(item.id.clone());
-            if item.id == LOCAL {
-                network = true;
-            } else if people && !item.status.ends_with("request") {
+            if people && !item.status.ends_with("request") {
                 self.chat.inline = !ui.input(|i| i.modifiers.shift);
                 self.chat.open(item.id.clone(), item.name.clone());
                 self.drawer.open = false;
@@ -604,7 +641,14 @@ impl Social {
             .unwrap_or_default();
         let friend_req = s.incoming.filter(|r| people && r.id == id);
         let device_req = devices.pending.filter(|r| !people && r.id == id);
-        let name = if people {
+        let local = !people && id == LOCAL;
+        if local && matches!(self.drawer.page, Page::Confirm(_)) {
+            self.back_to_list();
+            return;
+        }
+        let name = if local {
+            Some(&self.local_name)
+        } else if people {
             friend_req
                 .as_ref()
                 .map(|r| &r.name)
@@ -623,7 +667,14 @@ impl Social {
             device_card(
                 ui,
                 name,
-                devices.hints.get(&id).copied().unwrap_or_default(),
+                if local {
+                    DeviceHint {
+                        kind: buddy_widgets::connections::Device::local(),
+                        online: Some(true),
+                    }
+                } else {
+                    devices.hints.get(&id).copied().unwrap_or_default()
+                },
             );
             if let Some(value) = &mut self.drawer.rename {
                 let edit = ui.add_sized(
@@ -640,17 +691,32 @@ impl Social {
                 if cancel {
                     self.drawer.rename = None;
                     self.error.clear();
-                } else if (save || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
-                    && let Some(c) = &self.devices
-                {
-                    self.error = err(c.registry.set_alias(&id, value));
+                } else if save || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    self.error = err(if local {
+                        self.local_store
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("Device unavailable"))
+                            .and_then(|store| store.rename(value))
+                    } else {
+                        self.devices
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("Device unavailable"))
+                            .and_then(|c| c.registry.set_alias(&id, value))
+                    });
+                    if local && self.error.is_empty() {
+                        self.local_name = self.local_store.as_ref().unwrap().name();
+                    }
                     if self.error.is_empty() {
                         self.drawer.rename = None;
                         self.enter_page(Page::List);
                     }
                 }
             } else {
-                let [rename, forget] = actions(ui, ["Rename", "Forget device"]);
+                let [rename, forget] = if local {
+                    [action(ui, "Rename", ui.available_width(), None), false]
+                } else {
+                    actions(ui, ["Rename", "Forget device"])
+                };
                 if rename {
                     self.drawer.rename = Some(name.clone());
                     self.name_focus = true;
@@ -729,26 +795,49 @@ impl Social {
         let active = if mode == NetworkMode::Disabled {
             2
         } else {
-            usize::from(self.last_invisible)
+            usize::from(self.invisible())
         };
+        let mut rows = vec![vec![]];
         ui.label(RichText::new("Presence").heading().color(accent));
         ui.horizontal(|ui| {
             let width = (w - 2. * ui.spacing().item_spacing.x) / 3.;
             for (i, label) in ["Online", "Invisible", "Offline"].iter().enumerate() {
-                let b = ui.add_sized(
-                    [width, 42.],
-                    egui::Button::new(*label)
-                        .selected(active == i)
-                        .corner_radius(6),
+                let (r, b) = ui.allocate_exact_size(vec2(width, 42.), Sense::click());
+                b.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, active == i, *label)
+                });
+                let v = ui.visuals();
+                let focus = b.has_focus() || b.hovered();
+                let bg = if active == i {
+                    v.selection.bg_fill
+                } else {
+                    v.extreme_bg_color
+                };
+                let edge = if focus {
+                    Stroke::new(2_f32, accent)
+                } else {
+                    v.widgets.inactive.bg_stroke
+                };
+                let p = ui.painter();
+                p.rect(r, 6., bg, edge, egui::StrokeKind::Inside);
+                let text = p.layout_no_wrap(
+                    label.to_string(),
+                    FontId::new(
+                        if width < 110. { 15. } else { 18. },
+                        TextStyle::Button.resolve(ui.style()).family,
+                    ),
+                    v.text_color(),
                 );
-                if active == i && ui.ctx().memory(|m| m.focused().is_none()) {
-                    b.request_focus();
-                }
+                let start = r.center() - vec2(text.size().x / 2. + 8., 0.);
+                p.circle_filled(start + vec2(4., 0.), 4.5, [ONLINE, INVISIBLE, OFFLINE][i]);
+                p.galley(start + vec2(16., -text.size().y / 2.), text, v.text_color());
+                rows[0].push(b.clone());
                 if b.clicked() && active != i {
                     if i == 2 {
                         self.offline_change = Some(true);
                     } else {
                         self.requested_invisible = Some(i == 1);
+                        self.visibility_sent = None;
                         if mode == NetworkMode::Disabled {
                             self.offline_change = Some(false);
                         }
@@ -759,19 +848,18 @@ impl Social {
         ui.add_space(8.);
         ui.label(RichText::new("Profile").heading().color(accent));
         let button = |text: &str| egui::Button::new(text.to_owned()).corner_radius(6);
-        if ui
-            .add_sized(
-                [w, 42.],
-                button(if self.steam_sync {
-                    "Sync name with Steam    ·    On"
-                } else {
-                    "Sync name with Steam    ·    Off"
-                }),
-            )
-            .clicked()
-        {
+        let sync = ui.add_sized(
+            [w, 42.],
+            button(if self.steam_sync {
+                "Sync name with Steam    ·    On"
+            } else {
+                "Sync name with Steam    ·    Off"
+            }),
+        );
+        if sync.clicked() {
             self.set_steam_sync(!self.steam_sync);
         }
+        rows.push(vec![sync]);
         if self.profile_open {
             let edit = ui.add_sized(
                 [w, 40.],
@@ -782,28 +870,36 @@ impl Social {
             if std::mem::take(&mut self.name_focus) {
                 edit.request_focus();
             }
+            rows.push(vec![edit.clone()]);
             ui.horizontal(|ui| {
                 let size = [(w - ui.spacing().item_spacing.x) / 2., 42.];
-                if ui.add_sized(size, button("Cancel")).clicked() {
+                let cancel = ui.add_sized(size, button("Cancel"));
+                let save = ui.add_sized(size, button("Save name"));
+                if cancel.clicked() {
                     self.profile_open = false;
                 }
-                if ui.add_sized(size, button("Save name")).clicked()
-                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                if save.clicked() || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 {
                     self.save_profile_name();
                 }
+                rows.push(vec![cancel, save]);
             });
-        } else if ui
-            .add_sized([w, 42.], button("Edit profile name"))
-            .clicked()
-        {
-            self.friend_name = self.cached_name.clone();
-            self.profile_open = true;
-            self.name_focus = true;
+        } else {
+            let edit = ui.add_sized([w, 42.], button("Edit profile name"));
+            if edit.clicked() {
+                self.friend_name = self.cached_name.clone();
+                self.profile_open = true;
+                self.name_focus = true;
+            }
+            rows.push(vec![edit]);
         }
         ui.add_space(7.);
         ui.separator();
-        ui.add_sized([w, 42.], button("Networking")).clicked()
+        let network = ui.add_sized([w, 42.], button("Networking"));
+        let clicked = network.clicked();
+        rows.push(vec![network]);
+        crate::focus_rows(ui, &rows, Some(rows[0][active].id), false);
+        clicked
     }
 }
 
@@ -847,12 +943,17 @@ impl Profile {
             .max(status.size().x)
             .min((ui.available_width() - 104.).clamp(0., 140.));
         let w = if portrait { 104. + text_w } else { 44. };
-        let (r, b) = ui.allocate_exact_size(vec2(w, 46.), Sense::click());
+        let (r, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
+        let settings = Rect::from_center_size(r.right_center() - vec2(22., 0.), vec2(44., 42.));
+        let b = ui.interact(
+            settings,
+            ui.id().with("social-gear"),
+            Sense::click() - Sense::focusable_noninteractive(),
+        );
         b.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Social settings")
         });
         let p = ui.painter();
-        let settings = Rect::from_center_size(r.right_center() - vec2(22., 0.), vec2(44., 42.));
         let hot = selected || b.hovered() || b.has_focus();
         p.rect(
             settings,
@@ -893,7 +994,15 @@ impl Profile {
                 Stroke::new(1_f32, Color32::from_white_alpha(36)),
                 egui::StrokeKind::Inside,
             );
-            presence(p, picture, if state == "Online" { ONLINE } else { OFFLINE });
+            presence(
+                p,
+                picture,
+                match state {
+                    "Online" => ONLINE,
+                    "Invisible" => INVISIBLE,
+                    _ => OFFLINE,
+                },
+            );
             let clip = Rect::from_min_size(r.min + vec2(45., 0.), vec2(text_w, 46.));
             let p = p.with_clip_rect(clip);
             p.galley(clip.left_top() + vec2(0., 1.), name, gold);
@@ -1045,7 +1154,7 @@ pub(crate) fn action(ui: &mut Ui, label: &str, w: f32, selected: Option<bool>) -
         .galley(r.center() - text.size() / 2., text, col);
     b.clicked()
 }
-fn outline(ui: &Ui, r: Rect) {
+pub(super) fn outline(ui: &Ui, r: Rect) {
     let gold = ui.visuals().hyperlink_color;
     ui.painter()
         .rect_stroke(r, 7., Stroke::new(2_f32, gold), egui::StrokeKind::Inside);
@@ -1063,7 +1172,11 @@ fn outline(ui: &Ui, r: Rect) {
 }
 fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) -> egui::Response {
     use buddy_widgets::connections::Device;
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 83.), Sense::click());
+    let compact = ui.available_width() <= 360.;
+    let (r, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if compact { 62. } else { 83. }),
+        Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -1079,8 +1192,8 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
     if active {
         outline(ui, r);
     }
-    let center = r.left_center() + vec2(44., 0.);
-    let rect = Rect::from_center_size(center, vec2(54., 54.));
+    let center = r.left_center() + vec2(if compact { 34. } else { 44. }, 0.);
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(if compact { 42. } else { 54. }));
     if people {
         p.rect_filled(rect, 10., ui.visuals().extreme_bg_color);
         p.text(
@@ -1105,14 +1218,17 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
     };
     presence(p, rect, color);
     let right = r.right() - if item.count > 0 { 51. } else { 12. };
-    let area = Rect::from_min_max(r.min + vec2(87., 0.), egui::pos2(right, r.bottom()));
+    let area = Rect::from_min_max(
+        r.min + vec2(if compact { 67. } else { 87. }, 0.),
+        egui::pos2(right, r.bottom()),
+    );
     let name = TextStyle::Heading.resolve(ui.style());
     let painter = p.with_clip_rect(area);
     painter.text(
-        area.left_top() + vec2(0., 10.),
+        area.left_top() + vec2(0., if compact { 5. } else { 10. }),
         Align2::LEFT_TOP,
         &item.name,
-        FontId::new(24., name.family),
+        FontId::new(if compact { 20. } else { 24. }, name.family),
         if active {
             gold
         } else {
@@ -1120,22 +1236,14 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
         },
     );
     painter.text(
-        area.left_bottom() - vec2(0., 11.),
+        area.left_bottom() - vec2(0., if compact { 6. } else { 11. }),
         Align2::LEFT_BOTTOM,
         item.status,
-        FontId::proportional(17.),
+        FontId::proportional(if compact { 15. } else { 17. }),
         color,
     );
     if item.count > 0 {
-        let at = r.right_center() - vec2(26., 0.);
-        p.circle_filled(at, 13., gold);
-        p.text(
-            at,
-            Align2::CENTER_CENTER,
-            item.count.min(99),
-            FontId::proportional(16.),
-            ui.visuals().extreme_bg_color,
-        );
+        paint_badge(ui, r.right_center() - vec2(26., 0.), item.count);
     }
     response
 }
@@ -1171,10 +1279,97 @@ fn roster_tracks_contacts_across_tabs_and_rejects_self_removal() {
         )
     };
     assert_eq!(step(Key::PageDown), (true, true, Some(LOCAL.into())));
-    assert_eq!(step(Key::F8), (true, true, Some(LOCAL.into())));
-    assert_eq!(step(Key::Enter), (true, true, Some(LOCAL.into())));
+    for key in [Key::F8, Key::Enter] {
+        assert_eq!(step(key), (true, false, Some(LOCAL.into())));
+        assert_eq!(step(Key::Escape), (true, true, Some(LOCAL.into())));
+    }
     assert_eq!(step(Key::ArrowDown), (true, true, Some(ADD.into())));
     assert!(!step(Key::ArrowLeft).0);
     assert_eq!(step(Key::ArrowRight), (true, true, Some(ADD.into())));
     assert!(!step(Key::Escape).1);
+}
+
+#[test]
+fn action_pages_remeasure_after_short_lists_and_keep_device_code_focus() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (tx, _) = mpsc::channel(1);
+    let mut social = Social {
+        tab: Tab::Devices,
+        devices: Some(DeviceController {
+            registry: DeviceStore::at(tmp.path().to_owned()),
+            plugin: "fixture".into(),
+            tx,
+            state: Arc::new(Mutex::new(Devices::default())),
+        }),
+        ..Default::default()
+    };
+    social.toggle();
+    let frame = |s: &mut Social, key: Option<Key>| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 520.))),
+            ..Default::default()
+        };
+        if let Some(key) = key {
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+        }
+        ctx.run(raw, |ctx| {
+            s.drawer_ui(ctx, &Theme::default(), NetworkMode::Embedded);
+        })
+    };
+    for _ in 0..4 {
+        social.enter_page(Page::Invite);
+        social.add_focus = true;
+        for _ in 0..3 {
+            frame(&mut social, None);
+        }
+        let focused = ctx.memory(|m| m.focused()).unwrap();
+        frame(&mut social, Some(Key::ArrowUp));
+        let state = &social.devices.as_ref().unwrap().state;
+        state.lock().unwrap().invite = Some(Published {
+            code: "ABCD-EFGH".into(),
+            expires: u64::MAX,
+        });
+        frame(&mut social, None);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focused));
+        assert_eq!(social.device_code.len(), 1);
+        social.enter_page(Page::Settings);
+        for _ in 0..4 {
+            frame(&mut social, None);
+        }
+        let out = frame(&mut social, None);
+        for label in ["Presence", "Networking"] {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains_rect(egui::Rect::from_min_size(t.pos,t.galley.size())))), "Clipped {label}");
+        }
+    }
+}
+
+#[test]
+fn local_device_can_only_be_renamed() {
+    let ctx = Context::default();
+    let mut social = Social {
+        tab: Tab::Devices,
+        ..Default::default()
+    };
+    let out = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| social.details(ui, LOCAL.into()));
+    });
+    let text = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(text.contains(&"Rename"));
+    assert!(!text.contains(&"Forget device"));
 }

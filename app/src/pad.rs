@@ -39,6 +39,7 @@ pub struct Pad {
     pub back: bool,
     pub held: bool,
     pub keyboard: bool,
+    pub mouse: bool,
     pointer: Option<egui::Pos2>,
     pub switch: bool,
     chord: bool,
@@ -47,6 +48,8 @@ pub struct Pad {
     pub social: bool,
     pub chat: bool,
     pub roster: bool,
+    pub invite: bool,
+    pub row_navigation: bool,
     pub device: Option<Device>,
     pub family: Option<&'static str>,
 }
@@ -68,14 +71,21 @@ impl Pad {
                 egui::Event::PointerMoved(pos) => {
                     if self.pointer.is_some_and(|p| p.distance(*pos) > 2.) {
                         self.keyboard = true;
+                        self.mouse = true;
                     }
                     self.pointer = Some(*pos);
                 }
                 egui::Event::Key { pressed: true, .. }
-                | egui::Event::PointerButton { pressed: true, .. }
                 | egui::Event::Paste(_)
-                | egui::Event::Text(_)
-                | egui::Event::MouseWheel { .. } => self.keyboard = true,
+                | egui::Event::Text(_) => {
+                    self.keyboard = true;
+                    self.mouse = false;
+                }
+                egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::MouseWheel { .. } => {
+                    self.keyboard = true;
+                    self.mouse = true;
+                }
                 _ => {}
             }
         }
@@ -120,6 +130,7 @@ impl Pad {
                 || sample.triggers.iter().any(|v| *v > 16000));
         if self.social || self.held || sample.right_y.unsigned_abs() > 11000 {
             self.keyboard = false;
+            self.mouse = false;
         }
         if !owned {
             // Capture a baseline on release, before the drawer takes focus.
@@ -131,7 +142,12 @@ impl Pad {
         let code = ctx
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("buddy-code-input")))
             .unwrap_or_default();
-        if !self.roster && !self.chat && !code && !ctx.wants_keyboard_input() {
+        if !self.row_navigation
+            && !self.roster
+            && !self.chat
+            && !code
+            && !ctx.wants_keyboard_input()
+        {
             for event in &mut raw.events[start..] {
                 if let egui::Event::Key { key, modifiers, .. } = event
                     && matches!(
@@ -177,7 +193,7 @@ impl Pad {
             (13, Key::ArrowLeft),
             (14, Key::ArrowRight),
         ] {
-            if (i == 2 || i == 3) && !self.chat && !self.roster {
+            if (i == 2 || i == 3) && !self.chat && !self.roster && !(i == 2 && self.invite) {
                 continue;
             }
             if !keys[i]

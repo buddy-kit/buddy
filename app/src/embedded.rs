@@ -79,6 +79,7 @@ pub struct Preview {
     rx: mpsc::Receiver<Result<buddy_plugin_api::NotificationFrame, String>>,
     pending: bool,
     events: Vec<Event>,
+    pub prompts: crate::social_ui::icons::Prompts,
     textures: BTreeMap<TextureId, TextureHandle>,
     frame: Option<Frame>,
     error: Option<String>,
@@ -112,6 +113,7 @@ impl Preview {
                 .env("BUDDY_NETWORK_HOST", "1")
                 .env("BUDDY_PERSONAL_GROUP", "1");
         }
+        let prompts = crate::social_ui::icons::Prompts::new(&mut command);
         command.env("BUDDY_DATA_DIR", root);
         if crate::chat_ui::capability(plugin).is_some() {
             command.env(
@@ -229,6 +231,7 @@ impl Preview {
             rx,
             pending: false,
             events: vec![],
+            prompts,
             textures: BTreeMap::new(),
             frame: None,
             error: None,

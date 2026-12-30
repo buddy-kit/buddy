@@ -121,12 +121,36 @@ and macOS uses Game Controller.
 Buddy owns Social in the footer of both the manager and hosted games. Press
 R3 or F7 to open it. Use the shoulders or Page Up and Page Down to switch
 between Friends and Devices. The drawer remembers the selected row on each
-tab. Open your profile or its gear to change presence, name or networking.
+tab. Use the gear for presence, name and networking. The avatar displays
+your profile. Invisible uses its own local color while friends see you offline.
+Back leaves the current page or discards a pending send confirmation. Choose
+Edit to resume that draft. Mouse input hides the shortcut strip.
 
-Devices lists this computer first. Opening it goes to Networking and Back
-returns to Devices. Remote device cards can show a type and status reported
-by a plugin. Rename sets a local nickname. Forget requires confirmation.
-Neither an online indicator nor a device name implies that data has synced.
+Both footers reserve 36 points when closed and 52 while Social is open.
+Desktop lists use closer spacing with a keyboard or mouse. Controllers and
+Gamescope keep the larger targets. Long lists scroll within the window.
+
+Devices lists this computer first. Open its card to rename it. Remote
+Rename sets a local nickname and Forget requires confirmation. An authenticated
+private sync updates the sender's activity and optional device kind, even when
+the plugin viewer is closed. Games can also report authenticated observations
+through `DeviceStore::observe_device`. Paired means no observation yet.
+After 24 seconds without contact the row shows Offline and keeps the last
+known icon. An online indicator does not establish that data has synced.
+
+#### Optional Social prompts
+
+The host passes a per-viewer temporary directory in `BUDDY_PROMPTS_V1`.
+To provide local control artwork, atomically write one uncompressed 640 by 64
+RGBA8 strip per input family. Use straight alpha, row-major order and ten
+64 by 64 cells. Files are `0.rgba` (keyboard), `1.rgba` (PS4), `2.rgba`
+(PS5), `3.rgba` (Xbox) and `4.rgba` (Switch). Cells are south, east,
+west, north, up, down, left, right, left shoulder and right shoulder.
+Keyboard cells 1 through 3 are blank keycaps for the host to label Esc,
+F8 and F9. The host checks for late arrivals and uses its built-in prompts
+if artwork is missing or malformed. Only supply artwork permitted for local use.
+
+#### Friends and theming
 
 Friends require bilateral acceptance. A friend connection grants no private
 device access. Plugins use the SDK roster and register their own game peer

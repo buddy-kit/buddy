@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, TextStyle};
 use std::{io::Read, path::Path};
 
-fn asset(path: &Path, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn asset(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > limit {
         return None;
@@ -201,42 +201,36 @@ impl Theme {
     }
 
     pub fn footer_height(&self, expanded: bool) -> f32 {
-        if expanded {
-            52.
-        } else if self.footer.is_some_and(|f| f.size > 14.) {
-            36.
-        } else {
-            22.
-        }
+        if expanded { 52. } else { 36. }
     }
     pub fn status_frame(&self, style: &egui::Style, embedded: bool, expanded: bool) -> egui::Frame {
         let mut frame = self.footer_frame(style, embedded);
-        if self.footer_height(expanded) > 22. {
-            frame.inner_margin = egui::Margin {
-                left: 15,
-                right: 22,
-                top: 0,
-                bottom: 0,
-            };
-            if expanded {
-                frame.fill = self.social.footer.unwrap_or(frame.fill);
-            }
+        frame.inner_margin = egui::Margin {
+            left: 15,
+            right: 22,
+            top: 0,
+            bottom: 0,
+        };
+        if expanded {
+            frame.fill = self.social.footer.unwrap_or(frame.fill);
         }
         frame
     }
     pub fn status_style(&self, ui: &mut egui::Ui, embedded: bool, expanded: bool) {
         self.apply_footer(ui, embedded);
         let height = self.footer_height(expanded);
-        if height > 22. {
-            let style = ui.style_mut();
-            let size = if expanded { 18. } else { 16. };
-            for key in [TextStyle::Button, TextStyle::Body] {
-                style.text_styles.insert(key, FontId::proportional(size));
-            }
-            style.spacing.interact_size.y = height;
-            style.spacing.item_spacing.x = 14.;
-            style.spacing.button_padding = egui::vec2(0., 0.);
+        let style = ui.style_mut();
+        let size = if expanded {
+            18.
+        } else {
+            self.footer.map_or(16., |f| f.size)
+        };
+        for key in [TextStyle::Button, TextStyle::Body] {
+            style.text_styles.insert(key, FontId::proportional(size));
         }
+        style.spacing.interact_size.y = height;
+        style.spacing.item_spacing.x = 14.;
+        style.spacing.button_padding = egui::vec2(0., 0.);
     }
     /// Shared social geometry is fixed; a plugin may only supply its established colors and fonts.
     pub fn social_frame(&self, style: &egui::Style) -> egui::Frame {
@@ -261,6 +255,12 @@ impl Theme {
     pub fn apply_social(&self, ui: &mut egui::Ui) {
         self.apply(ui);
         let style = ui.style_mut();
+        if self.palette.is_none() && style.visuals.dark_mode {
+            style.visuals.override_text_color = Some(Color32::from_rgb(227, 230, 235));
+            style.visuals.weak_text_color = Some(Color32::from_rgb(177, 181, 190));
+            style.visuals.selection.bg_fill = Color32::from_rgb(26, 54, 75);
+            style.visuals.hyperlink_color = Color32::from_rgb(131, 200, 255);
+        }
         if let Some(focus) = self.social.focus {
             style.visuals.selection.bg_fill = focus;
         }

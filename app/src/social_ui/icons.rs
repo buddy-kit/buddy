@@ -3,6 +3,73 @@ use super::Social;
 use crate::pad::Device;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Ui, vec2};
 
+/// A preview owns its temporary artwork, including late arrivals from paired devices.
+pub(crate) struct Prompts {
+    dir: Option<tempfile::TempDir>,
+    rows: [Option<egui::TextureHandle>; 5],
+    retry: [std::time::Instant; 5],
+}
+
+impl Prompts {
+    pub fn new(command: &mut std::process::Command) -> Self {
+        let dir = tempfile::tempdir().ok();
+        if let Some(dir) = &dir {
+            command.env("BUDDY_PROMPTS_V1", dir.path());
+        }
+        Self {
+            dir,
+            rows: Default::default(),
+            retry: [std::time::Instant::now(); 5],
+        }
+    }
+
+    pub fn texture(
+        &mut self,
+        ctx: &egui::Context,
+        device: Option<Device>,
+    ) -> Option<egui::TextureId> {
+        let i = match device {
+            None => 0,
+            Some(Device::PlayStation) => 1,
+            Some(Device::DualSense) => 2,
+            Some(Device::Xbox) => 3,
+            Some(Device::Switch) => 4,
+        };
+        if let Some(t) = &self.rows[i] {
+            return Some(t.id());
+        }
+        let now = std::time::Instant::now();
+        if now < self.retry[i] {
+            return None;
+        }
+        self.retry[i] = now + std::time::Duration::from_secs(2);
+        let path = self.dir.as_ref()?.path().join(format!("{i}.rgba"));
+        let data = crate::theme::asset(&path, 640 * 64 * 4)?;
+        if data.len() != 640 * 64 * 4 {
+            return None;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([640, 64], &data);
+        let texture = ctx.load_texture(
+            format!("social-controls-{i}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = texture.id();
+        self.rows[i] = Some(texture);
+        Some(id)
+    }
+}
+
+fn glyph(p: &Painter, t: egui::TextureId, center: Pos2, index: usize, size: f32) {
+    let uv = Rect::from_min_size(egui::pos2(index as f32 * 0.1, 0.), vec2(0.1, 1.)).shrink(0.0007);
+    p.image(
+        t,
+        Rect::from_center_size(center, vec2(size, size)),
+        uv,
+        Color32::WHITE,
+    );
+}
+
 pub(super) fn people(p: &Painter, c: Pos2, color: Color32, size: f32) {
     let k = size / 24.;
     let pt = |x: f32, y: f32| c + vec2(x - 12., y - 12.) * k;
@@ -68,7 +135,12 @@ const RIM: Color32 = Color32::from_rgb(185, 151, 87);
 const INK: Color32 = Color32::from_rgb(24, 22, 20);
 const PAPER: Color32 = Color32::from_rgb(255, 238, 211);
 
-pub(super) fn shoulder(ui: &mut Ui, pad: Option<Device>, right: bool) -> bool {
+pub(super) fn shoulder(
+    ui: &mut Ui,
+    texture: Option<egui::TextureId>,
+    pad: Option<Device>,
+    right: bool,
+) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(40., 40.), egui::Sense::click());
     let label = match pad {
         Some(Device::Xbox) => ["LB", "RB"],
@@ -76,6 +148,11 @@ pub(super) fn shoulder(ui: &mut Ui, pad: Option<Device>, right: bool) -> bool {
         Some(_) => ["L1", "R1"],
         None => ["PgUp", "PgDn"],
     }[right as usize];
+    if let Some(t) = texture {
+        glyph(ui.painter(), t, r.center(), 8 + right as usize, 40.);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        return response.clicked();
+    }
     let mut rounding = egui::CornerRadius::same(2);
     if pad.is_some() {
         if right {
@@ -125,9 +202,49 @@ enum Action {
     Options,
     Quick,
     Browse,
+    Next,
+    Delete,
 }
 impl Action {
-    fn paint(self, ui: &Ui, center: Pos2, pad: Option<Device>) {
+    fn paint(self, ui: &Ui, center: Pos2, pad: Option<Device>, texture: Option<egui::TextureId>) {
+        if let Some(t) = texture {
+            let p = ui.painter();
+            if matches!(self, Self::Browse) {
+                for i in 0..2 {
+                    glyph(p, t, center + vec2(i as f32 * 28. - 14., 0.), 4 + i, 30.);
+                }
+            } else {
+                let col = match self {
+                    Self::Next => 7,
+                    Self::Delete => 6,
+                    _ => self as usize,
+                };
+                glyph(p, t, center, col, 35.);
+                if pad.is_none() && (1..=3).contains(&col) {
+                    let text = ["", "Esc", "F8", "F9"][col];
+                    p.text(
+                        center,
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::proportional(12.),
+                        PAPER,
+                    );
+                }
+            }
+            return;
+        }
+        if matches!(self, Self::Next | Self::Delete) {
+            let d = if matches!(self, Self::Next) { 1. } else { -1. };
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + vec2(-5. * d, -7.),
+                    center + vec2(4. * d, 0.),
+                    center + vec2(-5. * d, 7.),
+                ],
+                Stroke::new(2_f32, PAPER),
+            ));
+            return;
+        }
         let p = ui.painter();
         let Some(pad) = pad else {
             p.rect(
@@ -142,6 +259,7 @@ impl Action {
                 Self::Back => "Esc",
                 Self::Options => "F8",
                 Self::Quick => "F9",
+                Self::Next | Self::Delete => unreachable!(),
                 Self::Browse => {
                     let stroke = Stroke::new(1.6_f32, PAPER);
                     for sign in [-1., 1.] {
@@ -219,7 +337,7 @@ impl Action {
                         stroke,
                     ));
                 }
-                Self::Browse => unreachable!(),
+                Self::Browse | Self::Next | Self::Delete => unreachable!(),
             }
         } else {
             let letters = if matches!(pad, Device::Switch) {
@@ -241,7 +359,19 @@ impl Action {
 impl Social {
     pub fn guide(&self, ui: &mut Ui) {
         use Action::*;
-        let hints: &[(Action, &str)] = if self.chat_modal() && self.device.is_none() {
+        if self.mouse {
+            return;
+        }
+        let hints: &[(Action, &str)] = if self.invite_active() && self.device.is_some() {
+            &[
+                (Browse, "Letter"),
+                (Next, "Next"),
+                (Delete, "Delete"),
+                (Options, "Copy"),
+                (Open, "Pair"),
+                (Back, "Back"),
+            ]
+        } else if self.chat_modal() && self.device.is_none() {
             &[(Open, "Send"), (Back, "Back")]
         } else if self.chat_modal() {
             &[
@@ -260,7 +390,7 @@ impl Social {
         } else {
             &[(Open, "Select"), (Back, "Back")]
         };
-        let key = if self.device.is_some() { 29. } else { 46. };
+
         let space = ui.available_width();
         let p = ui.painter();
         let mut x = ui.max_rect().right();
@@ -272,11 +402,18 @@ impl Social {
                 FontId::proportional(size),
                 ui.visuals().text_color(),
             );
+            let key = if matches!(action, Browse) && self.glyphs.is_some() {
+                58.
+            } else if self.device.is_some() || self.glyphs.is_some() {
+                35.
+            } else {
+                46.
+            };
             let left = x - text.size().x - 7. - key;
             if left < ui.max_rect().left() {
                 break;
             }
-            action.paint(ui, egui::pos2(left + key / 2., y), self.device);
+            action.paint(ui, egui::pos2(left + key / 2., y), self.device, self.glyphs);
             p.galley(
                 egui::pos2(x - text.size().x, y - text.size().y / 2.),
                 text,
@@ -284,5 +421,30 @@ impl Social {
             );
             x = left - if space < 510. { 10. } else { 24. };
         }
+    }
+}
+
+#[test]
+fn prompt_families_require_a_complete_strip() {
+    let ctx = egui::Context::default();
+    let mut prompts = Prompts::new(&mut std::process::Command::new("fixture"));
+    let dir = prompts.dir.as_ref().unwrap().path().to_owned();
+    for (i, pad) in [
+        None,
+        Some(Device::PlayStation),
+        Some(Device::DualSense),
+        Some(Device::Xbox),
+        Some(Device::Switch),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.join(format!("{i}.rgba"));
+        std::fs::write(&path, [0; 4]).unwrap();
+        assert!(prompts.texture(&ctx, pad).is_none());
+        std::fs::write(&path, vec![255; 640 * 64 * 4]).unwrap();
+        prompts.retry[i] = std::time::Instant::now();
+        let texture = prompts.texture(&ctx, pad).unwrap();
+        assert_eq!(prompts.rows[i].as_ref().unwrap().id(), texture);
     }
 }

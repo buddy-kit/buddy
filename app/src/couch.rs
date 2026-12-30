@@ -141,6 +141,13 @@ impl ChatUi {
             self.mode(Mode::Type);
         }
     }
+    fn discard_draft(&mut self) {
+        self.text.clear();
+        self.reply_target = None;
+        self.reply_focus = false;
+        self.status.clear();
+        self.mode(Mode::History);
+    }
     fn send_draft(&mut self, c: &Controller, peer: &str) {
         let text = self.text.trim().to_owned();
         if text.is_empty() {
@@ -231,7 +238,7 @@ impl ChatUi {
                 Mode::History if self.panel.chip.is_some() => self.panel.chip = None,
                 Mode::History if self.reply_target.is_some() => self.reply_target = None,
                 Mode::History => close = true,
-                Mode::Confirm => self.mode(Mode::Type),
+                Mode::Confirm => self.discard_draft(),
                 _ => self.mode(Mode::History),
             }
         } else if let Some(at) = self.panel.chip {
@@ -288,126 +295,138 @@ impl ChatUi {
                 }
             }
         }
-        let dismissed = crate::social_ui::drawer::panel(ctx, theme, "buddy-conversation", |ui| {
-            ui.set_height((ctx.content_rect().height() - 88.).clamp(280., 470.));
-            close |= crate::social_ui::drawer::header(ui, theme, true, |ui| {
-                self.profile_settings |= self.profile.paint(ui, theme, false);
-            });
-            self.contents(ui, c, peer, name, theme, installed);
-            ui.separator();
-            if let Some(to) = self.reply_target.as_ref() {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("Reply · {}", cards::quote(&self.history, to)))
-                            .weak(),
-                    )
-                    .truncate(),
-                );
-            }
-            let tapped = |ui: &mut egui::Ui, i: usize, label: &str, w: f32, cursor: usize| {
-                ui.add_sized([w, 32.], egui::Button::new(label).selected(cursor == i))
-                    .clicked()
-            };
-            // Only keys that were pressed in this mode may confirm a choice.
-            let enter = accept && !self.panel.just_opened;
-            match self.panel.mode {
-                Mode::History if !self.gamepad => self.composer(ui, c, peer),
-                Mode::History => {
-                    if self.text.is_empty() {
-                        if self.panel.chip.is_none() {
-                            self.panel.choices = self.suggestions();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.;
-                            let w = (ui.available_width() - 20.) / 3.;
-                            for i in 0..3 {
-                                if crate::social_ui::drawer::action(
-                                    ui,
-                                    &self.panel.choices[i],
-                                    w,
-                                    Some(self.panel.chip == Some(i)),
-                                ) {
-                                    self.text = self.panel.choices[i].clone();
-                                    self.mode(Mode::Confirm);
-                                }
-                            }
-                        });
-                    } else {
-                        ui.add(egui::Label::new(format!("Draft · {}", self.text)).truncate());
-                    }
-                }
-                Mode::Type => {
+        let dismissed = crate::social_ui::drawer::panel(
+            ctx,
+            theme,
+            "buddy-conversation",
+            !self.gamepad && !crate::gamescope(),
+            |ui| {
+                ui.set_height((ctx.content_rect().height() - 88.).clamp(280., 470.));
+                close |= crate::social_ui::drawer::header(ui, theme, true, |ui| {
+                    self.profile_settings |= self.profile.paint(ui, theme, false);
+                });
+                self.contents(ui, c, peer, name, theme, installed);
+                ui.separator();
+                if let Some(to) = self.reply_target.as_ref() {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.text)
-                            .hint_text("Message")
-                            .char_limit(1000)
-                            .desired_width(f32::INFINITY),
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Reply · {}",
+                                cards::quote(&self.history, to)
+                            ))
+                            .weak(),
+                        )
+                        .truncate(),
                     );
-                    self.panel.cursor = navigate(self.panel.cursor, 8, KEYS.len() + 1, dx, dy);
-                    let width = (ui.available_width() - 7. * ui.spacing().item_spacing.x) / 8.;
-                    for row in 0..4 {
-                        ui.horizontal(|ui| {
-                            for i in row * 8..row * 8 + 8 {
-                                let ch = KEYS[i];
-                                let label = match ch {
-                                    ' ' => "_".into(),
-                                    '⌫' => "<".into(),
-                                    _ => ch.to_string(),
-                                };
-                                if tapped(ui, i, &label, width, self.panel.cursor)
-                                    || enter && i == self.panel.cursor
-                                {
-                                    if ch == '⌫' {
-                                        self.text.pop();
-                                    } else if self.text.chars().count() < 1000 {
-                                        self.text.push(ch);
+                }
+                let tapped = |ui: &mut egui::Ui, i: usize, label: &str, w: f32, cursor: usize| {
+                    ui.add_sized([w, 32.], egui::Button::new(label).selected(cursor == i))
+                        .clicked()
+                };
+                // Only keys that were pressed in this mode may confirm a choice.
+                let enter = accept && !self.panel.just_opened;
+                match self.panel.mode {
+                    Mode::History if !self.gamepad => self.composer(ui, c, peer),
+                    Mode::History => {
+                        if self.text.is_empty() {
+                            if self.panel.chip.is_none() {
+                                self.panel.choices = self.suggestions();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.;
+                                let w = (ui.available_width() - 20.) / 3.;
+                                for i in 0..3 {
+                                    if crate::social_ui::drawer::action(
+                                        ui,
+                                        &self.panel.choices[i],
+                                        w,
+                                        Some(self.panel.chip == Some(i)),
+                                    ) {
+                                        self.text = self.panel.choices[i].clone();
+                                        self.mode(Mode::Confirm);
                                     }
                                 }
+                            });
+                        } else {
+                            ui.add(egui::Label::new(format!("Draft · {}", self.text)).truncate());
+                        }
+                    }
+                    Mode::Type => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.text)
+                                .hint_text("Message")
+                                .char_limit(1000)
+                                .desired_width(f32::INFINITY),
+                        );
+                        self.panel.cursor = navigate(self.panel.cursor, 8, KEYS.len() + 1, dx, dy);
+                        let width = (ui.available_width() - 7. * ui.spacing().item_spacing.x) / 8.;
+                        for row in 0..4 {
+                            ui.horizontal(|ui| {
+                                for i in row * 8..row * 8 + 8 {
+                                    let ch = KEYS[i];
+                                    let label = match ch {
+                                        ' ' => "_".into(),
+                                        '⌫' => "<".into(),
+                                        _ => ch.to_string(),
+                                    };
+                                    if tapped(ui, i, &label, width, self.panel.cursor)
+                                        || enter && i == self.panel.cursor
+                                    {
+                                        if ch == '⌫' {
+                                            self.text.pop();
+                                        } else if self.text.chars().count() < 1000 {
+                                            self.text.push(ch);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        if (tapped(
+                            ui,
+                            32,
+                            "Review message",
+                            ui.available_width(),
+                            self.panel.cursor,
+                        ) || enter && self.panel.cursor == 32
+                            || press(Key::F9))
+                            && !self.text.trim().is_empty()
+                        {
+                            self.mode(Mode::Confirm);
+                        }
+                    }
+                    Mode::Confirm => {
+                        ui.vertical_centered(|ui| ui.add(egui::Label::new(&self.text).truncate()));
+                        self.panel.cursor = navigate(self.panel.cursor, 1, 3, dx, dy);
+                        ui.horizontal(|ui| {
+                            let width = ui.available_width();
+                            for (i, label) in ["Send", "Edit", "Discard"].iter().enumerate() {
+                                if tapped(
+                                    ui,
+                                    i,
+                                    label,
+                                    (width - 2. * ui.spacing().item_spacing.x) / 3.,
+                                    self.panel.cursor,
+                                ) || enter && i == self.panel.cursor
+                                {
+                                    if i == 0 {
+                                        self.send_draft(c, peer);
+                                    } else if i == 1 {
+                                        self.mode(Mode::Type);
+                                    } else {
+                                        self.discard_draft();
+                                    }
+                                    break;
+                                }
                             }
                         });
                     }
-                    if (tapped(
-                        ui,
-                        32,
-                        "Review message",
-                        ui.available_width(),
-                        self.panel.cursor,
-                    ) || enter && self.panel.cursor == 32
-                        || press(Key::F9))
-                        && !self.text.trim().is_empty()
-                    {
-                        self.mode(Mode::Confirm);
-                    }
                 }
-                Mode::Confirm => {
-                    ui.add(egui::Label::new(&self.text).truncate());
-                    self.panel.cursor = navigate(self.panel.cursor, 1, 3, dx, dy);
-                    ui.horizontal(|ui| {
-                        let width = ui.available_width();
-                        for (i, label) in ["Send", "Edit", "Discard"].iter().enumerate() {
-                            if tapped(ui, i, label, (width - 20.) / 3., self.panel.cursor)
-                                || enter && i == self.panel.cursor
-                            {
-                                if i == 0 {
-                                    self.send_draft(c, peer);
-                                } else if i == 1 {
-                                    self.mode(Mode::Type);
-                                } else {
-                                    self.text.clear();
-                                    self.reply_target = None;
-                                    self.mode(Mode::History);
-                                }
-                                break;
-                            }
-                        }
-                    });
+                self.panel.just_opened = false;
+                if !self.status.is_empty() {
+                    ui.vertical_centered(|ui| ui.add(egui::Label::new(&self.status).truncate()));
                 }
-            }
-            self.panel.just_opened = false;
-            if !self.status.is_empty() {
-                ui.add(egui::Label::new(&self.status).truncate());
-            }
-        });
+            },
+        );
         if close || dismissed {
             self.profile_settings = false;
             self.peer = None;
@@ -477,7 +496,9 @@ fn selecting_a_phrase_only_prepares_a_draft() -> anyhow::Result<()> {
         step(Key::Enter),
         (true, "Free later?".into(), String::new())
     );
-    assert!(!step(Key::Escape).0);
+    assert_eq!(step(Key::Escape), (false, String::new(), String::new()));
+    assert!(chat.panel.mode == Mode::History);
+    assert!(chat.modal());
     Ok(())
 }
 
