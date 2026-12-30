@@ -586,6 +586,7 @@ enum Command {
 }
 type Downloaded = std::result::Result<(chat::ShareCard, PathBuf), String>;
 pub struct Controller {
+    worker: Option<std::thread::JoinHandle<()>>,
     store: Store,
     downloaded: Arc<Mutex<std::collections::VecDeque<Downloaded>>>,
     tx: mpsc::Sender<Command>,
@@ -609,7 +610,7 @@ impl Controller {
         let downloaded = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let results = downloaded.clone();
         let worker_store = store.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("buddy-social".into())
             .spawn(move || {
                 let _lock = lock;
@@ -640,11 +641,16 @@ impl Controller {
                 }
             })?;
         Ok(Self {
+            worker: Some(worker),
             store,
             downloaded,
             tx: out,
             state,
         })
+    }
+    /// Close the command queue and let the UI poll for release of the profile lock.
+    pub fn shutdown(self) -> Option<std::thread::JoinHandle<()>> {
+        self.worker
     }
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().clone()
@@ -1157,6 +1163,8 @@ async fn run(
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     let mut refresh_at = Instant::now();
     let mut last_invisible = store.invisible();
+    let mut forwarding_visibility = false;
+    let mut queued_visibility = None;
     let mut refreshing = BTreeSet::<String>::new();
     let mut attempted = BTreeMap::<String, Instant>::new();
     let mut sending = std::collections::BTreeSet::<String>::new();
@@ -1224,8 +1232,8 @@ async fn run(
                         if store.authoritative()?{
                             status=match store.set_invisible(invisible){Ok(())=>"Visibility updated".into(),Err(e)=>e.to_string()};
                         }else{
-                            let store=store.clone();status="Updating visibility".into();
-                            jobs.spawn(async move{Event::Invisible(async{let client=local_profile_client(&store).await?;client.forward_invisible(invisible).await}.await)});
+                            queued_visibility = Some(invisible);
+                            status="Updating visibility".into();
                         }
                     }
                     Command::Chat(id,payload)=>{
@@ -1269,7 +1277,7 @@ async fn run(
                     Event::ChatSent(id,result)=>{sending.remove(&id);if let Err(e)=result{status=e.to_string();}else{let _=store.mark_online(&id,true);}}
                     Event::Forwarded(result)=>{status=match result{Ok(())=>"Message queued on controlling device".into(),Err(e)=>e.to_string()};}
                     Event::Renamed(result)=>{status=match result{Ok(())=>"Name updated on controlling device".into(),Err(e)=>e.to_string()};}
-                    Event::Invisible(result)=>{status=match result{Ok(())=>"Visibility updated".into(),Err(e)=>e.to_string()};}
+                    Event::Invisible(result)=>{forwarding_visibility=false;status=match result{Ok(())=>"Visibility updated".into(),Err(e)=>e.to_string()};}
                     Event::Downloaded(result)=>{
                         downloading=false;
                         status=if result.is_ok(){"Recording ready".into()}else{"Recording download failed".into()};
@@ -1326,6 +1334,20 @@ async fn run(
                     }
                 }
             }
+        }
+        // Avoid out-of-order profile writes when a user changes their mind quickly.
+        if !forwarding_visibility && let Some(invisible) = queued_visibility.take() {
+            forwarding_visibility = true;
+            let store = store.clone();
+            jobs.spawn(async move {
+                Event::Invisible(
+                    async {
+                        let client = local_profile_client(&store).await?;
+                        client.forward_invisible(invisible).await
+                    }
+                    .await,
+                )
+            });
         }
         publish_state(&store, &inbox, busy, &status, &state);
     }
@@ -1693,6 +1715,7 @@ mod tests {
         ));
         Ok((
             Controller {
+                worker: None,
                 store,
                 downloaded,
                 tx,

@@ -58,6 +58,11 @@ impl Worker {
         use std::io::{BufReader, Read};
         let control = control_dir(root, id)?;
         let mut cmd = Command::new(&path);
+        if let Ok(serde_json::Value::String(kind)) =
+            serde_json::to_value(buddy_widgets::connections::Device::local())
+        {
+            cmd.env("BUDDY_DEVICE_KIND", kind);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

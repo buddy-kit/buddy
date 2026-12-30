@@ -11,6 +11,8 @@ pub(super) const PREFIX: &[u8] = b"buddy-personal/1:";
 struct Exchange {
     members: BTreeMap<String, (u64, bool)>,
     directory: Directory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_kind: Option<String>,
 }
 
 impl Replica {
@@ -25,7 +27,11 @@ impl Replica {
         let devices = self.devices.as_ref().context("No registry")?;
         let members = devices.membership()?;
         let directory = social.directory()?;
-        let mut exchange = Exchange { members, directory };
+        let mut exchange = Exchange {
+            members,
+            directory,
+            device_kind: std::env::var("BUDDY_DEVICE_KIND").ok(),
+        };
         let mut bytes = serde_json::to_vec(&exchange)?;
         if bytes.len() + PREFIX.len() > crate::MAX_BYTES {
             exchange.directory.history = None;
@@ -46,7 +52,7 @@ impl Replica {
         let devices = self.devices.as_ref().context("Missing devices")?;
         let group: Exchange = serde_json::from_slice(data)?;
         let local = self.id()?;
-        let _lock = devices.lock()?;
+        let lock = devices.lock()?;
         ensure!(devices.trusted_devices()?.contains(peer), "Unknown device");
         ensure!(
             group
@@ -68,7 +74,19 @@ impl Replica {
         }
         self.shared_profile()
             .context("Missing profile")?
-            .merge_directory(peer, group.directory, &trusted)
+            .merge_directory(peer, group.directory, &trusted)?;
+        drop(lock);
+        // Only the authenticated sender is live. Roster entries may be offline.
+        let kind = group.device_kind.as_deref().unwrap_or("unknown");
+        if !devices
+            .observed_device(peer)
+            .is_some_and(|(previous, age)| {
+                (previous == kind || kind == "unknown") && age.as_secs() < 5
+            })
+        {
+            let _ = devices.observe_device(peer, kind);
+        }
+        Ok(())
     }
 
     pub(super) fn personal_response(&self, peer: &str, data: &[u8]) -> Result<Vec<u8>> {
@@ -128,6 +146,33 @@ mod tests {
         let reply = b.personal_response(&a.id()?, &a.personal_snapshot()?)?;
         a.import_personal(&b.id()?, &reply)
     }
+    #[test]
+    fn only_mutual_senders_refresh_device_artwork_and_presence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = device(&dir.path().join("a"))?;
+        let b = device(&dir.path().join("b"))?;
+        let c = device(&dir.path().join("c"))?;
+        let registry = a.devices.as_ref().unwrap();
+        let id = b.id()?;
+        b.approved_pair(&a.id()?)?;
+        b.approved_pair(&c.id()?)?;
+        let mut group: Exchange = serde_json::from_slice(&b.personal_snapshot()?)?;
+        group.device_kind = Some("steam_handheld".into());
+        let bytes = serde_json::to_vec(&group)?;
+        assert!(a.import_personal(&id, &bytes).is_err());
+        assert!(registry.observed_device(&id).is_none());
+        a.approved_pair(&id)?;
+        a.import_personal(&id, &bytes)?;
+        assert_eq!(registry.observed_device(&id).unwrap().0, "steam_handheld");
+        assert!(registry.observed_device(&c.id()?).is_none());
+        group.device_kind = None;
+        a.import_personal(&id, &serde_json::to_vec(&group)?)?;
+        assert_eq!(registry.observed_device(&id).unwrap().0, "steam_handheld");
+        a.forget_device(&id)?;
+        assert!(registry.observed_device(&id).is_none());
+        Ok(())
+    }
+
     #[test]
     fn friends_settings_and_removals_converge_without_original_peer() -> Result<()> {
         let dir = tempfile::tempdir()?;
