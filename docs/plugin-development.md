@@ -24,10 +24,12 @@ See [Plugin Releases](Plugin-Releases.md) for the ZIP layout, native platform ma
 
 ### Sharing a build
 
-Plugins with replay sharing enabled can offer a separate UTF-8 `.buddybuild` via the same staging directory and `share::offer`. Use `buddy_plugin_api::build::FORMAT` (`buddybuild-v1`) for the draft, the same title as the build name, and up to two preview cells. Keep the existing replay capability in `buddy-share.json`.
+Plugins with replay sharing enabled can offer a separate UTF-8 `.buddybuild` via the same staging directory and `share::offer`. Use `buddy_plugin_api::build::FORMAT` (`buddybuild-v1`) for the draft, the same title as the build name, and up to seven preview cells (1 KiB per PNG and 5 KiB total). Keep the existing replay capability in `buddy-share.json`.
 
 ```json
 {"format":"buddy.build","version":1,"plugin":"example","build_version":1,"name":"Starter","build":{"talents":["Sprint"]}}
 ```
 
-Validate with `Build::parse` before offering. The host checks the envelope, plugin ID, file size (64 KiB), nesting and duplicate keys. Only include public goals and catalog identifiers. Never embed a save, player identity or full recording. Recipients can inspect the plan, save a copy or copy its inner JSON even without a viewer. The receiving plugin owns game-specific validation and any explicit import. Opening a card never activates a plan.
+Validate with `Build::parse` before offering. The host checks the envelope, plugin ID, file size (64 KiB), nesting and duplicate keys. Only include public goals and catalog identifiers. Never embed a save, player identity or full recording. Recipients can inspect the plan even without a viewer. Import archives one copy per content hash in `builds/<plugin>/` under the platform data directory. The plugin owns game validation and activation. Import never switches the active plan.
+
+The optional local `build-art/<plugin>.json` index maps each goal ID (or `hero/id`) to `[display name, hex PNG]`. Keep this index under 4 MiB and each thumbnail under 1 KiB at up to 32×32. Buddy falls back to card thumbnails and then initials. Do not put artwork in the portable file. Local friend portraits use `portraits/<friend-id>.png` and stay on this device.

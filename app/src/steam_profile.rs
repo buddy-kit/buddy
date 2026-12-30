@@ -216,7 +216,7 @@ pub fn avatar() -> Option<eframe::egui::ColorImage> {
     }
     None
 }
-fn decode_avatar(bytes: &[u8]) -> Option<eframe::egui::ColorImage> {
+pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<eframe::egui::ColorImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;

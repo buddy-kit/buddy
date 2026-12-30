@@ -206,6 +206,7 @@ pub struct Social {
     invite_pending: bool,
     profile_open: bool,
     name_focus: bool,
+    portraits: BTreeMap<String, egui::TextureHandle>,
     steam_avatar: Option<egui::TextureHandle>,
     avatar_refresh: Instant,
     profile_store: Option<Store>,
@@ -248,6 +249,7 @@ impl Default for Social {
             invite_pending: false,
             profile_open: false,
             name_focus: false,
+            portraits: Default::default(),
             steam_avatar: None,
             avatar_refresh: Instant::now(),
             profile_store: None,
@@ -299,6 +301,23 @@ impl Social {
             let devices = DeviceStore::at(root.join("devices"));
             self.local_name = devices.name();
             self.local_store = Some(devices);
+            // Local overrides are keyed by identity, never by a mutable display name.
+            for id in store.friends().unwrap_or_default().keys() {
+                if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let path = root.join("portraits").join(format!("{id}.png"));
+                    if path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024)
+                        && let Ok(data) = std::fs::read(path)
+                        && let Some(image) = crate::steam_profile::decode_avatar(&data)
+                    {
+                        self.portraits.insert(
+                            id.clone(),
+                            ctx.load_texture("contact", image, Default::default()),
+                        );
+                    }
+                }
+            }
             self.profile_store = Some(store);
             let path = root.join("steam-name-sync-v1.json");
             self.steam_sync = std::fs::read(&path)

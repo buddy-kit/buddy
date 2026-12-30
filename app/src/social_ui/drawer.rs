@@ -326,6 +326,8 @@ impl Social {
         if self.chat.modal() {
             self.chat.profile = self.profile_view(mode);
             self.chat.gamepad = self.device.is_some();
+            self.chat.device = self.device;
+            self.chat.glyphs = self.glyphs;
             self.chat.active_game.clear();
             self.chat.active_game.push_str(game.unwrap_or_default());
         }
@@ -645,6 +647,7 @@ impl Social {
                         active,
                         people,
                         devices.hints.get(&item.id).copied().unwrap_or_default(),
+                        self.portraits.get(&item.id),
                     );
                     if active && (step != 0 || change) {
                         r.scroll_to_me(None);
@@ -1286,7 +1289,14 @@ pub(super) fn outline(ui: &Ui, r: Rect) {
         Stroke::NONE,
     ));
 }
-fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) -> egui::Response {
+fn row(
+    ui: &mut Ui,
+    item: &Entry,
+    active: bool,
+    people: bool,
+    hint: DeviceHint,
+    portrait: Option<&egui::TextureHandle>,
+) -> egui::Response {
     use buddy_widgets::connections::Device;
     let compact = ui.available_width() <= 360.;
     let dense = ui.available_width() <= 288.;
@@ -1323,13 +1333,19 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
     let rect = Rect::from_center_size(center, egui::Vec2::splat(if compact { 34. } else { 54. }));
     if people {
         p.rect_filled(rect, 10., ui.visuals().extreme_bg_color);
-        p.text(
-            center,
-            Align2::CENTER_CENTER,
-            item.name.chars().next().unwrap_or('?').to_uppercase(),
-            FontId::proportional(24.),
-            gold,
-        );
+        if let Some(t) = portrait {
+            egui::Image::from_texture((t.id(), rect.size()))
+                .corner_radius(10)
+                .paint_at(ui, rect);
+        } else {
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                item.name.chars().next().unwrap_or('?').to_uppercase(),
+                FontId::proportional(24.),
+                gold,
+            );
+        }
     } else {
         let icon = if item.id == LOCAL {
             Device::local()
@@ -1560,7 +1576,7 @@ fn roster_geometry_switches_with_input_without_changing_the_viewport() {
                     count: 0,
                 };
                 for people in [true, false] {
-                    let r = row(ui, &entry, false, people, DeviceHint::default());
+                    let r = row(ui, &entry, false, people, DeviceHint::default(), None);
                     assert_eq!(r.rect.height(), if compact { 43. } else { 83. });
                 }
             });
