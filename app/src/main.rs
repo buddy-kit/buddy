@@ -1124,6 +1124,31 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+}
+
+impl App {
+    fn open_chat_recording(&mut self, ctx: &egui::Context, open: chat_ui::OpenShared) {
+        if let Some(p) = self.installed.iter().find(|p| {
+            p.manifest.id == open.card.plugin_id
+                && chat_ui::capability(p).is_some_and(|v| v.format == open.card.format)
+        }).cloned() {
+            match chat_ui::launch_viewer(ctx, &self.root, &p, open) {
+                Ok(view) => { self.replay = view; ctx.request_repaint(); }
+                Err(e) => self.message = format!("Could not open shared recording: {e}"),
+            }
+        }
+    }
+
+    fn background_chat(&mut self, ctx: &egui::Context) {
+        if let Some(open) = self.social.background_chat(ctx, &self.root, &self.theme, &self.installed) {
+            self.open_chat_recording(ctx, open);
+        }
+    }
+
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl App {
     fn tray_events(&mut self, ctx: &egui::Context) -> bool {
         let actions = self.tray.as_ref().map(tray::Tray::actions).unwrap_or_default();
         for action in actions {
@@ -1268,14 +1293,43 @@ impl eframe::App for App {
         #[cfg(any(windows, target_os = "linux"))]
         if self.tray_events(ctx) || self.exiting { return; }
         self.pad.schedule_poll(ctx);
+        self.social.update(ctx, &self.root, self.network.mode(), &self.installed);
+        if let Some(peer) = self.notices.take_activation() {
+            if self.social.activate_chat(&peer, self.replay.is_none() && !self.network.open) {
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    self.tray_hidden = false;
+                    tray::restore(ctx);
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+
+                ctx.request_repaint();
+            }
+        }
+        let any_focused = ctx.input(|i| i.focused) || self.social.chat_focused();
+        for (peer, name, count) in self.social.take_chat_notices() {
+            let text = if count == 1 { format!("New message from {name}") }
+            else { format!("{count} new messages from {name}") };
+            self.notices.push_chat(ctx, peer, buddy_plugin_api::notifications::Notice::new(
+                buddy_plugin_api::notifications::Kind::Info, text), any_focused);
+        }
         if let Some(replay) = &mut self.replay {
             let device = self.pad.device.filter(|_| !self.pad.keyboard);
             if replay.build_dialog(ctx, &self.root, &self.theme, &self.installed, device) {
+                self.background_chat(ctx);
+                self.notices.show(ctx, &self.theme);
                 return;
             }
             if replay.draw(ctx, self.network.mode()) {
                 self.replay = None;
             }
+            self.background_chat(ctx);
+            self.notices.show(ctx, &self.theme);
             return;
         }
         if self.network.show(
@@ -1284,6 +1338,8 @@ impl eframe::App for App {
             &self.theme,
             self.pad.device.is_some() && !self.pad.keyboard,
         ) {
+            self.background_chat(ctx);
+            self.notices.show(ctx, &self.theme);
             return;
         }
         if !self.initialized {
@@ -1303,8 +1359,7 @@ impl eframe::App for App {
         );
         self.receive(ctx);
         self.watch(ctx);
-        self.social
-            .update(ctx, &self.root, self.network.mode(), &self.installed);
+
         self.social.extra = self
             .preview
             .as_mut()
@@ -1319,43 +1374,8 @@ impl eframe::App for App {
             self.network.mode(),
         );
         let handling_chat = self.social.expanded() || self.social.offer_active();
-        if let Some(open) = self
-            .social
-            .windows(ctx, &self.root, &self.theme, &self.installed)
-        {
-            if let Some(p) = self
-                .installed
-                .iter()
-                .find(|p| {
-                    p.manifest.id == open.card.plugin_id
-                        && chat_ui::capability(p).is_some_and(|v| v.format == open.card.format)
-                })
-                .cloned()
-            {
-                match chat_ui::launch_viewer(ctx, &self.root, &p, open) {
-                    Ok(view) => {
-                        self.replay = view;
-                        ctx.request_repaint();
-                    }
-                    Err(e) => self.message = format!("Could not open shared recording: {e}"),
-                }
-            }
-        }
-        let any_focused = ctx.input(|i| i.focused) || self.social.chat_focused();
-        for (name, count) in self.social.take_chat_notices() {
-            let text = if count == 1 {
-                format!("New message from {name}")
-            } else {
-                format!("{count} new messages from {name}")
-            };
-            self.notices.push(
-                "Chat",
-                buddy_plugin_api::notifications::Notice::new(
-                    buddy_plugin_api::notifications::Kind::Info,
-                    text,
-                ),
-                any_focused,
-            );
+        if let Some(open) = self.social.windows(ctx, &self.root, &self.theme, &self.installed) {
+            self.open_chat_recording(ctx, open);
         }
         let general = buddy_plugin_api::General {
             scale_step: self.prefs.scale_step,

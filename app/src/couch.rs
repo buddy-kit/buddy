@@ -118,7 +118,8 @@ impl ChatUi {
         self.inline && self.peer.is_some() && !self.profile_settings
     }
     pub fn offering(&self) -> bool {
-        self.offer.is_some() || self.preview.is_some()
+        (self.offer.is_some() && !(self.notification_chat && self.peer.is_some()))
+            || self.preview.is_some()
     }
     fn mode(&mut self, mode: Mode) {
         self.panel.just_opened = true;

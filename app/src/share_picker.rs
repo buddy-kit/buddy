@@ -22,6 +22,7 @@ pub(super) struct Picker {
     target: Option<String>,
     save: bool,
     seen: bool,
+    preview: BTreeMap<usize, egui::TextureHandle>,
 }
 pub(super) enum Action {
     Send(String),
@@ -112,6 +113,104 @@ impl Picker {
                         .join("   ·   ");
                     ui.add(egui::Label::new(goals).truncate());
                 }
+                if let Some(count) = draft
+                    .stats
+                    .iter()
+                    .find(|(k, _)| k == "@slots")
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                    .filter(|n| (1..=6).contains(n))
+                {
+                    let lead = draft
+                        .stats
+                        .iter()
+                        .find(|(k, _)| k == "@lead")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("Hero");
+                    let mut slots = vec![None; count];
+                    let hero = draft
+                        .cells
+                        .iter()
+                        .position(|c| c.label.eq_ignore_ascii_case(lead));
+                    for (i, cell) in draft
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| Some(*i) != hero)
+                    {
+                        let slot = cell
+                            .tooltip
+                            .rsplit_once("Slot ")
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .and_then(|v| v.checked_sub(1))
+                            .filter(|x| *x < count)
+                            .or_else(|| slots.iter().position(Option::is_none));
+                        if let Some(slot) = slot {
+                            slots[slot] = Some(i);
+                        }
+                    }
+                    let tile = |ui: &mut egui::Ui,
+                                cache: &mut BTreeMap<usize, egui::TextureHandle>,
+                                i: Option<usize>,
+                                size: egui::Vec2| {
+                        let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, 3., ui.visuals().extreme_bg_color);
+                        let Some(i) = i else {
+                            return;
+                        };
+                        let cell = &draft.cells[i];
+                        if !cache.contains_key(&i) {
+                            if let Some(bytes) = cell.icon_png.as_ref().filter(|b| b.len() <= 1024)
+                            {
+                                if let Some(img) = super::decode_png(bytes, 32) {
+                                    cache.insert(
+                                        i,
+                                        ui.ctx().load_texture(
+                                            format!("share-preview-{i}"),
+                                            img,
+                                            egui::TextureOptions::LINEAR,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(texture) = cache.get(&i) {
+                            let fitted =
+                                super::cards::fit_art(rect.shrink(1.), texture.size_vec2());
+                            ui.painter().image(
+                                texture.id(),
+                                fitted,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                                egui::Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                cell.value.chars().take(3).collect::<String>(),
+                                egui::FontId::proportional(10.),
+                                ui.visuals().text_color(),
+                            );
+                        }
+                        r.on_hover_text(if cell.tooltip.is_empty() {
+                            &cell.value
+                        } else {
+                            &cell.tooltip
+                        });
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        if hero.is_some() {
+                            tile(ui, &mut self.preview, hero, vec2(45., 29.));
+                        }
+                        let size = ((ui.available_width() - (count.saturating_sub(1)) as f32 * 3.)
+                            / count as f32)
+                            .clamp(1., 29.);
+                        for i in slots {
+                            tile(ui, &mut self.preview, i, vec2(size, size));
+                        }
+                    });
+                }
                 ui.separator();
                 let button = |label: String, selected| {
                     Button::new(label)
@@ -123,67 +222,56 @@ impl Picker {
                     ui.label(if s.authoritative {
                         "Add a friend in Social to share."
                     } else {
-                        "Waiting for friends…"
+                        "Waiting for friends."
                     });
                 } else {
-                    ui.strong("Choose a friend");
+                    ui.strong("Send to");
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 320.).clamp(48., 200.))
                         .show(ui, |ui| {
                             for id in ids {
-                                let selected = self.target.as_ref() == Some(id);
-                                let state = if s.online.contains(id) {
-                                    "Online"
-                                } else {
-                                    "Offline"
-                                };
-                                let label = format!("{}   ·   {state}", s.friends[id].name);
-                                let row = ui.add_sized(
-                                    [ui.available_width(), 42.],
-                                    button(label, selected),
-                                );
-                                if selected && moving {
-                                    row.scroll_to_me(None);
-                                }
-                                if row.clicked() {
-                                    self.target = Some(id.clone());
-                                    self.save = false;
-                                }
+                                let selected = !self.save && self.target.as_ref() == Some(id);
+                                ui.horizontal(|ui| {
+                                    let state = if s.online.contains(id) {
+                                        "Online"
+                                    } else {
+                                        "Offline"
+                                    };
+                                    let row = ui
+                                        .add_enabled_ui(s.authoritative, |ui| {
+                                            ui.add_sized(
+                                                [(ui.available_width() - 67.).max(70.), 36.],
+                                                button(
+                                                    format!("Send to {}", s.friends[id].name),
+                                                    selected,
+                                                ),
+                                            )
+                                        })
+                                        .inner;
+                                    ui.add(
+                                        egui::Label::new(RichText::new(state).weak())
+                                            .sense(Sense::hover()),
+                                    );
+                                    if selected && moving {
+                                        row.scroll_to_me(None);
+                                    }
+                                    // Clicking an explicitly labelled send action or pressing
+                                    // a fresh Enter is confirmation; hover and arrows never send.
+                                    if s.authoritative && (row.clicked() || selected && accept) {
+                                        action = Action::Send(id.clone());
+                                    }
+                                });
                             }
                         });
                 }
-                let target = self
-                    .target
-                    .as_ref()
-                    .filter(|id| s.authoritative && s.friends.contains_key(*id));
-                let label = target.map_or_else(
-                    || "Send".to_owned(),
-                    |id| format!("Send to {}", s.friends[id].name),
-                );
-                ui.horizontal(|ui| {
-                    let w = (width - 8.) / 2.;
-                    let send = ui
-                        .add_enabled_ui(target.is_some(), |ui| {
-                            ui.add_sized(
-                                [if build { w } else { width }, 42.],
-                                button(label, !self.save && target.is_some()),
-                            )
-                        })
-                        .inner;
-                    if let Some(id) = target
-                        && (send.clicked() || accept && !self.save)
-                    {
-                        action = Action::Send(id.clone());
-                    }
-                    if build
-                        && (ui
-                            .add_sized([w, 42.], button("Save a copy".into(), self.save))
-                            .clicked()
-                            || accept && self.save)
-                    {
-                        action = Action::Save;
-                    }
-                });
+                if build
+                    && (ui
+                        .add_sized([width, 42.], button("Save a copy".into(), self.save))
+                        .clicked()
+                        || accept && self.save)
+                {
+                    action = Action::Save;
+                }
                 if ui
                     .add_sized([width, 34.], button("Cancel".into(), false))
                     .clicked()

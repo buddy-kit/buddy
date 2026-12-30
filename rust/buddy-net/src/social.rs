@@ -585,9 +585,17 @@ pub struct Snapshot {
     pub authoritative: bool,
     pub invisible: bool,
 }
+#[derive(Debug)]
+pub enum SubmissionProgress {
+    Resolving,
+    Contacting,
+    AwaitingAcceptance,
+    Complete(std::result::Result<String, String>),
+}
+type SubmissionSender = std::sync::mpsc::Sender<SubmissionProgress>;
 enum Command {
     Publish,
-    Submit(String),
+    Submit(String, SubmissionSender),
     Answer(Request, bool),
     Forget(String),
     Rename(String),
@@ -712,8 +720,10 @@ impl Controller {
     pub fn publish(&self) -> Result<()> {
         self.send(Command::Publish)
     }
-    pub fn submit(&self, code: String) -> Result<()> {
-        self.send(Command::Submit(code))
+    pub fn submit(&self, code: String) -> Result<std::sync::mpsc::Receiver<SubmissionProgress>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(Command::Submit(code, tx))?;
+        Ok(rx)
     }
     pub fn answer(&self, request: Request, accept: bool) -> Result<()> {
         self.send(Command::Answer(request, accept))
@@ -968,9 +978,11 @@ async fn request(
     store: Store,
     id: String,
     code: String,
+    progress: Option<&SubmissionSender>,
 ) -> Result<(String, Friend)> {
     ensure!(id != net.local_id(), "Cannot add yourself");
     let deadline = Instant::now() + Duration::from_secs(300);
+    let mut awaiting = false;
     loop {
         ensure!(Instant::now() < deadline, "Friend request timed out");
         let result = tokio::time::timeout_at(
@@ -996,7 +1008,14 @@ async fn request(
                 // exchange retries if this connection drops after acceptance.
                 return Ok((id, profile));
             }
-            Ok(Ok(Reply::Waiting)) => {}
+            Ok(Ok(Reply::Waiting)) => {
+                if !awaiting {
+                    awaiting = true;
+                    if let Some(tx) = progress {
+                        let _ = tx.send(SubmissionProgress::AwaitingAcceptance);
+                    }
+                }
+            }
             Ok(Ok(Reply::Declined)) => bail!("Friend request declined"),
             Ok(Ok(Reply::Expired)) => bail!("Invite expired. Ask for a new code."),
             Ok(Ok(Reply::Busy)) => bail!("Invite already in use. Ask for a new code."),
@@ -1200,7 +1219,7 @@ async fn run(
         tokio::select! {
             cmd=commands.recv()=>{
                 let Some(cmd)=cmd else{break;};
-                if !store.authoritative()?&&!matches!(&cmd,Command::Chat(..)|Command::Download(..)|Command::Rename(..)|Command::Invisible(..)){publish_state(&store,&inbox,false,"Use controlling device",&state);continue;}
+                if !store.authoritative()?&&!matches!(&cmd,Command::Chat(..)|Command::Download(..)|Command::Rename(..)|Command::Invisible(..)){if let Command::Submit(_, tx) = cmd { let _ = tx.send(SubmissionProgress::Complete(Err("Use controlling device".into()))); } publish_state(&store,&inbox,false,"Use controlling device",&state);continue;}
                 match cmd{
                     #[cfg(test)]
                     Command::Arm(invite)=>inbox.arm(invite),
@@ -1209,7 +1228,7 @@ async fn run(
                         busy=true;
                         status="Waiting for friend's approval".into();
                         let net=net.clone();let store=store.clone();
-                        jobs.spawn(async move{Event::Paired(request(net,store,id,code).await)});
+                        jobs.spawn(async move{Event::Paired(request(net,store,id,code,None).await)});
                     }
                     #[cfg(test)]
                     Command::SubmitResolved(..)=>{},
@@ -1218,17 +1237,29 @@ async fn run(
                         let net=net.clone();
                         jobs.spawn(async move{Event::Published(invites::publish(Scope::Friend,net.endpoint().secret_key()).await)});
                     }
-                    Command::Submit(code) if !busy=>{
+                    Command::Submit(code, tx) if !busy=>{
                         match invites::normalize(&code){
                             Ok(code)=>{
-                                busy=true;status="Waiting for friend's approval…".into();
+                                busy=true;status="Resolving friend code.".into();
                                 let net=net.clone();let store=store.clone();
-                                jobs.spawn(async move{Event::Paired(async{let id=invites::resolve(Scope::Friend,&code).await?;request(net,store,id,code).await}.await)});
+                                jobs.spawn(async move {
+                                    let _ = tx.send(SubmissionProgress::Resolving);
+                                    let result = async {
+                                        let id=invites::resolve(Scope::Friend,&code).await?;
+                                        let _ = tx.send(SubmissionProgress::Contacting);
+                                        request(net,store,id,code,Some(&tx)).await
+                                    }.await;
+                                    let _ = tx.send(SubmissionProgress::Complete(
+                                        result.as_ref().map(|(id,_)|id.clone()).map_err(|e|e.to_string())
+                                    ));
+                                    Event::Paired(result)
+                                });
                             }
-                            Err(e)=>status=e.to_string(),
+                            Err(e)=>{status=e.to_string();let _=tx.send(SubmissionProgress::Complete(Err(status.clone())));}
                         }
                     }
-                    Command::Publish|Command::Submit(_)=>{},
+                    Command::Submit(_, tx)=>{let _=tx.send(SubmissionProgress::Complete(Err("Social networking busy; try again.".into())));}
+                    Command::Publish=>{}
                     Command::Answer(req,yes)=>{
                         status=match inbox.answer(&store,&req,yes){Ok(())=>if yes{"Friend added".into()}else{"Request declined".into()},Err(e)=>e.to_string()};
                         refresh_at=Instant::now();
