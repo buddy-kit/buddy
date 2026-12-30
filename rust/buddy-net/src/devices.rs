@@ -159,6 +159,39 @@ impl DeviceStore {
     }
 
     /// Local requests and directional sharing alone never establish device trust.
+    fn avatar_trusted_unlocked(&self) -> Result<BTreeSet<String>> {
+        let mut trusted = self.trusted_devices()?;
+        let generations = self.generations()?;
+        // A persistent revocation wins even if an interrupted legacy cleanup
+        // leaves a stale per-game pair file behind.
+        trusted.retain(|id| !generations.get(id).is_some_and(|(_, removed)| *removed));
+        Ok(trusted)
+    }
+    pub(crate) fn avatar_trusted_devices(&self) -> Result<BTreeSet<String>> {
+        let _lock = self.lock()?;
+        self.avatar_trusted_unlocked()
+    }
+    pub(crate) fn with_trusted_avatar_peer<T>(
+        &self,
+        peer: &str,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let id = canonical_id(peer)?;
+        let _lock = self.lock()?;
+        ensure!(
+            self.avatar_trusted_unlocked()?.contains(&id),
+            "Device is not trusted"
+        );
+        f()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_avatar_confirm_device(&self, peer: &str) -> Result<()> {
+        let id = canonical_id(peer)?;
+        let _lock = self.lock()?;
+        self.transition(&id, false)?;
+        put(&self.0.join("trusted").join(id), b"")
+    }
+    /// Local requests and directional sharing alone never establish device trust.
     pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
         let dir = self.0.join("trusted");
         ensure!(!dir.is_symlink(), "Invalid trust directory");

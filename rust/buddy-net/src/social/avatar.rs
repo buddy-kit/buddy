@@ -88,7 +88,7 @@ pub(crate) struct SharedAvatar {
     pub(super) avatar: Avatar,
 }
 impl SharedAvatar {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         self.version.validate()?;
         self.avatar.pixels()?;
         Ok(())
