@@ -71,6 +71,9 @@ struct Offer {
 type StageResult = (String, PathBuf, anyhow::Result<ShareCard>);
 pub struct ChatUi {
     pub inline: bool,
+    pub device: Option<crate::pad::Device>,
+    pub glyphs: Option<egui::TextureId>,
+    builds: BTreeMap<String, Option<build_view::Preview>>,
     pub gamepad: bool,
     pub active_game: String,
     pub profile: crate::social_ui::drawer::Profile,
@@ -110,6 +113,9 @@ impl Default for ChatUi {
         Self {
             peer: None,
             inline: false,
+            device: None,
+            glyphs: None,
+            builds: Default::default(),
             gamepad: false,
             active_game: String::new(),
             profile: Default::default(),
@@ -151,6 +157,7 @@ impl ChatUi {
             self.panel = Default::default();
             self.status.clear();
             self.history.clear();
+            self.builds.clear();
             self.at.clear();
             self.text.clear();
             self.reply_target = None;
@@ -355,8 +362,9 @@ impl ChatUi {
                 Ok((card, path)) => {
                     if is_build(&card.format) {
                         self.download_at = None;
-                        match build_view::Preview::load(&card, &path) {
+                        match build_view::Preview::load(root, &card, &path) {
                             Ok(preview) => {
+                                self.builds.insert(build_key(&card), Some(preview.clone()));
                                 self.preview = Some(preview);
                                 self.status.clear();
                             }
@@ -377,7 +385,15 @@ impl ChatUi {
             }
         }
         if let Some(preview) = &mut self.preview {
-            if preview.show(ctx, theme) {
+            if preview.show(
+                ctx,
+                theme,
+                root,
+                (self.device, self.glyphs),
+                installed,
+                &mut self.icons,
+            ) {
+                self.status = preview.status.clone();
                 self.preview = None;
                 ctx.request_repaint();
             }
@@ -400,6 +416,22 @@ impl ChatUi {
                 if self.inline && self.history.last().map(|m| &m.id) == self.panel.selected.as_ref()
                 {
                     self.panel.selected = messages.last().map(|m| m.id.clone());
+                }
+                for message in &messages {
+                    if let Payload::Share(card) = &message.payload
+                        && is_build(&card.format)
+                        && card.size_bytes <= buddy_plugin_api::build::MAX as u64
+                    {
+                        self.builds.entry(build_key(card)).or_insert_with(|| {
+                            let store = chat::Store::at(root.join("social/chat"));
+                            let path = match message.direction {
+                                Direction::Incoming => store.cached_share(&peer, card, true),
+                                Direction::Outgoing => store.local_share(&peer, card, true),
+                            }
+                            .ok()??;
+                            build_view::Preview::load(root, card, &path).ok()
+                        });
+                    }
                 }
                 self.history = messages;
             }
@@ -525,6 +557,23 @@ impl ChatUi {
                 cards::draw_text(ui, m, text, Some(to), &self.history, highlight)
             }
             Payload::Share(card) => {
+                if is_build(&card.format) {
+                    let details = self
+                        .builds
+                        .get(&build_key(card))
+                        .and_then(Option::as_ref)
+                        .map(|p| &p.details);
+                    return cards::build_card(
+                        ui,
+                        m,
+                        card,
+                        installed,
+                        &mut self.icons,
+                        details,
+                        self.downloading,
+                        highlight,
+                    );
+                }
                 let end = card
                     .series
                     .iter()
@@ -656,6 +705,18 @@ impl ChatUi {
                     }
                     if action.view || selected && self.panel.open_card {
                         if let Payload::Share(card) = &m.payload {
+                            if is_build(&card.format) {
+                                if let Some(Some(preview)) = self.builds.get(&build_key(card)) {
+                                    self.preview = Some(preview.clone());
+                                    self.status.clear();
+                                    ui.ctx().request_repaint();
+                                    continue;
+                                }
+                                if m.direction == Direction::Outgoing {
+                                    self.status = "Build is on the sending device".into();
+                                    continue;
+                                }
+                            }
                             match c.download_share(peer.to_owned(), card.clone()) {
                                 Ok(()) => {
                                     self.downloading = true;
@@ -828,6 +889,12 @@ fn chat_action_icon(ui: &mut egui::Ui, icon: &str, enabled: bool) -> egui::Respo
     }
     response
 }
+fn build_key(card: &ShareCard) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        card.plugin_id, card.recording_ref, card.blake3, card.title
+    )
+}
 fn is_build(format: &str) -> bool {
     format == buddy_plugin_api::build::FORMAT
 }
@@ -838,7 +905,7 @@ fn can_view(
     card: &ShareCard,
     downloading: bool,
 ) -> bool {
-    direction == Direction::Incoming
+    (direction == Direction::Incoming || is_build(&card.format))
         && !downloading
         && if is_build(&card.format) {
             card.size_bytes <= buddy_plugin_api::build::MAX as u64
@@ -1014,7 +1081,7 @@ fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Resu
             });
         },
     );
-    assert_eq!(chat.at.len(), 2);
+    assert_eq!(chat.at.len(), 1, "Only replays have a time cursor");
     let text = output
         .shapes
         .into_iter()
@@ -1030,7 +1097,7 @@ fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Resu
         "Replay ·",
         "Piper",
         "example",
-        "Build ·",
+        "·  Build",
         "Guard",
         "Nice!",
     ] {

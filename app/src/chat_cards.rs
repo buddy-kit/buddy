@@ -610,18 +610,7 @@ pub(super) fn draw_card(
     } else if downloading {
         ("Please wait", "A download is in progress")
     } else if enabled {
-        (
-            if is_build(&card.format) {
-                "[ ... ]"
-            } else {
-                "View replay ›"
-            },
-            if is_build(&card.format) {
-                "View build"
-            } else {
-                "Open with the game plugin"
-            },
-        )
+        ("View replay ›", "Open with the game plugin")
     } else {
         (
             "Preview only",
@@ -666,11 +655,7 @@ pub(super) fn draw_card(
             90,
         );
     }
-    let hero_name = if is_build(&card.format) {
-        &card.title
-    } else {
-        hero.map(|c| c.value.as_str()).unwrap_or(&card.title)
-    };
+    let hero_name = hero.map(|c| c.value.as_str()).unwrap_or(&card.title);
     let hero_left = if hero.is_some() { left + 34. } else { left };
     let mut metrics = stats(card);
     let all = metrics.join(" · ");
@@ -696,17 +681,12 @@ pub(super) fn draw_card(
         13.,
         color(ui),
     );
-    let suffix = if is_build(&card.format) {
-        hero.map_or("", |c| c.value.as_str())
-    } else {
-        card.title
-            .strip_prefix(hero_name)
-            .map(|s| {
-                s.trim_matches(|c: char| c.is_whitespace() || c == '·' || c == '-' || c == '—')
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or("")
-    };
+    let suffix = card
+        .title
+        .strip_prefix(hero_name)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '·' || c == '-' || c == '—'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
     text(
         &p,
         Rect::from_min_max(
@@ -771,35 +751,7 @@ pub(super) fn draw_card(
             .filter(|c| !c.label.eq_ignore_ascii_case("hero"))
             .collect();
         let size = ((right - left - 5. * 3.) / 6.).min(25.).max(12.);
-        if is_build(&card.format) {
-            for (i, cell) in others.into_iter().take(2).enumerate() {
-                let w = (right - left) / 2.;
-                let x = left + i as f32 * w;
-                let icon = cell.icon_png_hex.is_some();
-                if icon {
-                    paint_cell(
-                        ui,
-                        &p,
-                        Rect::from_min_size(Pos2::new(x, y), Vec2::splat(size)),
-                        cache,
-                        Some(cell),
-                        &card.recording_ref,
-                        i,
-                    );
-                }
-                text(
-                    &p,
-                    Rect::from_min_max(
-                        Pos2::new(x + if icon { size + 4. } else { 0. }, y),
-                        Pos2::new(x + w - 4., y + 25.),
-                    ),
-                    Align2::LEFT_CENTER,
-                    &cell.value,
-                    11.,
-                    color(ui),
-                );
-            }
-        } else if dota {
+        if dota {
             let mut slots: [Option<&ShareCell>; 6] = [None; 6];
             for cell in others {
                 let slot = cell
@@ -1077,4 +1029,198 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
             },
         );
     }
+}
+
+pub(super) fn tile(
+    ui: &egui::Ui,
+    r: Rect,
+    cell: &ShareCell,
+    cache: &mut BTreeMap<String, TextureHandle>,
+    accent: Color32,
+) {
+    let p = ui.painter();
+    let (label, stack) = cell
+        .value
+        .rsplit_once(" ×")
+        .map_or((cell.value.as_str(), None), |(s, n)| {
+            (s, n.parse::<u64>().ok())
+        });
+    p.rect_filled(r, 6., Color32::from_rgb(24, 22, 32));
+    if let Some(id) = slot_texture(ui, cache, cell) {
+        egui::Image::from_texture((id, r.size()))
+            .corner_radius(6)
+            .paint_at(ui, r);
+    } else {
+        let initials: String = label
+            .split_whitespace()
+            .filter_map(|s| s.chars().next())
+            .take(2)
+            .collect();
+        text(p, r, Align2::CENTER_CENTER, &initials, 14., accent);
+    }
+    p.rect_stroke(
+        r,
+        6.,
+        Stroke::new(1.0_f32, accent.gamma_multiply(0.75)),
+        StrokeKind::Inside,
+    );
+    if let Some(n) = stack {
+        let badge = Rect::from_min_size(r.max - egui::vec2(18., 12.), egui::vec2(20., 14.));
+        p.rect_filled(badge, 3., Color32::BLACK);
+        text(
+            p,
+            badge,
+            Align2::CENTER_CENTER,
+            &format!("×{n}"),
+            11.,
+            Color32::WHITE,
+        );
+    }
+}
+
+pub(super) fn build_card(
+    ui: &mut egui::Ui,
+    m: &Message,
+    card: &ShareCard,
+    installed: &[Installed],
+    cache: &mut BTreeMap<String, TextureHandle>,
+    details: Option<&super::build_view::Details>,
+    downloading: bool,
+    highlight: bool,
+) -> MessageAction {
+    let width = (ui.available_width() - 10.).clamp(55., 420.);
+    let side = ((width - 20. - 7. * 6.) / 8.).clamp(12., 44.);
+    let (row, b) = row(ui, width, side + 105., m.direction == Direction::Outgoing);
+    let mut action = MessageAction {
+        rect: Some(row),
+        ..Default::default()
+    };
+    if !ui.is_rect_visible(row) {
+        return action;
+    }
+    let enabled = can_view(installed, m.direction, card, downloading);
+    let response = ui.interact(b, ui.id().with("build"), Sense::click());
+    action.view = enabled && response.clicked();
+    let p = ui.painter().with_clip_rect(row);
+    let a = accent(card, ui);
+    let bg = match card.plugin_id.as_str() {
+        "hades2" => Color32::from_rgb(34, 33, 52),
+        "ravenswatch" => Color32::from_rgb(48, 37, 35),
+        _ => ui.visuals().widgets.noninteractive.bg_fill,
+    };
+    let focused = highlight || response.hovered();
+    p.rect(
+        b,
+        10.,
+        bg,
+        if focused {
+            Stroke::new(2.0_f32, a)
+        } else {
+            stroke(ui)
+        },
+        StrokeKind::Inside,
+    );
+    let inner = b.shrink(11.);
+    let pos = inner.min;
+    let plugin = installed.iter().find(|x| x.manifest.id == card.plugin_id);
+    let game = plugin
+        .map(|x| x.manifest.name.as_str())
+        .unwrap_or_else(|| game_name(&card.plugin_id));
+    let logo = crate::game_icon(ui.ctx(), &card.plugin_id, plugin);
+    image(&p, Rect::from_min_size(pos, Vec2::splat(21.)), logo.id());
+    let line =
+        |x, y, h| Rect::from_min_size(pos + egui::vec2(x, y), egui::vec2(inner.width() - x, h));
+    text(
+        &p,
+        line(27., 0., 21.),
+        Align2::LEFT_CENTER,
+        &format!("{game}  ·  Build"),
+        14.,
+        a,
+    );
+    let title = line(0., 23., 26.);
+    p.with_clip_rect(title).text(
+        title.left_center(),
+        Align2::LEFT_CENTER,
+        &card.title,
+        egui::TextStyle::Heading.resolve(ui.style()),
+        Color32::from_rgb(255, 235, 207),
+    );
+    let summary = details.map(|d| d.summary.clone()).unwrap_or_else(|| {
+        card.stats
+            .iter()
+            .map(|(k, v)| {
+                if k == "Aspect" {
+                    format!("Aspect of {v}")
+                } else {
+                    format!("{v} {k}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    });
+    text(
+        &p,
+        line(0., 49., 18.),
+        Align2::LEFT_CENTER,
+        &summary,
+        13.,
+        Color32::from_rgb(204, 193, 189),
+    );
+    p.hline(inner.x_range(), pos.y + 73., stroke(ui));
+    let cells: Vec<_> = if let Some(d) = details {
+        let rest = d
+            .groups
+            .iter()
+            .skip(1)
+            .flat_map(|(_, v)| v)
+            .take(7)
+            .collect::<Vec<_>>();
+        let mut first = d
+            .groups
+            .first()
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .take(7 - rest.len().min(3))
+            .collect::<Vec<_>>();
+        first.extend(rest.into_iter().take(7 - first.len()));
+        first
+    } else {
+        card.cells.iter().take(7).collect()
+    };
+    let mut hint = if enabled {
+        "View build"
+    } else if downloading {
+        "Loading…"
+    } else {
+        "Shared by you"
+    }
+    .to_owned();
+    for i in 0..=cells.len() {
+        let offset = i as f32 * (inner.width() - side) / cells.len().max(1) as f32;
+        let r = Rect::from_min_size(pos + egui::vec2(offset, 82.), Vec2::splat(side));
+        if let Some(cell) = cells.get(i) {
+            tile(ui, r, cell, cache, a);
+            if ui.rect_contains_pointer(r) {
+                hint = cell.value.clone();
+            }
+        } else {
+            p.rect(
+                r,
+                6.,
+                Color32::from_black_alpha(65),
+                stroke(ui),
+                StrokeKind::Inside,
+            );
+            for j in -1..=1 {
+                p.circle_filled(
+                    r.center() + egui::vec2(j as f32 * side * 0.18, 0.),
+                    side * 0.05,
+                    a,
+                );
+            }
+        }
+    }
+    response.on_hover_text(hint);
+    action
 }
