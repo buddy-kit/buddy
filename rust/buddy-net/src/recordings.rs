@@ -54,7 +54,7 @@ fn safe_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         && !name.starts_with('.')
 }
-fn allowed(lib: &Library, name: &str) -> bool {
+pub(crate) fn allowed(lib: &Library, name: &str) -> bool {
     safe_name(name) && (lib.accept)(name)
 }
 fn live_allowed(lib: &Library, name: &str) -> bool {

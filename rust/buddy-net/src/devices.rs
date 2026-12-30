@@ -491,6 +491,17 @@ impl DeviceStore {
         }
     }
 
+    // A missing grant file must never count as a vote to drop a device.
+    pub(super) fn retention_members(&self) -> Result<BTreeSet<String>> {
+        let mut members = self.trusted_devices()?;
+        for (id, (_, removed)) in self.generations()? {
+            if !removed {
+                members.insert(canonical_id(&id)?);
+            }
+        }
+        Ok(members)
+    }
+
     pub(super) fn membership(&self) -> Result<Membership> {
         let _guard = self.lock()?;
         let mut members = self.generations()?;

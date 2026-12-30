@@ -67,6 +67,14 @@ content digest, with 30 KiB of payload at most. Each plugin can register up to
 4096 names and must accept at most 4 MiB per file. Interrupted transfers retry
 on later scans. Asset failures are independent of replay and save sync.
 
+## Shared run favorites and cleanup
+
+Plugins opt in with `Replica::with_retention(Retention { legacy_stars, groups, limit })`. Supply the initial stars for each owner, an oldest-first list of completed runs (each a group of archive filenames), and the recording device’s current limit. Zero means Unlimited. Exclude active recordings and user imports. Use `Retention::stars` and `set_star` with `None` for originals or the recording peer’s ID for a cached run. Group all parts of a resumed run together.
+
+Call `Replica::request_cleanup()` on the recording device after a limit change or a new archive. A remote setting edit goes through the plugin’s normal settings authorization. Each owner merges stars from its confirmed devices. Any star protects the entire group, outside the count of newest unstarred runs. A disconnected device, missing grant or incompatible plugin blocks a pending cleanup until a complete round succeeds. Install the plugin on every paired device and keep their workers running together during cleanup.
+
+The SDK stores per-owner star counters and cleanup receipts under `.retention-v1` alongside the recordings directory. Keep this state with the library. Existing stars are imported once per owner. Only an explicit cleanup receipt from the original recording device can remove the corresponding cached archive, and the filename and content hash must both match. A local star added after that scan protects the cached copy but cannot restore an already removed original. Missing files, manual deletions, save backups, friends and unrelated libraries are outside this protocol.
+
 ## Personal groups
 
 A managed plugin using the shared device registry can call `with_personal_devices()` when Buddy sets `BUDDY_PERSONAL_GROUP=1`. The plugin must use the same policy for its UI and its worker. Older hosts and nonparticipating plugins retain their original per-game policy.
