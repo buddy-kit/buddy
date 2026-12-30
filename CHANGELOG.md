@@ -48,6 +48,8 @@
 
 ### Fixed
 
+- Center desktop chat controls and keep the message field and its border visible as drafts grow.
+
 - Show a single highlight in Friends and Devices. Mouse hover takes over from navigation, and the outlined selection returns with controller input.
 
 - Keep controller navigation responsive on idle Networking screens. Show the selected mode with a filled row and use an outline for focus, without a font-dependent checkmark.
