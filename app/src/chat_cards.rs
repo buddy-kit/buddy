@@ -497,8 +497,8 @@ fn paint_cell(
                 p,
                 r.shrink(2.),
                 Align2::CENTER_CENTER,
-                &compact(&cell.value, 4),
-                9.,
+                &cell.value,
+                if r.width() > 45. { 11. } else { 9. },
                 weak(ui),
             );
         }
@@ -530,7 +530,12 @@ pub(super) fn draw_card(
             .cells
             .iter()
             .any(|c| !c.label.eq_ignore_ascii_case("hero"));
-    let height = card_height(!card.series.is_empty(), strip);
+    let labeled_slots = dota
+        && card.cells.iter().any(|cell| {
+            !cell.label.eq_ignore_ascii_case("hero") && slot_texture(ui, cache, cell).is_none()
+        });
+    let extra = if labeled_slots { 27. } else { 0. };
+    let height = card_height(!card.series.is_empty(), strip) + extra;
     let (row, b) = row(ui, width, height, outgoing);
     let mut action = MessageAction {
         rect: Some(row),
@@ -644,7 +649,8 @@ pub(super) fn draw_card(
         .iter()
         .find(|c| c.label.eq_ignore_ascii_case("hero"));
     let hero_rect = Rect::from_min_size(Pos2::new(left, hero_y), Vec2::new(30., 27.));
-    if let Some(hero) = hero {
+    let portrait = hero.filter(|cell| slot_texture(ui, cache, cell).is_some());
+    if let Some(hero) = portrait {
         paint_cell(
             ui,
             &p,
@@ -656,7 +662,7 @@ pub(super) fn draw_card(
         );
     }
     let hero_name = hero.map(|c| c.value.as_str()).unwrap_or(&card.title);
-    let hero_left = if hero.is_some() { left + 34. } else { left };
+    let hero_left = if portrait.is_some() { left + 34. } else { left };
     let mut metrics = stats(card);
     let all = metrics.join(" · ");
     let available = (right - hero_left).max(0.);
@@ -767,13 +773,26 @@ pub(super) fn draw_card(
                     slots[index] = Some(cell);
                 }
             }
+            let columns = if labeled_slots { 3 } else { 6 };
+            let slot_width = if labeled_slots {
+                ((right - left - 6.) / 3.).max(1.)
+            } else {
+                size
+            };
             for (i, cell) in slots.into_iter().enumerate() {
+                let x = left + (i % columns) as f32 * (slot_width + 3.);
+                let top = y + (i / columns) as f32 * 27.;
+                let w = if cell.is_some_and(|c| slot_texture(ui, cache, c).is_some()) {
+                    size
+                } else {
+                    slot_width
+                };
                 paint_cell(
                     ui,
                     &p,
                     Rect::from_min_size(
-                        Pos2::new(left + i as f32 * (size + 3.), y),
-                        Vec2::splat(size),
+                        Pos2::new(x + (slot_width - w) / 2., top),
+                        Vec2::new(w, size),
                     ),
                     cache,
                     cell,
@@ -797,7 +816,7 @@ pub(super) fn draw_card(
                 );
             }
         }
-        y += 27.;
+        y += 27. + extra;
     }
     if !card.series.is_empty() {
         plots(
@@ -987,7 +1006,22 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
         recording_ref: "test-card".into(),
         size_bytes: 2048,
         blake3: "0".repeat(64),
-        cells: vec![],
+        cells: [
+            ("Hero", "Sniper"),
+            ("Item", "Wind Waker"),
+            ("Item", "Glimmer Cape"),
+            ("Item", "Sphere"),
+            ("Item", "Travel Boots"),
+            ("Item", "Arcane Blink"),
+        ]
+        .map(|(label, value)| ShareCell {
+            label: label.into(),
+            value: value.into(),
+            tooltip: None,
+            icon_key: None,
+            icon_png_hex: None,
+        })
+        .to_vec(),
         accent: Some([239, 197, 105]),
         series: vec![
             buddy_net::chat::ShareSeries {
@@ -1005,7 +1039,7 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
     let msg:Message=serde_json::from_value(serde_json::json!({"id":"a".repeat(32),"peer":"b","direction":"Incoming","created":1,"payload":{"Share":card.clone()},"delivered":true})).unwrap();
     for size in [[280., 240.], [1000., 850.]] {
         let ctx = egui::Context::default();
-        let _ = ctx.run(
+        let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0], size[1]))),
                 ..Default::default()
@@ -1019,15 +1053,22 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
                         let action =
                             draw_card(ui, &msg, &card, &[], &mut icons, &mut at, false, false);
                         let allocated = action.rect.unwrap();
-                        assert!((allocated.height() - (card_height(true, true) + 2.)).abs() < 0.1);
                         assert!(
-                            ui.cursor().min.y - before < 150.,
+                            (allocated.height() - (card_height(true, true) + 27. + 2.)).abs() < 0.1
+                        );
+                        assert!(
+                            ui.cursor().min.y - before < 177.,
                             "card unexpectedly expanded with viewport"
                         );
                     });
                 });
             },
         );
+        if size[0] > 300. {
+            for cell in &card.cells {
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == cell.value)), "missing {}", cell.value);
+            }
+        }
     }
 }
 
