@@ -317,6 +317,7 @@ impl Social {
             "Online"
         };
         Profile {
+            desktop: compact_desktop(self.device.is_some()),
             name: label.into(),
             state,
             avatar: self.steam_avatar.clone(),
@@ -1014,6 +1015,7 @@ impl DeviceHint {
 }
 #[derive(Default)]
 pub(crate) struct Profile {
+    desktop: bool,
     name: String,
     state: &'static str,
     avatar: Option<egui::TextureHandle>,
@@ -1060,9 +1062,14 @@ impl Profile {
             .min((ui.available_width() - 104.).clamp(0., 140.));
         let w = if portrait { 104. + text_w } else { 44. };
         let (r, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
-        let settings = Rect::from_center_size(r.right_center() - vec2(22., 0.), vec2(44., 42.));
+        let hit = Rect::from_center_size(r.right_center() - vec2(22., 0.), vec2(44., 42.));
+        let settings = if self.desktop {
+            Rect::from_center_size(hit.center(), vec2(34., 34.))
+        } else {
+            hit
+        };
         let b = ui.interact(
-            settings,
+            hit,
             ui.id().with("social-gear"),
             Sense::click() - Sense::focusable_noninteractive(),
         );
@@ -1086,7 +1093,12 @@ impl Profile {
             },
             egui::StrokeKind::Inside,
         );
-        icons::gear(p, settings.center(), gold);
+        icons::gear(
+            p,
+            settings.center(),
+            gold,
+            if self.desktop { 0.82 } else { 1. },
+        );
         if portrait {
             let picture = Rect::from_center_size(
                 r.left_center() + vec2(19., 0.),
@@ -1124,12 +1136,22 @@ impl Profile {
             );
             let clip = Rect::from_min_size(r.min + vec2(45., 0.), vec2(text_w, 46.));
             let p = p.with_clip_rect(clip);
-            p.galley(clip.left_top() + vec2(0., 1.), name, gold);
-            p.galley(
-                clip.left_bottom() - vec2(0., status.size().y + 1.),
-                status,
-                gold,
-            );
+            // Center visible glyphs with the avatar, independent of the plugin font's leading.
+            let (top, bottom) = if self.desktop
+                && name.mesh_bounds.is_positive()
+                && status.mesh_bounds.is_positive()
+            {
+                let height = name.mesh_bounds.height() + 3.5 + status.mesh_bounds.height();
+                let start = clip.center().y - height / 2.;
+                (
+                    start - name.mesh_bounds.top(),
+                    start + height - status.mesh_bounds.bottom(),
+                )
+            } else {
+                (clip.top() + 1., clip.bottom() - status.size().y - 1.)
+            };
+            p.galley(egui::pos2(clip.left(), top), name, gold);
+            p.galley(egui::pos2(clip.left(), bottom), status, gold);
         }
         b.clicked()
     }
@@ -1595,4 +1617,46 @@ fn desktop_drawer_preserves_footer_height_until_controller_input() {
     assert_eq!(social.footer_height(), LARGE_FOOTER);
     social.device = None;
     assert_eq!(social.footer_height(), closed);
+}
+
+#[test]
+fn desktop_profile_centers_text_on_the_gear() {
+    let ctx = Context::default();
+    for state in ["Online", "Invisible", "Offline"] {
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(320.);
+                let theme = Theme::default();
+                theme.apply_social(ui);
+                header(ui, &theme, false, |ui| {
+                    Profile {
+                        desktop: true,
+                        name: "Player".into(),
+                        state,
+                        avatar: None,
+                    }
+                    .paint(ui, &theme, false);
+                });
+            });
+        });
+        let mut lines = vec![];
+        let mut center = None;
+        for shape in out.shapes {
+            match shape.shape {
+                egui::Shape::Text(t)
+                    if matches!(t.galley.text(), "Player") || t.galley.text() == state =>
+                {
+                    lines.push(t.galley.mesh_bounds.translate(t.pos.to_vec2()));
+                }
+                egui::Shape::Rect(r) if r.rect.size() == vec2(34., 34.) => {
+                    center = Some(r.rect.center().y)
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(lines.len(), 2);
+        let gap = lines[1].top() - lines[0].bottom();
+        assert!((2.5..=4.5).contains(&gap));
+        assert!((lines[0].union(lines[1]).center().y - center.unwrap()).abs() <= 0.5);
+    }
 }

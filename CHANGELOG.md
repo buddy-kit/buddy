@@ -31,6 +31,8 @@
 
 ### Changed
 
+- Center the profile name and presence beside a smaller settings gear in the desktop Social header. Controller sizing stays the same.
+
 - Reduce Social drawer width, roster spacing and expanded footer height for mouse and keyboard while keeping handheld and controller targets unchanged.
 
 - Social uses a compact desktop roster and larger handheld targets, matching blue unread badges and device details for the current computer. Invisible has its own local color.

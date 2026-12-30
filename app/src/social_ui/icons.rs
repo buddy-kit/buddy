@@ -109,7 +109,7 @@ pub(super) fn people(p: &Painter, c: Pos2, color: Color32, size: f32) {
     ));
 }
 
-pub(super) fn gear(p: &Painter, c: Pos2, color: Color32) {
+pub(super) fn gear(p: &Painter, c: Pos2, color: Color32, scale: f32) {
     let teeth = [
         (-2., -10.2),
         (2., -10.2),
@@ -136,12 +136,12 @@ pub(super) fn gear(p: &Painter, c: Pos2, color: Color32) {
         (-5., -6.),
         (-3., -7.),
     ];
-    let stroke = Stroke::new(1.8_f32, color);
+    let stroke = Stroke::new(1.8_f32 * scale, color);
     p.add(egui::Shape::closed_line(
-        teeth.map(|(x, y)| c + vec2(x, y)).to_vec(),
+        teeth.map(|(x, y)| c + vec2(x, y) * scale).to_vec(),
         stroke,
     ));
-    p.circle_stroke(c, 3.5, stroke);
+    p.circle_stroke(c, 3.5 * scale, stroke);
 }
 
 const RIM: Color32 = Color32::from_rgb(185, 151, 87);
