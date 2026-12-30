@@ -380,6 +380,10 @@ impl Replica {
                         artwork.respond(self, msg);
                         continue;
                     }
+                    if let Some(body)=msg.bytes.strip_prefix(personal::AVATAR_PREFIX) {
+                        if let Ok(reply)=self.personal_avatar_response(&msg.peer,body){let _=msg.reply.send(reply);}
+                        continue;
+                    }
                     if let Some(body)=msg.bytes.strip_prefix(personal::PREFIX) {
                         if let Ok(reply)=self.personal_response(&msg.peer,body){let _=msg.reply.send(reply);}
                         continue;
