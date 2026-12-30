@@ -1,1 +1,3 @@
-Windows identity assets. `buddy.png` / `buddy.ico` are rasterizations of the repository's existing `site/favicon.svg` (game-independent Buddy brand). Known game fallbacks are only for legacy/missing artwork: the Dota 2 emblem from the installed game (Valve game art), and Ravenswatch plugin's published `data/app-icon.png`. Valid plugin-supplied `buddy-icon.png` always takes precedence. These assets do not change macOS or Linux identity.
+The Grimoire is the standalone Buddy identity. Use `buddy.png` for the runtime and Linux, `buddy.ico` for Windows, `AppIcon.icns` for macOS and `site/grimoire.png` for the website.
+
+Known game fallbacks are only for legacy/missing artwork: the Dota 2 emblem from the installed game (Valve game art), and Ravenswatch plugin's published `data/app-icon.png`. Valid plugin-supplied `buddy-icon.png` always takes precedence.

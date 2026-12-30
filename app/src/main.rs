@@ -1742,7 +1742,7 @@ fn main() -> eframe::Result<()> {
         identity::windows_window_icon(selected.map(|p| p.manifest.id.as_str()), selected)
     };
     #[cfg(not(target_os = "windows"))]
-    let startup_icon = egui::IconData::default();
+    let startup_icon = identity::buddy_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(startup_icon)

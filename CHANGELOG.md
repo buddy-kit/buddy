@@ -4,6 +4,8 @@
 
 ### Added
 
+- Recognize Buddy by its Grimoire icon on the desktop and website. Active games keep their own icons.
+
 - Open a plugin-provided build while watching a shared replay. Return to the replay or import a private copy.
 - Jump from a build to a matching replay already shared in the conversation. Sharing a build alone keeps the recording private.
 - Let plugins choose card sections, artwork namespaces, lead cells and inventory layout.
