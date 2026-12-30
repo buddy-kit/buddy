@@ -74,6 +74,7 @@ pub struct ChatUi {
     pub device: Option<crate::pad::Device>,
     pub glyphs: Option<egui::TextureId>,
     builds: BTreeMap<String, Option<build_view::Preview>>,
+    pub pointer: bool,
     pub gamepad: bool,
     pub active_game: String,
     pub profile: crate::social_ui::drawer::Profile,
@@ -116,6 +117,7 @@ impl Default for ChatUi {
             device: None,
             glyphs: None,
             builds: Default::default(),
+            pointer: false,
             gamepad: false,
             active_game: String::new(),
             profile: Default::default(),
@@ -670,7 +672,7 @@ impl ChatUi {
                     let selected = self.inline
                         && self.panel.in_history()
                         && self.panel.selected.as_ref() == Some(&m.id);
-                    let highlight = selected
+                    let highlight = (selected && !self.pointer)
                         || self
                             .highlighted
                             .as_ref()

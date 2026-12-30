@@ -102,11 +102,15 @@ impl Pad {
         for event in &raw.events {
             match event {
                 egui::Event::PointerMoved(pos) => {
-                    if self.pointer.is_some_and(|p| p.distance(*pos) > 2.) {
+                    // Accumulate slow movement while ignoring stationary pointer jitter.
+                    let anchor = self.pointer.get_or_insert(*pos);
+                    if anchor.distance(*pos) > 2. {
                         self.keyboard = true;
                         self.mouse = true;
                     }
-                    self.pointer = Some(*pos);
+                    if self.mouse {
+                        *anchor = *pos;
+                    }
                 }
                 egui::Event::Key { pressed: true, .. }
                 | egui::Event::Paste(_)
@@ -539,4 +543,22 @@ fn networking_pad_moves_one_control_at_a_time_and_cancels() {
         delay <= Duration::from_millis(33),
         "Idle controller poll delay {delay:?}"
     );
+}
+
+#[test]
+fn slow_pointer_motion_takes_over_from_navigation() {
+    let mut pad = Pad {
+        initialized: true,
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    for x in 0..=3 {
+        let mut raw = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::PointerMoved(egui::pos2(x as f32, 0.))],
+            ..Default::default()
+        };
+        pad.poll(&ctx, &mut raw, true);
+        assert_eq!(pad.mouse, x == 3);
+    }
 }

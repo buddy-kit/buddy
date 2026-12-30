@@ -48,6 +48,8 @@
 
 ### Fixed
 
+- Show a single highlight in Friends and Devices. Mouse hover takes over from navigation, and the outlined selection returns with controller input.
+
 - Keep controller navigation responsive on idle Networking screens. Show the selected mode with a filled row and use an outline for focus, without a font-dependent checkmark.
 
 - Add friend and Add device now underline the character that Up and Down change. Tab and the triggers switch between the code field and Copy or Retry without losing a partial code.
