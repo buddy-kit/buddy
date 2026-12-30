@@ -438,7 +438,7 @@ fn build_preview_does_not_import_on_open_or_cancel() -> anyhow::Result<()> {
     assert_eq!(preview.details.groups[1].0, "Supplies");
     assert_eq!(preview.details.groups[1].1[0].value, "Potion ×3");
     let ctx = egui::Context::default();
-    let mut step = |key| {
+    let step = |preview: &mut Preview, key| {
         let mut close = false;
         let _ = ctx.run(
             egui::RawInput {
@@ -468,10 +468,22 @@ fn build_preview_does_not_import_on_open_or_cancel() -> anyhow::Result<()> {
         );
         close
     };
-    assert!(!step(Key::Enter));
-    assert!(step(Key::Escape));
+    assert!(!step(&mut preview, Key::Enter));
+    assert!(!step(&mut preview, Key::F9));
+    assert!(step(&mut preview, Key::Escape));
+    let mut linked = preview.clone();
+    let mut source = card.clone();
+    source.format = "example-run".into();
+    linked.source = Some(source);
+    assert!(step(&mut linked, Key::F9));
+    assert!(linked.open_source);
+    linked.reset();
+    assert!(!step(&mut linked, Key::Enter));
+    assert!(!step(&mut linked, Key::ArrowRight));
+    assert!(step(&mut linked, Key::Enter));
+    assert!(linked.open_source);
     assert!(!root.join("builds").exists());
-    assert!(step(Key::Enter));
+    assert!(step(&mut preview, Key::Enter));
     preview.import(root)?;
     assert_eq!(std::fs::read_dir(root.join("builds/example"))?.count(), 1);
     card.plugin_id = "other".into();
