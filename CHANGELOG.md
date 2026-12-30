@@ -48,6 +48,8 @@
 
 ### Fixed
 
+- Center each line of wrapped Social quick replies within its button.
+
 - Center desktop chat controls and keep the message field and its border visible as drafts grow.
 
 - Show a single highlight in Friends and Devices. Mouse hover takes over from navigation, and the outlined selection returns with controller input.
