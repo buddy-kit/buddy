@@ -26,10 +26,12 @@
 - The footer pairs a Social icon with a body-font game switcher and shows Buddy, active plugin and API versions.
 - Friend conversations show messages and replay or build previews across games, even without the matching plugin. Only opening a full share requires a compatible viewer.
 
-- Private build Buddy 0.4.0-rc8, changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
+- Private build Buddy 0.4.0-rc9, changed SDK/network/report crates 0.2.0-rc1. Native plugin API 1 is retained through optional capability negotiation; the profile/chat wire requires updated peers for new social features.
 - Game cards have explicitly bounded rows, an in-header View game action, six inventory slots where recorded and labeled chart plots.
 
 ### Fixed
+
+- Add friend and Add device now underline the character that Up and Down change. Tab and the shoulder buttons switch between the code field and Copy or Retry without losing a partial code.
 
 - Private device sync now refreshes the sender’s status and platform icon even with the viewer closed. Rapid presence changes wait for the previous Social worker to exit.
 - Social retains its height across page changes and keeps pairing codes visible. Controller focus skips disabled rows and Back discards a pending chat draft at confirmation.

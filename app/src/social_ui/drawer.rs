@@ -1347,6 +1347,23 @@ fn action_pages_remeasure_after_short_lists_and_keep_device_code_focus() {
         frame(&mut social, None);
         assert_eq!(ctx.memory(|m| m.focused()), Some(focused));
         assert_eq!(social.device_code.len(), 1);
+        let draft = social.device_code.clone();
+        frame(&mut social, Some(Key::Tab));
+        frame(&mut social, None);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(invite_action_id()));
+        frame(&mut social, Some(Key::Tab));
+        frame(&mut social, None);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focused));
+        assert_eq!(social.device_code, draft);
+        frame(&mut social, Some(Key::ArrowLeft));
+        assert!(social.device_code.is_empty());
+        frame(&mut social, Some(Key::ArrowLeft));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(invite_action_id()));
+        frame(&mut social, Some(Key::ArrowDown));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(focused));
+        assert!(social.device_code.is_empty());
+        frame(&mut social, Some(Key::Escape));
+        assert!(social.roster_active());
         social.enter_page(Page::Settings);
         for _ in 0..4 {
             frame(&mut social, None);

@@ -127,6 +127,12 @@ your profile. Invisible uses its own local color while friends see you offline.
 Back leaves the current page or discards a pending send confirmation. Choose
 Edit to resume that draft. Mouse input hides the shortcut strip.
 
+In Add friend and Add device, Up and Down change the underlined character.
+Right adds the next character and Left deletes the current one. Use Tab or
+either shoulder button to switch between the field and Copy or Retry.
+Left on an empty field also moves to that action. Down returns to the field.
+Circle, B on Xbox or Escape returns to the list without submitting the code.
+
 Both footers reserve 36 points when closed and 52 while Social is open.
 Desktop lists use closer spacing with a keyboard or mouse. Controllers and
 Gamescope keep the larger targets. Long lists scroll within the window.

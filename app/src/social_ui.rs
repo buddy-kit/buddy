@@ -525,6 +525,7 @@ impl Social {
                     invite_row(
                         ui,
                         s.invite.as_ref(),
+                        self.friend_code.is_empty(),
                         s.busy,
                         || c.publish(),
                         &mut self.error,
@@ -564,6 +565,7 @@ impl Social {
                     invite_row(
                         ui,
                         s.invite.as_ref(),
+                        self.device_code.is_empty(),
                         s.busy || !s.ready,
                         || c.send(DeviceCommand::Invite),
                         &mut self.error,
@@ -646,9 +648,42 @@ fn social_button(ui: &mut egui::Ui, badge: bool, active: bool) -> egui::Response
 fn err(result: anyhow::Result<()>) -> String {
     result.err().map(|e| e.to_string()).unwrap_or_default()
 }
+fn code_id() -> egui::Id {
+    egui::Id::new("buddy-invitation-editor")
+}
+
+fn invite_action_id() -> egui::Id {
+    egui::Id::new("buddy-invitation-action")
+}
+
+// Both shoulders arrive as Tab. Keep focus inside this form when the code is incomplete.
+fn invite_navigation(ui: &egui::Ui, available: bool, empty: bool) {
+    use egui::{Key, Modifiers};
+    let action = invite_action_id();
+    let editing = ui.memory(|m| m.has_focus(code_id()));
+    let on_action = ui.memory(|m| m.has_focus(action));
+    let switch = ui.input_mut(|i| {
+        i.consume_key(Modifiers::NONE, Key::Tab)
+            || i.consume_key(Modifiers::SHIFT, Key::Tab)
+            || (editing && empty && i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            || (on_action && i.consume_key(Modifiers::NONE, Key::ArrowDown))
+    });
+    if switch || (on_action && !available) {
+        ui.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(if editing && available {
+                action
+            } else {
+                code_id()
+            });
+        });
+    }
+}
+
 fn invite_row(
     ui: &mut egui::Ui,
     invite: Option<&Published>,
+    empty: bool,
     busy: bool,
     create: impl FnOnce() -> anyhow::Result<()>,
     error: &mut String,
@@ -659,6 +694,7 @@ fn invite_row(
     let p = ui.painter();
     let ink = ui.visuals().hyperlink_color;
     let active = invite.filter(|v| v.valid());
+    invite_navigation(ui, active.is_some() || !busy, empty);
     let button = egui::Rect::from_center_size(r.right_center() - vec2(51., 0.), vec2(102., 42.));
     let compact = r.width() < 350.;
     let start = r.left_center() + vec2(if compact { 0. } else { 82. }, 0.);
@@ -687,7 +723,7 @@ fn invite_row(
         return;
     }
     let label = if active.is_some() { "Copy" } else { "Retry" };
-    let b = ui.interact(button, ui.id().with("invite-action"), Sense::click());
+    let b = ui.interact(button, invite_action_id(), Sense::click());
     b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let p = ui.painter();
     if b.hovered() || b.has_focus() {
@@ -806,18 +842,13 @@ fn controller_can_build_and_correct_invitation() {
 }
 fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(234., 38.), egui::Sense::hover());
-    let r = ui.interact(
-        rect,
-        egui::Id::new("buddy-invitation-editor"),
-        egui::Sense::click(),
-    );
+    let r = ui.interact(rect, code_id(), egui::Sense::click());
     if r.clicked() || focus {
         r.request_focus();
     }
     let mut chars: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
     let mut enter = false;
     if r.has_focus() {
-        let tab = ui.input(|i| i.key_pressed(egui::Key::Tab));
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 r.id,
@@ -827,9 +858,7 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
                     ..Default::default()
                 },
             );
-            if !tab {
-                m.move_focus(egui::FocusDirection::None);
-            }
+            m.move_focus(egui::FocusDirection::None);
         });
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new("buddy-code-input"), true));
@@ -891,7 +920,7 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     let v: Vec<_> = chars.chars().collect();
     for i in 0..8 {
         let x = rect.left() + 14. + i as f32 * 28. + if i >= 4 { 10. } else { 0. };
-        let active = r.has_focus() && i == v.len().min(7);
+        let active = r.has_focus() && i == v.len().saturating_sub(1);
         let fill = if active {
             ui.visuals().selection.stroke.color
         } else {
@@ -937,6 +966,54 @@ fn check_button(ui: &mut egui::Ui) -> egui::Response {
     ));
     r
 }
+#[test]
+fn invitation_underline_tracks_the_letter_changed_by_arrows() {
+    use egui::{Context, Event, Key::*, Shape};
+    let ctx = Context::default();
+    let mut code = String::new();
+    let mut frame = |key| {
+        let mut input = egui::RawInput::default();
+        for pressed in [true, false] {
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+        }
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                code_edit(ui, &mut code, true);
+            });
+        });
+        let lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::LineSegment { stroke, .. } => Some(stroke.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 8);
+        (code.clone(), lines.iter().position(|w| *w == 2.))
+    };
+    for (key, expected, slot) in [
+        (ArrowUp, "A", 0),
+        (ArrowDown, "9", 0),
+        (ArrowRight, "9A", 1),
+        (ArrowUp, "9B", 1),
+        (ArrowLeft, "9", 0),
+        (Backspace, "", 0),
+    ] {
+        assert_eq!(frame(key), (expected.into(), Some(slot)));
+    }
+    for i in 0..8 {
+        assert_eq!(frame(ArrowRight).1, Some(i));
+    }
+    assert_eq!(frame(ArrowUp), ("AAAA-AAAB".into(), Some(7)));
+}
+
 #[test]
 fn eight_character_code_entry() {
     assert_eq!(formatted_code(" abcd efgh "), "ABCD-EFGH");
