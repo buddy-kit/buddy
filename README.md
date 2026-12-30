@@ -15,7 +15,7 @@ All are sibling checkouts during development.
 Download [Buddy for Windows, Linux or macOS](https://github.com/buddy-kit/buddy/releases/latest).
 Choose the Windows setup executable, Linux x64 ZIP or Arch package, or the DMG for your Mac’s processor. Compare the downloaded file with the release’s `SHA256SUMS`.
 
-Open **Your games**, select **Refresh**, then install and open a game. Buddy reopens your last game on startup. Use the bottom game menu to switch games or return to **Plugin Manager**. Press both sticks together to open the menu with a controller. Use the D-pad to move, shoulders to cycle focus, the south button to select and east to go back. Text fields still require text input. See [controller and theme support](docs/plugin-ui.md#optional-game-picker-theme).
+Open **Your games**, select **Refresh**, then install and open a game. Buddy reopens your last game on startup. Use the bottom game menu to switch games or return to **Plugin Manager**. Press Options, Menu or + to open Social. Use the bumpers to switch between Social and Plugins, the triggers to change tabs and the D-pad to move. Select with the south button and go back with the east button. Click the right stick for help. Text fields still require text input. See [controller and theme support](docs/plugin-ui.md#optional-game-picker-theme).
 
 ## Networking
 
@@ -111,7 +111,7 @@ keys local. Existing plugins keep their own identity until they opt in.
   `answer_pair`. Keep the replica worker running on both ends. Validate the
   requesting ID on screen. Codes expire in five minutes. Friend profiles and
   private device trust are independent.
-- With matching Buddy hosts, plugins can opt into [personal groups](docs/plugin-sync.md#personal-groups). Each paired computer can introduce your other devices and change settings on a selected gaming machine. Use **Social → Friends** for people outside that circle. Open Social with **R3** or **F7**.
+- With matching Buddy hosts, plugins can opt into [personal groups](docs/plugin-sync.md#personal-groups). Each paired computer can introduce your other devices and change settings on a selected gaming machine. Use **Social → Friends** for people outside that circle. Open Social with **Options**, **Menu**, **+** or **F7**.
 - For legacy per-game access, read `trusted_devices` to offer a previously approved device in another game.
   The registry also recognizes confirmed pairs in participating games when
   their shared entry is missing. Pending pairs and directional grants stay

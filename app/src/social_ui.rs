@@ -184,6 +184,8 @@ enum Tab {
 }
 pub struct Social {
     pub mouse: bool,
+    pub picker: Option<usize>,
+    pub extra: Option<egui::TextureId>,
     pub glyphs: Option<egui::TextureId>,
     friends: Option<Controller>,
     stopping: Option<std::thread::JoinHandle<()>>,
@@ -233,6 +235,8 @@ impl Default for Social {
             friend_code: String::new(),
             device_code: String::new(),
             mouse: false,
+            picker: None,
+            extra: None,
             glyphs: None,
             friend_name: String::new(),
             last_pending: None,
@@ -435,7 +439,7 @@ impl Social {
         theme: &Theme,
         installed: &[plugins::Installed],
     ) -> Option<crate::chat_ui::OpenShared> {
-        if self.chat.profile_settings {
+        if self.picker.is_some() || self.chat.profile_settings {
             return None;
         }
         let was_chat = self.chat.modal();
@@ -463,19 +467,32 @@ impl Social {
             usize::from(self.last_pending.is_some()) + usize::from(self.pending_device.is_some());
         let total = self.chat.unread_count();
         let show_badge = total + pending > 0;
-        let response = social_button(ui, show_badge, self.expanded())
-            .on_hover_text(format!("Friends and devices • {total} unread • R3 / F7"));
+        if self.device.is_some() {
+            if self.expanded() {
+                self.bumper(ui, false);
+            } else {
+                self.menu_hint(ui);
+            }
+        }
+        let response = social_button(ui, show_badge, self.expanded() && self.picker.is_none())
+            .on_hover_text(format!("Friends and devices • {total} unread • F7"));
         if show_badge {
             let pos = egui::pos2(response.rect.right() - 23., response.rect.center().y);
             paint_badge(ui, pos, total + pending);
         }
         if response.clicked() {
-            self.toggle();
+            if self.picker.is_some() {
+                self.change_section(0);
+            } else if self.expanded() {
+                self.dismiss();
+            } else {
+                self.toggle();
+            }
             if total > 0 {
                 self.tab = Tab::Friends;
             }
         }
-        self.drawer_ui(ui.ctx(), theme, mode)
+        self.picker.is_none() && self.drawer_ui(ui.ctx(), theme, mode)
     }
     pub fn take_network_change(&mut self) -> Option<bool> {
         self.offline_change.take()

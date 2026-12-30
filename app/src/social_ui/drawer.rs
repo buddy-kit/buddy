@@ -29,9 +29,10 @@ pub(crate) fn panel(
     ctx: &Context,
     theme: &Theme,
     id: &'static str,
-    compact: bool,
+    controller: bool,
     contents: impl FnOnce(&mut Ui),
 ) -> bool {
+    let compact = !controller && !crate::gamescope();
     let area =
         egui::Modal::default_area(egui::Id::new(id)).anchor(Align2::LEFT_BOTTOM, vec2(0., -FOOTER));
     let frame = theme
@@ -79,6 +80,9 @@ pub(crate) fn panel(
                 })
                 .response
                 .rect;
+            if !controller {
+                return;
+            }
             let c = theme.social.highlight.unwrap_or(frame.stroke.color);
             ui.painter().hline(
                 r.left()..=r.right() - 12.,
@@ -224,7 +228,37 @@ impl Social {
         self.error.clear();
     }
     pub fn expanded(&self) -> bool {
-        self.active() || self.chat_modal()
+        self.picker.is_some() || self.active() || self.chat_modal()
+    }
+    pub fn dismiss(&mut self) {
+        self.picker = None;
+        self.chat.close_inline();
+        self.drawer.open = true;
+        self.toggle();
+    }
+    pub fn change_section(&mut self, current: usize) {
+        if self.picker.take().is_none() {
+            self.picker = Some(current);
+        } else if !self.expanded() {
+            self.toggle();
+        }
+    }
+    pub fn help_title(&self) -> &'static str {
+        if self.picker.is_some() {
+            "Plugins"
+        } else if self.chat_modal() {
+            "Chat"
+        } else if self.invite_active() {
+            "Pairing"
+        } else if self.settings_active() {
+            "Social settings"
+        } else if self.roster_active() {
+            "Friends & Devices"
+        } else if self.active() {
+            "Details"
+        } else {
+            "Plugin Manager"
+        }
     }
     fn profile(&mut self, ui: &mut Ui, theme: &Theme, mode: NetworkMode, list: bool) {
         let selected = list && self.drawer.selected[self.tab as usize].as_deref() == Some(GEAR);
@@ -260,7 +294,12 @@ impl Social {
         }
     }
     pub(super) fn profile_from_chat(&mut self) {
-        self.enter_page(Page::Settings);
+        if let Some(id) = self.chat.friend_details.take() {
+            self.tab = Tab::Friends;
+            self.enter_page(Page::Contact(id));
+        } else {
+            self.enter_page(Page::Settings);
+        }
     }
     fn back_to_list(&mut self) {
         self.enter_page(Page::List);
@@ -316,51 +355,57 @@ impl Social {
             });
         }
         let mut network = false;
-        let compact = self.device.is_none() && !crate::gamescope();
-        let dismissed = panel(ctx, theme, "buddy-social-drawer", compact, |ui| {
-            let max_h =
-                (ctx.content_rect().height() - 88. - if self.error.is_empty() { 0. } else { 30. })
-                    .max(156.);
-            let list = self.drawer.page == Page::List;
-            if header(ui, theme, !list, |ui| self.profile(ui, theme, mode, list)) {
-                self.back_to_list();
-            }
-            if list {
-                network = self.list(ui, theme, mode, max_h);
-            } else {
-                ui.add_space(8.);
-                let mut scroll = egui::ScrollArea::vertical().id_salt((
-                    "social-action",
-                    &self.drawer.page,
-                    self.tab as usize,
-                ));
-                if entering {
-                    scroll = scroll.vertical_scroll_offset(0.);
+        let dismissed = panel(
+            ctx,
+            theme,
+            "buddy-social-drawer",
+            self.device.is_some(),
+            |ui| {
+                let max_h = (ctx.content_rect().height()
+                    - 88.
+                    - if self.error.is_empty() { 0. } else { 30. })
+                .max(156.);
+                let list = self.drawer.page == Page::List;
+                if header(ui, theme, !list, |ui| self.profile(ui, theme, mode, list)) {
+                    self.back_to_list();
                 }
-                scroll
-                    .max_height((max_h - 90.).max(80.))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        match &self.drawer.page {
-                            Page::List => {}
-                            Page::Invite => self.add_contents(ui),
-                            Page::Settings => network = self.preferences(ui, mode),
-                            Page::Contact(id) | Page::Confirm(id) => {
-                                let id = id.clone();
-                                self.details(ui, id);
+                if list {
+                    network = self.list(ui, theme, mode, max_h);
+                } else {
+                    ui.add_space(8.);
+                    let mut scroll = egui::ScrollArea::vertical().id_salt((
+                        "social-action",
+                        &self.drawer.page,
+                        self.tab as usize,
+                    ));
+                    if entering {
+                        scroll = scroll.vertical_scroll_offset(0.);
+                    }
+                    scroll
+                        .max_height((max_h - 90.).max(80.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            match &self.drawer.page {
+                                Page::List => {}
+                                Page::Invite => self.add_contents(ui),
+                                Page::Settings => network = self.preferences(ui, mode),
+                                Page::Contact(id) | Page::Confirm(id) => {
+                                    let id = id.clone();
+                                    self.details(ui, id);
+                                }
                             }
-                        }
-                        super::super::follow_focus(ui);
-                    });
-            }
-            if !self.error.is_empty() {
-                ui.add(
-                    egui::Label::new(RichText::new(&self.error).color(Color32::LIGHT_RED))
-                        .truncate(),
-                )
-                .on_hover_text(&self.error);
-            }
-        });
+                            super::super::follow_focus(ui);
+                        });
+                }
+                if !self.error.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(&self.error).color(Color32::LIGHT_RED))
+                            .truncate(),
+                    )
+                    .on_hover_text(&self.error);
+                }
+            },
+        );
         if dismissed {
             self.toggle();
         }
@@ -390,7 +435,7 @@ impl Social {
             let w = if let Some(pad) = self.device {
                 let gap = ((full - 80. - 286.) / 3.).max(2.);
                 ui.spacing_mut().item_spacing.x = gap;
-                change |= icons::shoulder(ui, self.glyphs, pad, false);
+                change |= icons::trigger(ui, self.extra, pad, false);
                 (full - 80. - 3. * gap) / 2.
             } else {
                 (full - ui.spacing().item_spacing.x) / 2.
@@ -459,18 +504,19 @@ impl Social {
                 change |= response.clicked() && !active;
             }
             if let Some(pad) = self.device {
-                change |= icons::shoulder(ui, self.glyphs, pad, true);
+                change |= icons::trigger(ui, self.extra, pad, true);
             }
         });
         ui.add_space(if compact { 4. } else { 11. });
         let ctx = ui.ctx().clone();
         let press = |k| ctx.input(|i| i.key_pressed(k));
-        if change
-            || press(Key::PageUp)
-            || press(Key::PageDown)
-            || press(Key::ArrowLeft)
-            || press(Key::ArrowRight)
-        {
+        if press(Key::F8) {
+            self.enter_page(Page::Settings);
+            ctx.request_repaint();
+            return false;
+        }
+        change |= press(Key::PageUp) || press(Key::PageDown);
+        if change {
             self.tab = if self.tab == Tab::Friends {
                 Tab::Devices
             } else {
@@ -566,7 +612,7 @@ impl Social {
                     }
                     if r.clicked() || (active && accept) {
                         action = Some(item);
-                    } else if r.secondary_clicked() || (active && press(Key::F8)) {
+                    } else if r.secondary_clicked() {
                         self.drawer.selected[idx] = Some(item.id.clone());
                         self.enter_page(Page::Contact(item.id.clone()));
                     }
@@ -792,7 +838,10 @@ impl Social {
                 self.error = err(c.send(DeviceCommand::Forget(id)));
             }
         }
-        self.drawer.page = Page::List;
+        if yes && people && confirm {
+            self.chat.close_inline();
+        }
+        self.back_to_list();
     }
 
     fn preferences(&mut self, ui: &mut Ui, mode: NetworkMode) -> bool {
@@ -1021,7 +1070,7 @@ impl Profile {
         b.clicked()
     }
 }
-pub(crate) fn title(ui: &mut Ui, name: &str, color: Color32, caption: &str) {
+pub(crate) fn title(ui: &mut Ui, name: &str, color: Color32, caption: &str) -> Rect {
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
     let p = ui.painter();
     let ink = ui.visuals().text_color();
@@ -1064,6 +1113,7 @@ pub(crate) fn title(ui: &mut Ui, name: &str, color: Color32, caption: &str) {
         ],
         Stroke::new(1_f32, gold),
     ));
+    heading
 }
 fn device_card(ui: &mut Ui, name: &str, info: DeviceHint) {
     use buddy_widgets::connections::Device;
@@ -1082,13 +1132,12 @@ fn device_card(ui: &mut Ui, name: &str, info: DeviceHint) {
         line,
         egui::StrokeKind::Inside,
     );
-    let icon = Rect::from_center_size(r.left_center() + vec2(52., 0.), vec2(78., 78.));
+    p.circle_filled(r.left_center() + vec2(18., 0.), 6., info.color());
     info.kind.paint(
         p,
-        Rect::from_center_size(icon.center(), vec2(66., 66.)),
+        Rect::from_center_size(r.left_center() + vec2(67., 0.), vec2(66., 66.)),
         ink,
     );
-    presence(p, icon, info.color());
     let label = match info.kind {
         Device::SteamDesktop => "SteamOS · Desktop",
         Device::SteamHandheld => "SteamOS · Handheld",
@@ -1103,14 +1152,14 @@ fn device_card(ui: &mut Ui, name: &str, info: DeviceHint) {
     let area = r.shrink(10.);
     let p = p.with_clip_rect(area);
     p.text(
-        r.left_center() + vec2(105., -15.),
+        r.left_center() + vec2(113., -15.),
         Align2::LEFT_CENTER,
         name,
         FontId::new(24., family),
         ink,
     );
     p.text(
-        r.left_center() + vec2(105., 17.),
+        r.left_center() + vec2(113., 17.),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(16.),
@@ -1198,7 +1247,8 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
     if active {
         outline(ui, r);
     }
-    let center = r.left_center() + vec2(if compact { 34. } else { 44. }, 0.);
+    let inset = if people { 0. } else { 20. };
+    let center = r.left_center() + vec2(inset + if compact { 34. } else { 44. }, 0.);
     let rect = Rect::from_center_size(center, egui::Vec2::splat(if compact { 42. } else { 54. }));
     if people {
         p.rect_filled(rect, 10., ui.visuals().extreme_bg_color);
@@ -1222,10 +1272,14 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
         "Offline" => OFFLINE,
         _ => gold,
     };
-    presence(p, rect, color);
+    if people {
+        presence(p, rect, color);
+    } else {
+        p.circle_filled(r.left_center() + vec2(18., 0.), 6., color);
+    }
     let right = r.right() - if item.count > 0 { 51. } else { 12. };
     let area = Rect::from_min_max(
-        r.min + vec2(if compact { 67. } else { 87. }, 0.),
+        r.min + vec2(inset + if compact { 67. } else { 87. }, 0.),
         egui::pos2(right, r.bottom()),
     );
     let name = TextStyle::Heading.resolve(ui.style());
@@ -1278,6 +1332,12 @@ fn roster_tracks_contacts_across_tabs_and_rejects_self_removal() {
         let _ = ctx.run(raw, |ctx| {
             social.drawer_ui(ctx, &Theme::default(), NetworkMode::Standalone);
         });
+        if key == Key::F8 {
+            assert!(social.settings_active());
+        }
+        if key == Key::Enter {
+            assert!(matches!(social.drawer.page, Page::Contact(_)));
+        }
         (
             social.tab == Tab::Devices,
             social.roster_active(),
@@ -1290,8 +1350,9 @@ fn roster_tracks_contacts_across_tabs_and_rejects_self_removal() {
         assert_eq!(step(Key::Escape), (true, true, Some(LOCAL.into())));
     }
     assert_eq!(step(Key::ArrowDown), (true, true, Some(ADD.into())));
-    assert!(!step(Key::ArrowLeft).0);
+    assert!(step(Key::ArrowLeft).0);
     assert_eq!(step(Key::ArrowRight), (true, true, Some(ADD.into())));
+    assert!(!step(Key::PageUp).0);
     assert!(!step(Key::Escape).1);
 }
 

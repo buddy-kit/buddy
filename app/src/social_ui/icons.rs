@@ -6,8 +6,8 @@ use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, U
 /// A preview owns its temporary artwork, including late arrivals from paired devices.
 pub(crate) struct Prompts {
     dir: Option<tempfile::TempDir>,
-    rows: [Option<egui::TextureHandle>; 5],
-    retry: [std::time::Instant; 5],
+    rows: [Option<egui::TextureHandle>; 10],
+    retry: [std::time::Instant; 10],
 }
 
 impl Prompts {
@@ -19,7 +19,7 @@ impl Prompts {
         Self {
             dir,
             rows: Default::default(),
-            retry: [std::time::Instant::now(); 5],
+            retry: [std::time::Instant::now(); 10],
         }
     }
 
@@ -28,6 +28,17 @@ impl Prompts {
         ctx: &egui::Context,
         device: Option<Device>,
     ) -> Option<egui::TextureId> {
+        self.load(ctx, device, false)
+    }
+    pub fn load(
+        &mut self,
+        ctx: &egui::Context,
+        device: Option<Device>,
+        extra: bool,
+    ) -> Option<egui::TextureId> {
+        if extra && device.is_none() {
+            return None;
+        }
         let i = match device {
             None => 0,
             Some(Device::PlayStation) => 1,
@@ -35,6 +46,9 @@ impl Prompts {
             Some(Device::Xbox) => 3,
             Some(Device::Switch) => 4,
         };
+        let (width, suffix) = if extra { (256, ".extra") } else { (640, "") };
+        let path = self.dir.as_ref()?.path().join(format!("{i}{suffix}.rgba"));
+        let i = if extra { i + 5 } else { i };
         if let Some(t) = &self.rows[i] {
             return Some(t.id());
         }
@@ -43,12 +57,11 @@ impl Prompts {
             return None;
         }
         self.retry[i] = now + std::time::Duration::from_secs(2);
-        let path = self.dir.as_ref()?.path().join(format!("{i}.rgba"));
-        let data = crate::theme::asset(&path, 640 * 64 * 4)?;
-        if data.len() != 640 * 64 * 4 {
+        let data = crate::theme::asset(&path, (width * 64 * 4) as u64)?;
+        if data.len() != width * 64 * 4 {
             return None;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([640, 64], &data);
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, 64], &data);
         let texture = ctx.load_texture(
             format!("social-controls-{i}"),
             image,
@@ -135,7 +148,12 @@ const RIM: Color32 = Color32::from_rgb(185, 151, 87);
 const INK: Color32 = Color32::from_rgb(24, 22, 20);
 const PAPER: Color32 = Color32::from_rgb(255, 238, 211);
 
-pub(super) fn shoulder(
+pub(crate) fn extra_glyph(p: &Painter, t: egui::TextureId, r: Rect, slot: usize) {
+    let uv = Rect::from_min_size(egui::pos2(slot as f32 * 0.25, 0.), vec2(0.25, 1.)).shrink(0.0007);
+    p.image(t, r, uv, Color32::WHITE);
+}
+
+pub(super) fn trigger(
     ui: &mut Ui,
     texture: Option<egui::TextureId>,
     pad: Device,
@@ -143,12 +161,12 @@ pub(super) fn shoulder(
 ) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(40., 40.), egui::Sense::click());
     let label = match pad {
-        Device::Xbox => ["LB", "RB"],
-        Device::Switch => ["L", "R"],
-        _ => ["L1", "R1"],
+        Device::Xbox => ["LT", "RT"],
+        Device::Switch => ["ZL", "ZR"],
+        _ => ["L2", "R2"],
     }[right as usize];
     if let Some(t) = texture {
-        glyph(ui.painter(), t, r.center(), 8 + right as usize, 40.);
+        extra_glyph(ui.painter(), t, r, right as usize);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         return response.clicked();
     }
@@ -179,7 +197,7 @@ pub(super) fn shoulder(
 }
 
 #[derive(Copy, Clone)]
-enum Action {
+pub(crate) enum Action {
     Open,
     Back,
     Options,
@@ -189,7 +207,13 @@ enum Action {
     Delete,
 }
 impl Action {
-    fn paint(self, ui: &Ui, center: Pos2, pad: Option<Device>, texture: Option<egui::TextureId>) {
+    pub(crate) fn paint(
+        self,
+        ui: &Ui,
+        center: Pos2,
+        pad: Option<Device>,
+        texture: Option<egui::TextureId>,
+    ) {
         if let Some(t) = texture {
             let p = ui.painter();
             if matches!(self, Self::Browse) {
@@ -340,12 +364,34 @@ impl Action {
 }
 
 impl Social {
+    pub fn bumper(&self, ui: &mut Ui, right: bool) {
+        let Some(pad) = self.device else { return };
+        if let Some(t) = self.glyphs {
+            let (r, _) = ui.allocate_exact_size(vec2(34., 34.), egui::Sense::hover());
+            glyph(ui.painter(), t, r.center(), 8 + right as usize, 34.);
+        } else {
+            ui.label(pad.bumpers()[right as usize]);
+        }
+    }
+
+    pub fn menu_hint(&self, ui: &mut Ui) {
+        let Some(pad) = self.device else { return };
+        if let Some(t) = self.extra {
+            let (r, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
+            extra_glyph(ui.painter(), t, r, 2);
+        } else {
+            ui.label(pad.menu());
+        }
+    }
+
     pub fn guide(&self, ui: &mut Ui) {
         use Action::*;
         if self.mouse {
             return;
         }
-        let hints: &[(Action, &str)] = if self.invite_active() && self.device.is_some() {
+        let hints: &[(Action, &str)] = if self.picker.is_some() {
+            &[(Browse, "Browse"), (Open, "Open"), (Back, "Close")]
+        } else if self.invite_active() && self.device.is_some() {
             &[
                 (Browse, "Letter"),
                 (Next, "Next"),
@@ -366,7 +412,7 @@ impl Social {
         } else if self.roster_active() {
             &[
                 (Browse, "Browse"),
-                (Options, "Options"),
+                (Options, "Settings"),
                 (Open, "Open"),
                 (Back, "Close"),
             ]
@@ -429,5 +475,8 @@ fn prompt_families_require_a_complete_strip() {
         prompts.retry[i] = std::time::Instant::now();
         let texture = prompts.texture(&ctx, pad).unwrap();
         assert_eq!(prompts.rows[i].as_ref().unwrap().id(), texture);
+        let path = dir.join(format!("{i}.extra.rgba"));
+        std::fs::write(&path, vec![255; 256 * 64 * 4]).unwrap();
+        assert_eq!(prompts.load(&ctx, pad, true).is_some(), pad.is_some());
     }
 }

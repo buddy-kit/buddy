@@ -299,7 +299,7 @@ impl ChatUi {
             ctx,
             theme,
             "buddy-conversation",
-            !self.gamepad && !crate::gamescope(),
+            self.gamepad,
             |ui| {
                 ui.set_height((ctx.content_rect().height() - 88.).clamp(280., 470.));
                 close |= crate::social_ui::drawer::header(ui, theme, true, |ui| {

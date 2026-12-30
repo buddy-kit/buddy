@@ -22,6 +22,29 @@ pub(crate) enum Device {
     DualSense,
     Switch,
 }
+impl Device {
+    pub fn menu(self) -> &'static str {
+        match self {
+            Self::Xbox => "Menu",
+            Self::Switch => "+",
+            _ => "Options",
+        }
+    }
+    pub fn bumpers(self) -> [&'static str; 2] {
+        match self {
+            Self::Xbox => ["LB", "RB"],
+            Self::Switch => ["L", "R"],
+            _ => ["L1", "R1"],
+        }
+    }
+    pub fn triggers(self) -> &'static str {
+        match self {
+            Self::Xbox => "LT / RT",
+            Self::Switch => "ZL / ZR",
+            _ => "L2 / R2",
+        }
+    }
+}
 struct Sample {
     keys: [bool; 15],
     x: i16,
@@ -42,9 +65,10 @@ pub struct Pad {
     pub mouse: bool,
     pointer: Option<egui::Pos2>,
     pub switch: bool,
-    chord: bool,
-    stick: bool,
-    blocked: bool,
+    pub footer: bool,
+    pub help: bool,
+    pub tab: bool,
+    triggers: [bool; 2],
     pub social: bool,
     pub chat: bool,
     pub roster: bool,
@@ -58,10 +82,10 @@ impl Pad {
         self.back = false;
         self.social = false;
         self.switch = false;
+        self.tab = false;
+        self.help = false;
         if !raw.focused {
             self.held = false;
-            self.chord = false;
-            self.stick = false;
             self.previous = None;
             return;
         }
@@ -100,15 +124,15 @@ impl Pad {
             self.previous = None;
             self.held = false;
             self.family = None;
-            self.stick = false;
             self.device = None;
             ctx.request_repaint_after(Duration::from_millis(400));
             return;
         };
+        // A short menu press must also register while the plugin owns focus.
         ctx.request_repaint_after(Duration::from_millis(if owned || self.held {
             16
         } else {
-            60
+            33
         }));
         self.family = Some(match sample.family {
             Device::PlayStation | Device::DualSense => "×  Select     ○  Back",
@@ -116,29 +140,11 @@ impl Pad {
             Device::Xbox => "A  Select     B  Back",
         });
         self.device = Some(sample.family);
-        let chord = sample.keys[7] && sample.keys[8];
-        // Wait for release so L3 + R3 still switches games.
-        self.social = self.stick && !sample.keys[8] && !sample.keys[7] && !self.chord;
-        self.stick = sample.keys[8] && !sample.keys[7] && !self.chord && !self.blocked;
-        self.blocked = chord || self.blocked && sample.keys[8];
-        self.switch = chord && !self.chord && !owned;
-        self.chord = chord;
-        self.held = (owned || self.held)
-            && (sample.keys.iter().any(|k| *k)
-                || sample.x.unsigned_abs() > 16000
-                || sample.y.unsigned_abs() > 16000
-                || sample.triggers.iter().any(|v| *v > 16000));
-        if self.social || self.held || sample.right_y.unsigned_abs() > 11000 {
-            self.keyboard = false;
-            self.mouse = false;
-        }
+        let start = raw.events.len();
+        self.route(raw, sample, owned);
         if !owned {
-            // Capture a baseline on release, before the drawer takes focus.
-            self.previous = self.social.then_some(sample.keys);
             return;
         }
-        let start = raw.events.len();
-        self.translate(raw, sample);
         let code = ctx
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("buddy-code-input")))
             .unwrap_or_default();
@@ -162,17 +168,53 @@ impl Pad {
             }
         }
     }
+    fn route(&mut self, raw: &mut egui::RawInput, sample: Sample, owned: bool) {
+        let edge = |i: usize| self.previous.is_some_and(|p| sample.keys[i] && !p[i]);
+        self.social = edge(6);
+        self.help = edge(8);
+        self.switch = self.footer && (edge(9) || edge(10));
+        let triggers = std::array::from_fn(|i| {
+            sample.triggers[i] > if self.triggers[i] { 8000 } else { 16000 }
+        });
+        self.tab = self.previous.is_some() && (0..2).any(|i| triggers[i] && !self.triggers[i]);
+        self.triggers = triggers;
+        let active = sample.keys.iter().any(|k| *k)
+            || sample.x.unsigned_abs() > 16000
+            || sample.y.unsigned_abs() > 16000
+            || sample.right_y.unsigned_abs() > 11000
+            || triggers.contains(&true);
+        self.held = (owned || self.held || self.social) && active;
+        if active {
+            self.keyboard = false;
+            self.mouse = false;
+        }
+        if !owned {
+            self.previous = Some(sample.keys);
+            return;
+        }
+        self.translate(raw, sample);
+    }
     fn translate(&mut self, raw: &mut egui::RawInput, s: Sample) {
         let mut keys = s.keys;
         keys[11] |= s.y < -16000;
         keys[12] |= s.y > 16000;
         keys[13] |= s.x < -16000;
         keys[14] |= s.x > 16000;
-        keys[9] |= s.triggers[0] > 16000;
-        keys[10] |= s.triggers[1] > 16000;
+
         let Some(old) = self.previous.replace(keys) else {
             return;
         };
+        if self.tab && (self.roster || self.invite || self.chat) {
+            let key = if self.invite {
+                Key::Tab
+            } else if self.triggers[0] {
+                Key::PageUp
+            } else {
+                Key::PageDown
+            };
+            emit(raw, key, false);
+            return;
+        }
         if s.right_y.unsigned_abs() > 11000 {
             raw.events.push(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -186,45 +228,99 @@ impl Pad {
             (0, Key::Enter),
             (2, Key::F8),
             (3, Key::F9),
-            (9, if self.roster { Key::PageUp } else { Key::Tab }),
-            (10, if self.roster { Key::PageDown } else { Key::Tab }),
+            (9, Key::Tab),
+            (10, Key::Tab),
             (11, Key::ArrowUp),
             (12, Key::ArrowDown),
             (13, Key::ArrowLeft),
             (14, Key::ArrowRight),
         ] {
+            if self.footer && matches!(i, 9 | 10) {
+                continue;
+            }
             if (i == 2 || i == 3) && !self.chat && !self.roster && !(i == 2 && self.invite) {
                 continue;
             }
-            if !keys[i]
-                || (old[i]
-                    && (i < 9 || (self.roster && i <= 10) || self.repeat.is_none_or(|t| t > now)))
-            {
+            if !keys[i] || (old[i] && (i < 9 || self.repeat.is_none_or(|t| t > now))) {
                 continue;
             }
             self.repeat = Some(now + Duration::from_millis(if old[i] { 110 } else { 350 }));
             self.back = i == 1;
-            raw.modifiers = egui::Modifiers {
-                shift: i == 9 && !self.roster,
-                ..Default::default()
-            };
-            let modifiers = egui::Modifiers {
-                shift: i == 9 && !self.roster,
-                ..Default::default()
-            };
-            for pressed in [true, false] {
-                raw.events.push(egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers,
-                });
-            }
+            emit(raw, key, i == 9);
             break;
         }
     }
 }
+
+fn emit(raw: &mut egui::RawInput, key: Key, shift: bool) {
+    raw.modifiers = egui::Modifiers {
+        shift,
+        ..Default::default()
+    };
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: raw.modifiers,
+        });
+    }
+}
+
+#[test]
+fn footer_controls_are_distinct_and_edge_triggered() {
+    for family in [
+        Device::Xbox,
+        Device::PlayStation,
+        Device::DualSense,
+        Device::Switch,
+    ] {
+        let mut pad = Pad::default();
+        let mut step = |down: &[usize], triggers: [i16; 2], footer: bool| {
+            let mut raw = egui::RawInput::default();
+            pad.footer = footer;
+            pad.roster = footer;
+            pad.route(
+                &mut raw,
+                Sample {
+                    keys: std::array::from_fn(|i| down.contains(&i)),
+                    triggers,
+                    family,
+                    x: 0,
+                    y: 0,
+                    right_y: 0,
+                },
+                footer,
+            );
+            let key = raw.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => Some(*key),
+                _ => None,
+            });
+            (pad.social, pad.switch, pad.help, key)
+        };
+        let idle = (false, false, false, None);
+        assert_eq!(step(&[], [0; 2], false), idle);
+        assert_eq!(step(&[6], [0; 2], false), (true, false, false, None));
+        assert_eq!(step(&[6], [0; 2], true), idle);
+        for button in [9, 10] {
+            assert_eq!(step(&[button], [0; 2], true), (false, true, false, None));
+            assert_eq!(step(&[button], [0; 2], true), idle);
+        }
+        assert_eq!(step(&[], [20000, 0], true).3, Some(Key::PageUp));
+        for v in [14000, 20000, 0] {
+            assert_eq!(step(&[], [v, 0], true), idle);
+        }
+        assert_eq!(step(&[], [0, 20000], true).3, Some(Key::PageDown));
+        assert_eq!(step(&[2], [0; 2], true).3, Some(Key::F8));
+        assert_eq!(step(&[0], [0; 2], true).3, Some(Key::Enter));
+        assert_eq!(step(&[8], [0; 2], true), (false, false, true, None));
+        assert_eq!(step(&[8], [0; 2], true), idle);
+    }
+}
+
 #[test]
 fn held_confirm_does_not_cross_views() {
     let mut pad = Pad::default();

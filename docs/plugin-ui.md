@@ -110,17 +110,22 @@ Include an optional licensed `buddy-heading.ttf` for headings and buttons.
 Limits are 8 KiB for CSS and 1 MiB for the font. Use regular files.
 Controls, installation decisions and input routing remain in Buddy.
 
-Press both sticks together to open the game menu. Use the D-pad or left
-stick to move, shoulders or triggers to cycle focus, the south button to
-select and east to go back. The right stick scrolls. Custom catalog URLs
+Open Social with Options, Menu or +. Press either bumper to switch between
+Social and Plugins without losing your place in the drawer. Select Plugin Manager
+to manage installations. Use the triggers or Page Up and Page Down to toggle
+manager settings. Use the D-pad or left stick to move, the south button to
+select and east to go back. R3 or F1 shows controls for the current host page.
+Plugins own their own help when the footer is closed. The right stick scrolls. Custom catalog URLs
 require text input. Linux uses SDL2 when available, Windows uses XInput
 and macOS uses Game Controller.
 
 ### Host social drawer
 
 Buddy owns Social in the footer of both the manager and hosted games. Press
-R3 or F7 to open it. Use the shoulders or Page Up and Page Down to switch
-between Friends and Devices. Only controllers show shoulder hints beside the tabs.
+Options, Menu, + or F7 to toggle it. Use the triggers or Page Up and Page Down to switch
+between Friends and Devices. Only controllers show trigger hints beside the tabs.
+On either list, Square (Xbox X, Switch Y or F8) opens Social settings.
+In chat, use the triggers or click Details to manage the friendship.
 The drawer remembers the selected row on each
 tab. Use the gear for presence, name and networking. The avatar displays
 your profile. Invisible uses its own local color while friends see you offline.
@@ -129,7 +134,7 @@ Edit to resume that draft. Mouse input hides the shortcut strip.
 
 In Add friend and Add device, Up and Down change the underlined character.
 Right adds the next character and Left deletes the current one. Use Tab or
-either shoulder button to switch between the field and Copy or Retry.
+either trigger to switch between the field and Copy or Retry.
 Left on an empty field also moves to that action. Down returns to the field.
 Circle, B on Xbox or Escape returns to the list without submitting the code.
 
@@ -153,6 +158,9 @@ RGBA8 strip per input family. Use straight alpha, row-major order and ten
 64 by 64 cells. Files are `0.rgba` (keyboard), `1.rgba` (PS4), `2.rgba`
 (PS5), `3.rgba` (Xbox) and `4.rgba` (Switch). Cells are south, east,
 west, north, up, down, left, right, left shoulder and right shoulder.
+An optional companion strip named `1.extra.rgba` through `4.extra.rgba`
+holds four 64 by 64 cells in order, left trigger, right trigger, menu and
+right stick click. Publish each strip independently. Earlier hosts ignore these files.
 Keyboard cells 1 through 3 are blank keycaps for the host to label Esc,
 F8 and F9. The host checks for late arrivals and uses its built-in prompts
 if artwork is missing or malformed. Only supply artwork permitted for local use.

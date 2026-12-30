@@ -71,6 +71,7 @@ pub struct ChatUi {
     pub active_game: String,
     pub profile: crate::social_ui::drawer::Profile,
     pub profile_settings: bool,
+    pub friend_details: Option<String>,
     panel: couch::Panel,
     peer: Option<(String, String)>,
     text: String,
@@ -108,6 +109,7 @@ impl Default for ChatUi {
             active_game: String::new(),
             profile: Default::default(),
             profile_settings: false,
+            friend_details: None,
             panel: Default::default(),
             text: String::new(),
             history: vec![],
@@ -154,6 +156,14 @@ impl ChatUi {
     }
     pub fn unread_count(&self) -> usize {
         self.unread.values().copied().sum()
+    }
+    pub fn close_inline(&mut self) {
+        if self.inline {
+            self.profile_settings = false;
+            self.friend_details = None;
+            self.peer = None;
+            self.focused = false;
+        }
     }
     pub fn unread_for(&self, peer: &str) -> usize {
         self.unread.get(peer).copied().unwrap_or_default()
@@ -552,7 +562,18 @@ impl ChatUi {
             } else {
                 ui.visuals().weak_text_color()
             };
-            crate::social_ui::drawer::title(ui, name, color, "");
+            let header = crate::social_ui::drawer::title(ui, name, color, "Details");
+            if ui
+                .interact(header, ui.id().with("friend-details"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+                || ui.input(|i| {
+                    i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::PageDown)
+                })
+            {
+                self.friend_details = Some(peer.to_owned());
+                self.profile_settings = true;
+            }
         } else {
             ui.horizontal(|ui| {
                 let online = c.snapshot().online.contains(peer);
