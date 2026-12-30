@@ -120,7 +120,8 @@ and macOS uses Game Controller.
 
 Buddy owns Social in the footer of both the manager and hosted games. Press
 R3 or F7 to open it. Use the shoulders or Page Up and Page Down to switch
-between Friends and Devices. The drawer remembers the selected row on each
+between Friends and Devices. Only controllers show shoulder hints beside the tabs.
+The drawer remembers the selected row on each
 tab. Use the gear for presence, name and networking. The avatar displays
 your profile. Invisible uses its own local color while friends see you offline.
 Back leaves the current page or discards a pending send confirmation. Choose

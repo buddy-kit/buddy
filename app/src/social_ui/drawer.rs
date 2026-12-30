@@ -387,10 +387,14 @@ impl Social {
         ui.add_space(if compact { 3. } else { 8. });
         ui.horizontal(|ui| {
             let full = ui.available_width();
-            let gap = ((full - 80. - 286.) / 3.).max(2.);
-            ui.spacing_mut().item_spacing.x = gap;
-            let w = (full - 80. - 3. * gap) / 2.;
-            change |= icons::shoulder(ui, self.glyphs, self.device, false);
+            let w = if let Some(pad) = self.device {
+                let gap = ((full - 80. - 286.) / 3.).max(2.);
+                ui.spacing_mut().item_spacing.x = gap;
+                change |= icons::shoulder(ui, self.glyphs, pad, false);
+                (full - 80. - 3. * gap) / 2.
+            } else {
+                (full - ui.spacing().item_spacing.x) / 2.
+            };
             for (tab, label, count) in [
                 (Tab::Friends, "Friends", friends.friends.len()),
                 (Tab::Devices, "Devices", devices.peers.len() + 1),
@@ -454,7 +458,9 @@ impl Social {
                 );
                 change |= response.clicked() && !active;
             }
-            change |= icons::shoulder(ui, self.glyphs, self.device, true);
+            if let Some(pad) = self.device {
+                change |= icons::shoulder(ui, self.glyphs, pad, true);
+            }
         });
         ui.add_space(if compact { 4. } else { 11. });
         let ctx = ui.ctx().clone();

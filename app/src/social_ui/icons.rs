@@ -138,15 +138,14 @@ const PAPER: Color32 = Color32::from_rgb(255, 238, 211);
 pub(super) fn shoulder(
     ui: &mut Ui,
     texture: Option<egui::TextureId>,
-    pad: Option<Device>,
+    pad: Device,
     right: bool,
 ) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(40., 40.), egui::Sense::click());
     let label = match pad {
-        Some(Device::Xbox) => ["LB", "RB"],
-        Some(Device::Switch) => ["L", "R"],
-        Some(_) => ["L1", "R1"],
-        None => ["PgUp", "PgDn"],
+        Device::Xbox => ["LB", "RB"],
+        Device::Switch => ["L", "R"],
+        _ => ["L1", "R1"],
     }[right as usize];
     if let Some(t) = texture {
         glyph(ui.painter(), t, r.center(), 8 + right as usize, 40.);
@@ -154,12 +153,10 @@ pub(super) fn shoulder(
         return response.clicked();
     }
     let mut rounding = egui::CornerRadius::same(2);
-    if pad.is_some() {
-        if right {
-            rounding.ne = 16;
-        } else {
-            rounding.nw = 16;
-        }
+    if right {
+        rounding.ne = 16;
+    } else {
+        rounding.nw = 16;
     }
     let p = ui.painter();
     p.rect(
@@ -169,23 +166,9 @@ pub(super) fn shoulder(
         Stroke::new(1.4_f32, if response.hovered() { PAPER } else { RIM }),
         egui::StrokeKind::Inside,
     );
-    let font = if pad.is_some() {
-        FontId::new(17., egui::TextStyle::Heading.resolve(ui.style()).family)
-    } else {
-        FontId::proportional(12.)
-    };
+    let font = FontId::new(17., egui::TextStyle::Heading.resolve(ui.style()).family);
     p.text(
-        r.center()
-            + vec2(
-                if pad.is_none() {
-                    0.
-                } else if right {
-                    -2.
-                } else {
-                    2.
-                },
-                0.,
-            ),
+        r.center() + vec2(if right { -2. } else { 2. }, 0.),
         Align2::CENTER_CENTER,
         label,
         font,
