@@ -1331,10 +1331,12 @@ pub(crate) fn action(ui: &mut Ui, label: &str, w: f32, selected: Option<bool>) -
         );
     }
     let font = FontId::proportional(if w < 105. { 14. } else { 16. });
-    let text = ui.painter().layout(label.to_owned(), font, col, w - 6.);
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, col, w - 6.);
+    job.halign = egui::Align::Center;
+    let text = ui.painter().layout_job(job);
     ui.painter()
         .with_clip_rect(r)
-        .galley(r.center() - text.size() / 2., text, col);
+        .galley(r.center() - text.rect.center().to_vec2(), text, col);
     b.clicked()
 }
 pub(super) fn outline(ui: &Ui, r: Rect) {
@@ -1731,5 +1733,35 @@ fn roster_only_highlights_the_active_input() {
             expected
         );
         assert_eq!(mode == RosterInput::Controller, device.is_some());
+    }
+}
+
+#[test]
+fn quick_reply_centers_each_line_and_the_whole_label() {
+    let ctx = Context::default();
+    for (label, lines, selected) in [("Go Ravenswatch?", 2, true), ("Hey!", 1, false)] {
+        let mut button = Rect::NOTHING;
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    action(ui, label, 110., Some(selected));
+                    button = ui.min_rect();
+                });
+            });
+        });
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(text.galley.rows.len(), lines);
+        let center = button.center() - text.pos;
+        assert!((text.galley.rect.center().y - center.y).abs() <= 1.);
+        for row in &text.galley.rows {
+            assert!((row.rect().center().x - center.x).abs() <= 1.);
+        }
     }
 }
