@@ -21,6 +21,8 @@
 
 ### Changed
 
+- Reduce Social drawer width, roster spacing and expanded footer height for mouse and keyboard while keeping handheld and controller targets unchanged.
+
 - Social uses a compact desktop roster and larger handheld targets, matching blue unread badges and device details for the current computer. Invisible has its own local color.
 - Hosted games can supply local keyboard and controller artwork for Social prompts. Mouse input hides the shortcut strip.
 

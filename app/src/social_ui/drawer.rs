@@ -24,7 +24,30 @@ pub(super) struct Drawer {
     selected: [Option<String>; 2],
 }
 
-const FOOTER: f32 = 52.;
+fn compact_desktop(controller: bool) -> bool {
+    !controller && !crate::gamescope()
+}
+
+pub(crate) const DESKTOP_FOOTER: f32 = 42.;
+pub(crate) const LARGE_FOOTER: f32 = 52.;
+
+fn expanded_height(compact: bool) -> f32 {
+    if compact {
+        DESKTOP_FOOTER
+    } else {
+        LARGE_FOOTER
+    }
+}
+
+impl Social {
+    pub fn footer_height(&self) -> f32 {
+        if self.expanded() {
+            expanded_height(compact_desktop(self.device.is_some()))
+        } else {
+            36.
+        }
+    }
+}
 pub(crate) fn panel(
     ctx: &Context,
     theme: &Theme,
@@ -32,16 +55,17 @@ pub(crate) fn panel(
     controller: bool,
     contents: impl FnOnce(&mut Ui),
 ) -> bool {
-    let compact = !controller && !crate::gamescope();
+    let compact = compact_desktop(controller);
+    let footer = expanded_height(compact);
     let area =
-        egui::Modal::default_area(egui::Id::new(id)).anchor(Align2::LEFT_BOTTOM, vec2(0., -FOOTER));
+        egui::Modal::default_area(egui::Id::new(id)).anchor(Align2::LEFT_BOTTOM, vec2(0., -footer));
     let frame = theme
         .social_frame(&ctx.style())
         .inner_margin(egui::Margin {
             left: 19,
             right: 20,
             top: 1,
-            bottom: 13,
+            bottom: if compact { 9 } else { 13 },
         })
         .corner_radius(egui::CornerRadius {
             ne: 13,
@@ -55,7 +79,7 @@ pub(crate) fn panel(
         .show(ctx, |ui| {
             // Leave the active footer at full brightness.
             let mut bg = ctx.content_rect();
-            bg.max.y -= FOOTER;
+            bg.max.y -= footer;
             let p = ui.painter().with_clip_rect(bg);
             let mut mesh = egui::Mesh::default();
             for point in [
@@ -73,7 +97,7 @@ pub(crate) fn panel(
             let r = frame
                 .show(ui, |ui| {
                     theme.apply_social(ui);
-                    ui.set_width(width(ctx).min(if compact { 360. } else { 405. }));
+                    ui.set_width(width(ctx).min(if compact { 320. } else { 405. }));
                     // Anchored areas remember their previous size. Measure against the viewport.
                     ui.set_max_height((ctx.content_rect().height() - 88.).max(156.));
                     contents(ui);
@@ -136,7 +160,7 @@ pub(crate) fn header(
 ) -> bool {
     let compact = ui.available_width() <= 360.;
     let (r, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if compact { 56. } else { 68. }),
+        vec2(ui.available_width(), if compact { 46. } else { 68. }),
         Sense::hover(),
     );
     let mut bar = r.expand2(vec2(19., 0.));
@@ -171,7 +195,7 @@ pub(crate) fn header(
             if r.width() >= 360. || !back_visible {
                 ui.heading(
                     RichText::new("Social")
-                        .size(if compact { 24. } else { 29. })
+                        .size(if compact { 21. } else { 29. })
                         .color(gold),
                 );
             }
@@ -446,7 +470,7 @@ impl Social {
             ] {
                 let active = self.tab == tab;
                 let (r, response) = ui
-                    .allocate_exact_size(vec2(w, if compact { 37. } else { 46. }), Sense::click());
+                    .allocate_exact_size(vec2(w, if compact { 32. } else { 46. }), Sense::click());
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
@@ -582,7 +606,7 @@ impl Social {
         let accept = press(Key::Enter);
         let mut action = None;
         let mut network = false;
-        let limit = (max_h - if compact { 174. } else { 211. }).max(50.);
+        let limit = (max_h - if compact { 153. } else { 211. }).max(50.);
         egui::ScrollArea::vertical()
             .id_salt(("contacts", idx))
             .max_height(limit)
@@ -627,7 +651,7 @@ impl Social {
         };
         ui.add_space(3.);
         let (r, add) = ui.allocate_exact_size(
-            vec2(ui.available_width(), if compact { 36. } else { 43. }),
+            vec2(ui.available_width(), if compact { 31. } else { 43. }),
             Sense::click(),
         );
         add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
@@ -981,15 +1005,19 @@ impl Profile {
         let style = ui.visuals();
         let normal = style.widgets.inactive.bg_stroke;
         let active = style.selection.bg_fill;
+        let compact = ui.max_rect().height() <= 46.;
         let portrait = ui.available_width() >= 95.;
         let name = ui.painter().layout_no_wrap(
             label.to_string(),
-            FontId::new(22., TextStyle::Heading.resolve(ui.style()).family),
+            FontId::new(
+                if compact { 19. } else { 22. },
+                TextStyle::Heading.resolve(ui.style()).family,
+            ),
             ui.visuals().text_color(),
         );
         let status = ui.painter().layout_no_wrap(
             state.into(),
-            FontId::proportional(15.),
+            FontId::proportional(if compact { 14. } else { 15. }),
             ui.visuals().weak_text_color(),
         );
         let text_w = name
@@ -1027,7 +1055,10 @@ impl Profile {
         );
         icons::gear(p, settings.center(), gold);
         if portrait {
-            let picture = Rect::from_center_size(r.left_center() + vec2(19., 0.), vec2(38., 38.));
+            let picture = Rect::from_center_size(
+                r.left_center() + vec2(19., 0.),
+                egui::Vec2::splat(if compact { 34. } else { 38. }),
+            );
             let radius = theme.social.avatar_radius.unwrap_or(5);
             if let Some(t) = &self.avatar {
                 egui::Image::from_texture((t.id(), picture.size()))
@@ -1229,7 +1260,7 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
     use buddy_widgets::connections::Device;
     let compact = ui.available_width() <= 360.;
     let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if compact { 62. } else { 83. }),
+        vec2(ui.available_width(), if compact { 50. } else { 83. }),
         Sense::click(),
     );
     response.widget_info(|| {
@@ -1248,8 +1279,8 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
         outline(ui, r);
     }
     let inset = if people { 0. } else { 20. };
-    let center = r.left_center() + vec2(inset + if compact { 34. } else { 44. }, 0.);
-    let rect = Rect::from_center_size(center, egui::Vec2::splat(if compact { 42. } else { 54. }));
+    let center = r.left_center() + vec2(inset + if compact { 28. } else { 44. }, 0.);
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(if compact { 34. } else { 54. }));
     if people {
         p.rect_filled(rect, 10., ui.visuals().extreme_bg_color);
         p.text(
@@ -1279,16 +1310,16 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
     }
     let right = r.right() - if item.count > 0 { 51. } else { 12. };
     let area = Rect::from_min_max(
-        r.min + vec2(inset + if compact { 67. } else { 87. }, 0.),
+        r.min + vec2(inset + if compact { 55. } else { 87. }, 0.),
         egui::pos2(right, r.bottom()),
     );
     let name = TextStyle::Heading.resolve(ui.style());
     let painter = p.with_clip_rect(area);
     painter.text(
-        area.left_top() + vec2(0., if compact { 5. } else { 10. }),
+        area.left_top() + vec2(0., if compact { 3. } else { 10. }),
         Align2::LEFT_TOP,
         &item.name,
-        FontId::new(if compact { 20. } else { 24. }, name.family),
+        FontId::new(if compact { 18. } else { 24. }, name.family),
         if active {
             gold
         } else {
@@ -1296,10 +1327,10 @@ fn row(ui: &mut Ui, item: &Entry, active: bool, people: bool, hint: DeviceHint) 
         },
     );
     painter.text(
-        area.left_bottom() - vec2(0., if compact { 6. } else { 11. }),
+        area.left_bottom() - vec2(0., if compact { 4. } else { 11. }),
         Align2::LEFT_BOTTOM,
         item.status,
-        FontId::proportional(if compact { 15. } else { 17. }),
+        FontId::proportional(if compact { 14. } else { 17. }),
         color,
     );
     if item.count > 0 {
@@ -1456,4 +1487,28 @@ fn local_device_can_only_be_renamed() {
         .collect::<Vec<_>>();
     assert!(text.contains(&"Rename"));
     assert!(!text.contains(&"Forget device"));
+}
+
+#[test]
+fn roster_geometry_switches_with_input_without_changing_the_viewport() {
+    let ctx = Context::default();
+    let theme = Theme::default();
+    for controller in [false, true, false] {
+        let compact = !controller && !crate::gamescope();
+        let _ = ctx.run(Default::default(), |ctx| {
+            panel(ctx, &theme, "roster-test", controller, |ui| {
+                assert_eq!(ui.available_width(), if compact { 320. } else { 405. });
+                let entry = Entry {
+                    id: LOCAL.into(),
+                    name: "Desktop".into(),
+                    status: "This device",
+                    count: 0,
+                };
+                for people in [true, false] {
+                    let r = row(ui, &entry, false, people, DeviceHint::default());
+                    assert_eq!(r.rect.height(), if compact { 50. } else { 83. });
+                }
+            });
+        });
+    }
 }
