@@ -70,10 +70,22 @@ fn absent() -> Error {
     )
 }
 
+/// Build revisions are optional on local/dev servers. Only immutable commit
+/// identifiers are accepted, never arbitrary environment strings or secrets.
+fn build_revision(value:Option<String>)->Option<String> {
+    value.filter(|v|v.len()==40 && v.bytes().all(|b|b.is_ascii_digit() || matches!(b,b'a'..=b'f')))
+}
 async fn status(State(s): State<Service>) -> Json<Value> {
-    Json(
-        json!({"endpoint_id":s.endpoint_id,"format":dk2b_report_types::VERSION,"server_version":env!("CARGO_PKG_VERSION"),"profile_upload":2}),
-    )
+    Json(json!({"endpoint_id":s.endpoint_id,"format":dk2b_report_types::VERSION,"server_version":env!("CARGO_PKG_VERSION"),"profile_upload":2,
+        "build_revision":build_revision(std::env::var("BUDDY_REPORT_BUILD_REVISION").ok()),
+        "dota_revision":build_revision(std::env::var("BUDDY_REPORT_DOTA_REVISION").ok()),
+        "ravenswatch_revision":build_revision(std::env::var("BUDDY_REPORT_RAVEN_REVISION").ok()),
+    }))
+}
+#[test]
+fn status_build_revision_only_exposes_immutable_sha() {
+    assert_eq!(build_revision(Some("a".repeat(40))),Some("a".repeat(40)));
+    assert!(build_revision(None).is_none());assert!(build_revision(Some("main".into())).is_none());assert!(build_revision(Some("invalid-secret-value".into())).is_none());
 }
 
 async fn games() -> Json<Value> {

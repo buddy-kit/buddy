@@ -1,6 +1,15 @@
 use dk2b_report_types::{Cursor, Packet, PeerObservation, Report};
 use serde_json::Value;
 
+fn redacted_snapshot(raw:&Value)->String {
+    fn redact(value:&mut Value) {match value {
+        Value::Object(map)=>for (key,value) in map {let key=key.to_ascii_lowercase().replace(['_','-'], "");
+            if matches!(key.as_str(),"auth"|"authorization"|"token"|"accesstoken"|"refreshtoken"|"sessiontoken"|"password"|"apikey"|"secret"|"secretkey"|"privatekey"|"steamid"|"steamid64"|"accountid"|"deviceid"|"peerid"|"authorid") {*value=Value::String("<redacted>".into());} else {redact(value);}
+        },Value::Array(values)=>for value in values {redact(value)},_=>{}
+    }}
+    let mut copy=raw.clone();redact(&mut copy);serde_json::to_string_pretty(&copy).unwrap_or_default()
+}
+
 pub struct Review {
     #[cfg(all(feature = "ravenswatch", target_arch = "wasm32"))]
     pub raven: Option<ravenswatch_buddy::plugin::ReportViewer>,
@@ -14,6 +23,7 @@ pub struct Review {
     pub frame: Option<(Value, Vec<PeerObservation>)>,
     pub frame_cursor: Option<Cursor>,
     pub formatted: Option<String>,
+    pub recorded_recommendations: dota_review::recommendations::RecommendationHistory,
     pub failed_frame: bool,
     pub(crate) frame_retry: crate::recovery::Retry,
     pub loading: Option<Cursor>,
@@ -68,6 +78,7 @@ impl Review {
                 .unwrap_or_default(),
             timeline: serde_json::from_value(report.timeline.clone()).unwrap_or_default(),
             cursor: report.cursor,
+            recorded_recommendations:dota_review::recommendations::history(&report.plans),
             report,
             times,
             index: None,
@@ -81,24 +92,30 @@ impl Review {
         })
     }
 
+    /// Only explicit archived slot membership. Peer observations, local hero
+    /// identity, teams or nicknames alone never imply party membership.
+    pub fn recorded_party_names(&self)->[Option<String>;10] {
+        serde_json::from_value::<[Option<String>;10]>(self.report.timeline["party_names"].clone()).unwrap_or_default().map(|name|name.map(|n| {
+            let raw=if n.is_empty(){self.report.nickname.as_str()}else{n.as_str()};
+            raw.chars().filter(|c|!c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(80).collect()
+        }))
+    }
+    pub fn recommendations(&self)->&dota_review::recommendations::RecommendationHistory {
+        self.index.as_ref().map(|i|&i.recommendations).filter(|h|!h.entries.is_empty()).unwrap_or(&self.recorded_recommendations)
+    }
+    /// Called only by the user's explicit inspector popup, never during normal
+    /// canvas rendering. Even there, omit credentials and peer/account IDs.
+    #[cfg(any(test,target_arch="wasm32"))]
+    pub fn formatted_snapshot(&mut self)->Option<&str> {
+        let raw=&self.frame.as_ref()?.0;
+        Some(self.formatted.get_or_insert_with(||redacted_snapshot(raw)).as_str())
+    }
     pub fn combat(&self) -> dota_review::scoreboard::Combat {
         let empty = Value::Null;
         let raw = self.frame.as_ref().map(|(raw, _)| raw).unwrap_or(&empty);
         dota_review::scoreboard::Combat {
             heroes: self.heroes.clone(),
-            party_names: serde_json::from_value::<[Option<String>; 10]>(
-                self.report.timeline["party_names"].clone(),
-            )
-            .unwrap_or_default()
-            .map(|name| {
-                name.map(|n| {
-                    if n.is_empty() {
-                        self.report.nickname.clone()
-                    } else {
-                        n
-                    }
-                })
-            }),
+            party_names: self.recorded_party_names(),
             kills: serde_json::from_value(self.report.timeline["kills"].clone()).unwrap_or_else(
                 |_| {
                     let local = dota_review::player_slot(
@@ -319,4 +336,19 @@ mod tests {
         assert_eq!(view.frame.as_ref().unwrap().0["hero"], "new");
         assert!(view.formatted.is_none());
     }
+    #[test]
+    fn raw_inspector_is_lazy_and_redacts_nested_credentials() {
+        let raw=json!({"auth":{"token":"never-show"},"player":{"steamid":"id-private","gold":100},"nested":[{"api_key":"abc","item":"boots"}]});
+        let text=redacted_snapshot(&raw);assert!(text.contains("gold") && text.contains("boots"));assert!(!text.contains("never-show") && !text.contains("id-private") && !text.contains("abc"));
+        assert_eq!(raw["auth"]["token"],"never-show");
+    }
+    #[test]
+    fn only_explicit_archived_party_slots_are_used() {
+        let report:Report=serde_json::from_value(json!({"version":1,"agent_version":"test","id":"test","nickname":"Local","comment":"","created_ms":0,"summary":{"dota_match_id":"42","hero":"axe","mode":"","result":"","first_seen":0,"last_seen":0},"cursor":{"packet_id":1,"requested_clock":1.},"packets":[{"id":1,"session_id":1,"clock":1.,"received_ms":0,"raw":null}],"plans":[],"teammates":[],"chat":null,"timeline":{"heroes":["axe",null,null,null,null,null,null,null,null,null]}})).unwrap();
+        let mut view=Review::new(report).unwrap();assert!(view.recorded_party_names().iter().all(Option::is_none));
+        view.report.timeline["party_names"]=json!(["",null,"Friend",null,null,null,null,null,null,null]);
+        assert_eq!(view.recorded_party_names()[0].as_deref(),Some("Local"));assert_eq!(view.recorded_party_names()[2].as_deref(),Some("Friend"));assert_eq!(view.recorded_party_names().iter().flatten().count(),2);
+        view.report.timeline["party_names"]=json!(["malformed"]);assert!(view.recorded_party_names().iter().all(Option::is_none));
+    }
+
 }

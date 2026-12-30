@@ -94,10 +94,28 @@ impl Message {
 #[derive(Deserialize)]
 pub struct ServerStatus {
     pub endpoint_id: String,
+    #[serde(default)] pub server_version:Option<String>,
+    #[serde(default)] pub build_revision:Option<String>,
+    #[serde(default)] pub dota_revision:Option<String>,
+    #[serde(default)] pub ravenswatch_revision:Option<String>,
 }
 impl ServerStatus {
     fn valid(&self) -> bool {
         self.endpoint_id.len() == 64 && self.endpoint_id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    fn metadata(&self)->Option<ServerMetadata> {
+        let version=self.server_version.as_ref().filter(|v|!v.is_empty() && v.len()<=64 && v.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'.'|b'+'|b'-')))?.clone();
+        let sha=|v:&Option<String>|v.as_ref().filter(|v|v.len()==40 && v.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))).cloned();
+        Some(ServerMetadata{version,build:sha(&self.build_revision),dota:sha(&self.dota_revision),raven:sha(&self.ravenswatch_revision)})
+    }
+}
+struct ServerMetadata {version:String,build:Option<String>,dota:Option<String>,raven:Option<String>}
+impl ServerMetadata {
+    fn badge(&self)->String {format!("v{}{}",self.version,self.build.as_deref().map(|sha|format!(" · {}",&sha[..8])).unwrap_or_default())}
+    fn tooltip(&self)->String {
+        let mut text=format!("Report Server {}",self.version);
+        for (label,sha) in [("Buddy/build",&self.build),("Dota",&self.dota),("Ravenswatch",&self.raven)] {if let Some(sha)=sha {text.push_str(&format!("\n{label}: {sha}"));}}
+        text
     }
 }
 pub enum Event {
@@ -236,6 +254,7 @@ pub struct Reports {
     list_loading: bool,
     list_initialized: bool,
     server_id: Option<String>,
+    server_metadata:Option<ServerMetadata>,
     server_id_error: Option<String>,
     server_id_copied_until: f64,
     list_generation: u64,
@@ -286,6 +305,22 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Reports {
+    fn header_controls(&mut self,ui:&mut Ui,lang:Lang) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(lang.text("Settings")).clicked() {
+                self.settings_open=!self.settings_open;if self.settings_open{self.ai_edit=self.ai.clone();}
+            }
+            egui::ComboBox::from_id_salt("report_language").selected_text(lang.locale().name).show_ui(ui,|ui| {
+                for locale in dk2b_locales::LOCALES {
+                    if ui.selectable_label(lang==locale.language(),locale.name).clicked() {
+                        self.lang=locale.language();
+                        if let Some(store)=web_sys::window().and_then(|w|w.local_storage().ok().flatten()) {let _=store.set_item("dk2b-report-language",self.lang.code());}
+                    }
+                }
+            });
+            self.server_id_control(ui,false);
+        });
+    }
     pub fn new(cc: &eframe::CreationContext<'_>, surface: web_sys::HtmlCanvasElement) -> Self {
         let ctx = &cc.egui_ctx;
         ctx.set_visuals(egui::Visuals::dark());
@@ -319,6 +354,7 @@ impl Reports {
             list_loading: false,
             list_initialized: false,
             server_id: None,
+            server_metadata:None,
             server_id_error: None,
             server_id_copied_until: 0.,
             list_generation: 0,
@@ -483,6 +519,7 @@ impl Reports {
             match event {
                 Event::Status(result) => match result {
                     Ok(status) if status.valid() => {
+                        self.server_metadata=status.metadata();
                         self.server_id = Some(status.endpoint_id);
                         self.server_id_error = None;
                     }
@@ -703,48 +740,24 @@ impl eframe::App for Reports {
         let wide = ctx.content_rect().width() >= 780.;
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Buddy")
-                        .font(dota_review::theme::display(24.))
-                        .color(dota_review::theme::GOLD),
-                )
-                .on_hover_text(concat!("Report Server ", env!("CARGO_PKG_VERSION")));
-                ui.separator();
-                if !wide && !self.selected.is_empty() {
-                    if ui.button(lang.text("‹ Reports")).clicked() {
-                        self.navigate(ctx, String::new());
-                    }
-                } else {
-                    ui.label(RichText::new(lang.text("Match reports")).strong());
+                ui.label(RichText::new("Buddy").font(dota_review::theme::display(24.)).color(dota_review::theme::GOLD))
+                    .on_hover_text(self.server_metadata.as_ref().map(ServerMetadata::tooltip).unwrap_or_else(||"Report server version unavailable".into()));
+                if let Some(metadata)=&self.server_metadata {
+                    let text=if wide {metadata.badge()}else{format!("v{}",metadata.version)};
+                    ui.small(RichText::new(text).monospace().color(MUTED)).on_hover_text(metadata.tooltip());
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(lang.text("Settings")).clicked() {
-                        self.settings_open = !self.settings_open;
-                        if self.settings_open {
-                            self.ai_edit = self.ai.clone();
-                        }
-                    }
-                    egui::ComboBox::from_id_salt("report_language")
-                        .selected_text(lang.locale().name)
-                        .show_ui(ui, |ui| {
-                            for locale in dk2b_locales::LOCALES {
-                                if ui
-                                    .selectable_label(lang == locale.language(), locale.name)
-                                    .clicked()
-                                {
-                                    self.lang = locale.language();
-                                    if let Some(store) = web_sys::window()
-                                        .and_then(|w| w.local_storage().ok().flatten())
-                                    {
-                                        let _ = store
-                                            .set_item("dk2b-report-language", self.lang.code());
-                                    }
-                                }
-                            }
-                        });
-                    self.server_id_control(ui, false);
-                });
+                if wide {
+                    ui.separator();ui.label(RichText::new(lang.text("Match reports")).strong());
+                    self.header_controls(ui,lang);
+                } else if !self.selected.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                        if ui.small_button(lang.text("< Reports")).clicked(){self.navigate(ctx,String::new());}
+                    });
+                }
             });
+            // Narrow canvas has a second compact control row instead of the
+            // right-aligned controls overlapping Buddy/version/back navigation.
+            if !wide {ui.horizontal(|ui|{self.header_controls(ui,lang);});}
             ui.add_space(3.);
         });
         let mut selected = None;
@@ -1067,6 +1080,16 @@ impl eframe::App for Reports {
                 };
                 if self.surface.get_attribute("aria-label").as_deref() != Some(&description) {
                     let _ = self.surface.set_attribute("aria-label", &description);
+                }
+                // Keep the canvas's accessible review context in sync with the
+                // displayed frame, including the recorded current suggestions.
+                if !crate::plugins::full_view(&r.report.game_id) {
+                    let mut summary=if r.index.is_some(){"Review analytics ready".to_owned()}else{"Review analytics unavailable".to_owned()};
+                    if let Some(entry)=dota_review::recommendation_log::current_revision(r.recommendations(),r.displayed_clock()) {
+                        let items=entry.purchases.iter().take(4).map(|p|p.item.chars().filter(|c|!c.is_control()).take(64).collect::<String>()).collect::<Vec<_>>().join(", ");
+                        summary.push_str(&format!("; Recorded recommendations: {} {}",crate::review::clock_text(entry.clock),items));
+                    }
+                    let _=self.surface.set_attribute("aria-description",&summary);
                 }
             }
             if ask && !self.draft.trim().is_empty() {
