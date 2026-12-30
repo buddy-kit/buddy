@@ -78,7 +78,10 @@ pub fn new_export(ext: &str) -> io::Result<PathBuf> {
     }
     Ok(root()?.join(format!("recording-{}.{}", nonce(), ext)))
 }
-pub fn offer(mut draft: Draft) -> io::Result<()> {
+pub fn offer(draft: Draft) -> io::Result<()> {
+    publish(draft, None)
+}
+fn publish(mut draft: Draft, source_blake3: Option<String>) -> io::Result<()> {
     let root = root()?;
     if !slug(&draft.format)
         || draft.title.trim().is_empty()
@@ -96,7 +99,17 @@ pub fn offer(mut draft: Draft) -> io::Result<()> {
         ));
     }
     draft.path = path;
-    let bytes = serde_json::to_vec(&draft).map_err(io::Error::other)?;
+    let mut offer = serde_json::to_value(&draft).map_err(io::Error::other)?;
+    if let Some(digest) = source_blake3 {
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || draft.stats.len() >= 8
+        {
+            return Err(invalid("Invalid source digest or no space for reference"));
+        }
+        offer["source_blake3"] = digest.into();
+    }
+    let bytes = serde_json::to_vec(&offer).map_err(io::Error::other)?;
     if bytes.len() > 64 * 1024 {
         return Err(invalid("Share metadata too large"));
     }
@@ -117,4 +130,72 @@ fn format_slugs_are_not_paths() {
     assert!(slug("ravenswatch-run-v1"));
     assert!(!slug("../escape"));
     assert!(!slug("http://x"));
+}
+
+/// Optional layout hints. They share the existing eight-stat budget and never
+/// carry paths, executable actions, or permission to fetch another attachment.
+#[derive(Default, Debug)]
+pub struct CardView<'a> {
+    /// Object keys in display order, with player-facing section names.
+    pub groups: &'a [(&'a str, &'a str)],
+    /// Scalar field used as the local icon catalog namespace.
+    pub scope: Option<&'a str>,
+    /// Cell label identifying the title and portrait.
+    pub lead: Option<&'a str>,
+    /// Fixed inventory positions, even when some slots are empty.
+    pub slots: Option<u8>,
+    /// Digest of the exact sanitized replay export. Only visible to the local host.
+    pub source_blake3: Option<String>,
+}
+
+impl CardView<'_> {
+    pub fn offer(self, mut draft: Draft) -> io::Result<()> {
+        for &(key, title) in self.groups {
+            if !slug(key)
+                || key.len() > 17
+                || title.trim().is_empty()
+                || title.len() > 48
+                || title.chars().any(char::is_control)
+            {
+                return Err(invalid("Invalid card group"));
+            }
+            draft.stats.push((format!("@group:{key}"), title.into()));
+        }
+        if let Some(key) = self.scope {
+            if !slug(key) || key.len() > 48 {
+                return Err(invalid("Invalid card namespace"));
+            }
+            draft.stats.push(("@scope".into(), key.into()));
+        }
+        if let Some(lead) = self.lead {
+            if lead.is_empty() || lead.len() > 48 || lead.chars().any(char::is_control) {
+                return Err(invalid("Invalid lead label"));
+            }
+            draft.stats.push(("@lead".into(), lead.into()));
+        }
+        if let Some(n) = self.slots {
+            if !(1..=6).contains(&n) {
+                return Err(invalid("Invalid slot count"));
+            }
+            draft.stats.push(("@slots".into(), n.to_string()));
+        }
+        publish(draft, self.source_blake3)
+    }
+}
+
+/// A viewer may offer a derived plan to this local replay session only.
+pub fn replay_plan(plan: &crate::build::Build) -> io::Result<()> {
+    let Some(path) = std::env::var_os("BUDDY_REPLAY_PLAN").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec(plan).map_err(io::Error::other)?;
+    crate::build::Build::parse(&bytes, &plan.plugin).map_err(|_| invalid("Invalid replay plan"))?;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    f.write_all(&bytes)?;
+    drop(f);
+    std::fs::rename(tmp, path)
 }

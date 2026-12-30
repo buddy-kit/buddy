@@ -1,10 +1,12 @@
 //! Host-owned chat windows, plugin share drafts and on-demand recording views.
 #[path = "build_view.rs"]
-mod build_view;
+pub(crate) mod build_view;
 #[path = "chat_cards.rs"]
 mod cards;
 #[path = "couch.rs"]
 mod couch;
+#[path = "card_layout.rs"]
+mod layout;
 #[path = "share_picker.rs"]
 mod picker;
 use crate::{plugins::Installed, theme::Theme};
@@ -62,7 +64,40 @@ pub struct OpenShared {
     pub path: PathBuf,
     pub at_ms: Option<u32>,
 }
+#[derive(serde::Deserialize)]
+struct OfferFile {
+    #[serde(flatten)]
+    draft: Draft,
+    source_blake3: Option<String>,
+}
+
+fn linked_replay<'a>(messages: &'a [Message], card: &ShareCard) -> Option<&'a ShareCard> {
+    let source = layout::hint(card, "@source")?;
+    let message = messages
+        .iter()
+        .find(|m| m.direction == Direction::Incoming && m.id == source)?;
+    let Payload::Share(run) = &message.payload else {
+        return None;
+    };
+    (run.plugin_id == card.plugin_id && !is_build(&run.format)).then_some(run)
+}
+
+fn source_id<'a>(messages: &'a [Message], plugin: &str, digest: &str) -> Option<&'a str> {
+    messages.iter().rev().find_map(|m| match &m.payload {
+        Payload::Share(card)
+            if m.direction == Direction::Outgoing
+                && card.plugin_id == plugin
+                && !is_build(&card.format)
+                && card.blake3 == digest =>
+        {
+            Some(m.id.as_str())
+        }
+        _ => None,
+    })
+}
+
 struct Offer {
+    source_blake3: Option<String>,
     plugin: String,
     draft: Draft,
     dir: PathBuf,
@@ -286,9 +321,12 @@ impl ChatUi {
                 if !meta.is_file() || path.is_symlink() || meta.len() > 64 * 1024 {
                     continue;
                 }
-                let Some(draft) = std::fs::read(&path)
+                let Some(OfferFile {
+                    draft,
+                    source_blake3,
+                }) = std::fs::read(&path)
                     .ok()
-                    .and_then(|v| serde_json::from_slice::<Draft>(&v).ok())
+                    .and_then(|v| serde_json::from_slice::<OfferFile>(&v).ok())
                 else {
                     continue;
                 };
@@ -310,6 +348,7 @@ impl ChatUi {
                 self.recipient = Default::default();
                 self.offers_seen.insert(path.clone());
                 self.offer = Some(Offer {
+                    source_blake3,
                     plugin: plugin.manifest.id.clone(),
                     draft,
                     dir: dir.clone(),
@@ -367,6 +406,18 @@ impl ChatUi {
                         match build_view::Preview::load(root, &card, &path) {
                             Ok(preview) => {
                                 self.builds.insert(build_key(&card), Some(preview.clone()));
+                                let mut preview = preview;
+                                preview.source = self
+                                    .history
+                                    .iter()
+                                    .any(|m| {
+                                        m.direction == Direction::Incoming
+                                            && matches!(&m.payload,Payload::Share(c) if c==&card)
+                                    })
+                                    .then(|| linked_replay(&self.history, &card))
+                                    .flatten()
+                                    .filter(|r| compatible(installed, r))
+                                    .cloned();
                                 self.preview = Some(preview);
                                 self.status.clear();
                             }
@@ -396,6 +447,19 @@ impl ChatUi {
                 &mut self.icons,
             ) {
                 self.status = preview.status.clone();
+                if preview.open_source
+                    && let Some(source) = preview.source.take()
+                    && let Some((peer, _)) = &self.peer
+                {
+                    match c.download_share(peer.clone(), source) {
+                        Ok(()) => {
+                            self.downloading = true;
+                            self.download_at = None;
+                            self.status = "Opening original run…".into();
+                        }
+                        Err(e) => self.status = e.to_string(),
+                    }
+                }
                 self.preview = None;
                 ctx.request_repaint();
             }
@@ -519,13 +583,24 @@ impl ChatUi {
                                 }),
                             })
                             .collect();
-                        let result = chat::Store::at(root).stage_share(
+                        let store = chat::Store::at(root);
+                        let mut stats = o.draft.stats;
+                        stats.retain(|(key, _)| key != "@source");
+                        if is_build(&o.draft.format)
+                            && stats.len() < 8
+                            && let Some(digest) = o.source_blake3
+                            && let Ok(history) = store.history(&peer)
+                            && let Some(id) = source_id(&history, &o.plugin, &digest)
+                        {
+                            stats.push(("@source".into(), id.to_owned()));
+                        }
+                        let result = store.stage_share(
                             &o.dir,
                             &o.draft.path,
                             o.plugin,
                             o.draft.format,
                             o.draft.title,
-                            o.draft.stats,
+                            stats,
                             cells,
                             o.draft.accent,
                             o.draft
@@ -709,7 +784,13 @@ impl ChatUi {
                         if let Payload::Share(card) = &m.payload {
                             if is_build(&card.format) {
                                 if let Some(Some(preview)) = self.builds.get(&build_key(card)) {
-                                    self.preview = Some(preview.clone());
+                                    let mut preview = preview.clone();
+                                    if m.direction == Direction::Incoming {
+                                        preview.source = linked_replay(&self.history, card)
+                                            .filter(|r| compatible(installed, r))
+                                            .cloned();
+                                    }
+                                    self.preview = Some(preview);
                                     self.status.clear();
                                     ui.ctx().request_repaint();
                                     continue;
@@ -1040,7 +1121,8 @@ pub fn launch_viewer(
         "Invalid shared recording"
     );
     if crate::embedded::window(plugin).is_some_and(|w| w.chat_replay_v1) {
-        return crate::embedded::ChatReplay::open(plugin, ctx, root, &path, open.at_ms).map(Some);
+        return crate::embedded::ChatReplay::open(plugin, ctx, root, &path, open.at_ms)
+            .map(|view| Some(view.with_card(open.card)));
     }
     let mut command = std::process::Command::new(plugin.dir.join(&plugin.manifest.entrypoint));
     command
@@ -1229,4 +1311,51 @@ fn floating_composer_stays_inside_small_windows() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn build_link_is_scoped_to_the_conversation_direction_and_game() {
+    fn message(direction: Direction, format: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id":"a".repeat(32),"peer":"recipient","direction":direction,"created":1,
+            "payload":{"Share":{"plugin_id":"example","format":format,"title":"Review",
+                "stats":[],"recording_ref":"opaque","size_bytes":10,"blake3":"1".repeat(64)}},
+            "delivered":true
+        }))
+        .unwrap()
+    }
+    let out = [message(Direction::Outgoing, "example-replay")];
+    let incoming = [message(Direction::Incoming, "example-replay")];
+    let digest = "1".repeat(64);
+    let id = source_id(&out, "example", &digest).unwrap();
+    assert_eq!(id, out[0].id);
+    assert!(source_id(&[], "example", &digest).is_none());
+    assert!(source_id(&incoming, "example", &digest).is_none());
+    assert!(source_id(&out, "other", &digest).is_none());
+    assert!(source_id(&out, "example", &"2".repeat(64)).is_none());
+    let Payload::Share(mut build) =
+        message(Direction::Incoming, buddy_plugin_api::build::FORMAT).payload
+    else {
+        unreachable!()
+    };
+    assert!(linked_replay(&incoming, &build).is_none());
+    build.stats.push(("@source".into(), id.to_owned()));
+    assert_eq!(
+        linked_replay(&incoming, &build).unwrap().recording_ref,
+        "opaque"
+    );
+    assert!(linked_replay(&out, &build).is_none());
+    assert!(linked_replay(&[], &build).is_none());
+    assert!(
+        linked_replay(
+            &[message(
+                Direction::Incoming,
+                buddy_plugin_api::build::FORMAT
+            )],
+            &build
+        )
+        .is_none()
+    );
+    build.plugin_id = "other".into();
+    assert!(linked_replay(&incoming, &build).is_none());
 }

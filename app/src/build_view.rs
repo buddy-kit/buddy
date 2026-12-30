@@ -59,26 +59,37 @@ impl Details {
             ..Default::default()
         };
         let mut stats = vec![];
-        if let Some(aspect) = plan.build["aspect"].as_str() {
-            let name = card
-                .stats
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("aspect"))
+        let layout = layout::Layout::from_card(card);
+        if let Some((field, prefix)) = layout.subtitle
+            && let Some(id) = plan.build[field].as_str()
+        {
+            let name = layout::metrics(card)
+                .find(|(k, _)| k.eq_ignore_ascii_case(field))
                 .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| words(aspect));
-            stats.push(format!("Aspect of {name}"));
+                .unwrap_or_else(|| words(id));
+            stats.push(format!("{prefix}{name}"));
         }
-        let hero = plan.build["hero"].as_str().unwrap_or_default();
+        let namespace = layout
+            .scope
+            .and_then(|key| plan.build[key].as_str())
+            .unwrap_or_default();
         let mut fields: Vec<_> = plan.build.as_object().unwrap().iter().collect();
-        fields.sort_by_key(|(k, _)| match k.as_str() {
-            "talents" | "boons" => 0,
-            "items" | "hammers" => 1,
-            _ => 2,
-        });
+        let order = |key: &str| {
+            layout
+                .groups
+                .iter()
+                .position(|(field, _)| *field == key)
+                .unwrap_or(usize::MAX)
+        };
+        fields.sort_by_key(|(k, _)| order(k));
         for (k, v) in fields {
             if k == "name" && v == &plan.name
-                || k == "aspect" && v.is_string()
-                || k == "hero" && !hero.is_empty() && plan.name.starts_with(hero)
+                || layout
+                    .subtitle
+                    .is_some_and(|(field, _)| field == k && v.is_string())
+                || layout.scope == Some(k.as_str())
+                    && !namespace.is_empty()
+                    && plan.name.starts_with(namespace)
             {
                 continue;
             }
@@ -89,11 +100,11 @@ impl Details {
             if values.is_empty() {
                 continue;
             }
-            let label = match k.as_str() {
-                "items" if plan.plugin == "ravenswatch" => "Magical objects".into(),
-                _ => words(k),
-            };
-            let mut title = label.clone();
+            let mut title = layout
+                .groups
+                .get(order(k))
+                .map(|(_, name)| name.to_string())
+                .unwrap_or_else(|| words(k));
             if let Some(s) = title.get_mut(0..1) {
                 s.make_ascii_uppercase();
             }
@@ -119,7 +130,7 @@ impl Details {
                         .unwrap_or_else(|| value.to_string());
                     use sha2::{Digest, Sha256};
                     let lookup = local
-                        .get_key_value(&format!("{hero}/{raw}"))
+                        .get_key_value(&format!("{namespace}/{raw}"))
                         .or_else(|| local.get_key_value(&raw));
                     let icon_key =
                         lookup.map(|(key, _)| format!("{:x}", Sha256::digest(key.as_bytes())));
@@ -152,18 +163,26 @@ impl Details {
     }
 }
 #[derive(Clone)]
-pub(super) struct Preview {
+pub(crate) struct Preview {
     plan: std::sync::Arc<Build>,
-    pub details: Details,
+    pub(super) details: Details,
     pub status: String,
     first: bool,
-    cancel: bool,
+    selection: usize,
+    pub(super) source: Option<ShareCard>,
+    pub(super) open_source: bool,
 }
 impl Preview {
     pub(super) fn load(root: &Path, card: &ShareCard, path: &Path) -> Result<Self, String> {
         let plan = Build::read(path, &card.plugin_id)?;
         if plan.name != card.title {
             return Err("Build title mismatch".into());
+        }
+        Self::from_plan(root, card, plan)
+    }
+    pub(crate) fn from_plan(root: &Path, card: &ShareCard, plan: Build) -> Result<Self, String> {
+        if plan.plugin != card.plugin_id {
+            return Err("Wrong game for this build".into());
         }
         let goals: usize = plan
             .build
@@ -181,12 +200,21 @@ impl Preview {
             details,
             status: String::new(),
             first: true,
-            cancel: false,
+            selection: 0,
+            source: None,
+            open_source: false,
         })
     }
+    pub(crate) fn reset(&mut self) {
+        self.first = true;
+        self.selection = 0;
+        self.status.clear();
+        self.open_source = false;
+    }
+
     fn import(&self, root: &Path) -> anyhow::Result<()> {
         use sha2::{Digest, Sha256};
-        anyhow::ensure!(self.plan.build_version == 1, "Unsupported build version");
+        // Import only saves a portable copy. The plugin decides which versions it can activate.
         let body = serde_json::to_vec(self.plan.as_ref())?;
         Build::parse(&body, &self.plan.plugin).map_err(anyhow::Error::msg)?;
         let dir = root.join("builds").join(&self.plan.plugin);
@@ -205,7 +233,7 @@ impl Preview {
         tmp.persist_noclobber(file)?;
         Ok(())
     }
-    pub(super) fn show(
+    pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         theme: &Theme,
@@ -220,14 +248,18 @@ impl Preview {
             self.status.clear();
             return true;
         }
+        let last = if self.source.is_some() { 2 } else { 1 };
         if key(Key::ArrowLeft) {
-            self.cancel = false
+            self.selection = self.selection.saturating_sub(1);
         }
         if key(Key::ArrowRight) {
-            self.cancel = true
+            self.selection = (self.selection + 1).min(last);
         }
         let dy = key(Key::ArrowDown) as i32 - key(Key::ArrowUp) as i32;
-        let mut chosen = key(Key::Enter).then_some(self.cancel);
+        let mut chosen = key(Key::Enter).then_some(self.selection);
+        if self.source.is_some() && key(Key::F9) {
+            chosen = Some(1);
+        }
         let id = &self.plan.plugin;
         let plugin = installed.iter().find(|p| p.manifest.id == *id);
         let game = plugin
@@ -301,11 +333,13 @@ impl Preview {
                         }
                     });
                 ui.separator();
-                ui.columns(2, |cols| {
+                ui.columns(last + 1, |cols| {
                     for (i, col) in cols.iter_mut().enumerate() {
-                        let selected = self.cancel == (i == 1);
+                        let selected = self.selection == i;
                         let (label, action) = if i == 0 {
                             ("Import", Action::Open)
+                        } else if i != last {
+                            ("View run", Action::Quick)
                         } else {
                             ("Cancel", Action::Back)
                         };
@@ -345,7 +379,7 @@ impl Preview {
                             },
                         );
                         if response.clicked() {
-                            chosen = Some(i == 1)
+                            chosen = Some(i)
                         }
                     }
                 });
@@ -354,11 +388,15 @@ impl Preview {
                 }
             });
         self.first = false;
-        if response.backdrop_response.clicked() || chosen == Some(true) {
+        if response.backdrop_response.clicked() || chosen == Some(last) {
             self.status.clear();
             return true;
         }
-        if chosen == Some(false) {
+        if chosen == Some(1) && self.source.is_some() {
+            self.open_source = true;
+            return true;
+        }
+        if chosen == Some(0) {
             match self.import(root) {
                 Ok(()) => {
                     self.status = "Imported to Buddy · Builds".into();
@@ -387,12 +425,17 @@ fn build_preview_does_not_import_on_open_or_cancel() -> anyhow::Result<()> {
         recording_ref: "test".into(),
         blake3: "1".repeat(64),
         size_bytes: 123,
-        stats: vec![],
+        stats: vec![
+            ("@group:talents".into(), "Abilities".into()),
+            ("@group:items".into(), "Supplies".into()),
+        ],
         cells: vec![],
         accent: None,
         series: vec![],
     };
     let mut preview = Preview::load(root, &card, &path).unwrap();
+    assert_eq!(preview.details.groups[0].0, "Abilities");
+    assert_eq!(preview.details.groups[1].0, "Supplies");
     assert_eq!(preview.details.groups[1].1[0].value, "Potion ×3");
     let ctx = egui::Context::default();
     let mut step = |key| {
