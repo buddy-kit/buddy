@@ -83,7 +83,7 @@ In **Your games**, select **Refresh**. The official catalog defaults to `https:/
 
 ## Releases
 
-Buddy uses Semantic Versioning. [0.3.0](CHANGELOG.md) is a minor release of the platform. Plugin releases, the plugin API and the reusable CI workflow have independent versions. See [release instructions](docs/Plugin-Releases.md#publishing-buddy) and [adding a game](docs/plugin-development.md).
+Buddy uses Semantic Versioning. [0.4.0](CHANGELOG.md) is a minor release of the platform. Plugin releases, the plugin API and the reusable CI workflow have independent versions. See [release instructions](docs/Plugin-Releases.md#publishing-buddy) and [adding a game](docs/plugin-development.md).
 
 The Report Server workflow publishes `ghcr.io/buddy-kit/report-server` (native receiver plus WASM viewer) using the built-in GitHub token. Enable GitHub Pages (Actions source) in Buddy; the Pages job publishes the small product site and release-driven `index.json` from allowed organizations' repos (the default allowlist is `mod-dota` and `mod-ravenswatch`). The desktop always downloads from GitHub Releases. An optional parallel OpenArtifact backup job attempts to preserve tagged artifacts, but never changes the primary client URL and never blocks release publication. The separately scoped OIDC permissions must be configured using the new organization/repository IDs.
 
