@@ -1,15 +1,6 @@
 use crate::app::{Entry, Icons, Inbox, Lang, MINT, MUTED, Message, PANEL};
 use crate::review::{Review, clock_text, entity_name};
 use egui::{Color32, RichText, ScrollArea, Ui, vec2};
-use serde_json::Value;
-
-fn fallback(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => "—".into(),
-    }
-}
 
 // The locally painted badge is deliberately independent of hero art, so
 // unknown/processing reports and non-Dota games have no incorrect icon fetch.
@@ -280,6 +271,14 @@ pub fn header(ui: &mut Ui, review: &mut Review, lang: Lang, icons: &mut Icons, i
             if review.frame_cursor != Some(review.cursor) && !review.failed_frame {
                 ui.spinner();
             }
+            let raw_button=ui.add_enabled(review.frame.is_some(),egui::Button::new(crate::phosphor::glyph("code")).small()).on_hover_text(lang.text("Raw snapshot"));
+            egui::Popup::from_toggle_button_response(&raw_button).width(ui.ctx().content_rect().width().min(500.)-10.).show(|ui| {
+                ui.strong(lang.text("Raw snapshot"));
+                ui.weak("Credentials and account identifiers are redacted.");
+                ScrollArea::vertical().max_height(320.).show(ui,|ui| {
+                    if let Some(text)=review.formatted_snapshot(){ui.add(egui::Label::new(RichText::new(text).monospace().size(12.)).wrap());}
+                });
+            });
             clock_label.id
         })
         .inner;
@@ -339,158 +338,21 @@ pub fn header(ui: &mut Ui, review: &mut Review, lang: Lang, icons: &mut Icons, i
     }
 }
 
-fn slots(ui: &mut Ui, raw: &Value, icons: &mut Icons, inbox: &Inbox, kind: &str, lang: Lang) {
-    let is_spell = kind == "abilities";
-    let prefix = if is_spell { "ability" } else { "slot" };
-    let mut slots: Vec<_> = raw[kind]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| {
-            let slot = k.strip_prefix(prefix)?.parse::<u32>().ok()?;
-            let name = v["name"].as_str()?;
-            (name != "empty" && !name.starts_with("special_bonus") && v["hidden"] != true)
-                .then_some((slot, name, v))
-        })
-        .collect();
-    slots.sort_unstable_by_key(|x| x.0);
-    if slots.is_empty() {
-        return;
-    }
-    ui.small(
-        RichText::new(if is_spell {
-            lang.text("Abilities")
-        } else {
-            lang.text("Inventory")
-        })
-        .color(MUTED),
-    );
-    ui.horizontal_wrapped(|ui| {
-        for (_, name, slot) in slots {
-            let key = name.trim_start_matches("item_");
-            let title = entity_name(key);
-            let help = if is_spell {
-                format!(
-                    "{}  ·  {} {}  ·  CD {}",
-                    title,
-                    lang.text("Level"),
-                    fallback(&slot["level"]),
-                    fallback(&slot["cooldown"])
-                )
-            } else {
-                title
-            };
-            icons.draw(
-                ui,
-                inbox,
-                kind,
-                key,
-                if is_spell {
-                    vec2(34., 34.)
-                } else {
-                    vec2(43., 32.)
-                },
-                &help,
-            );
-        }
-    });
-}
-
-fn shop(
-    ui: &mut Ui,
-    report: &dk2b_report_types::Report,
-    packet_id: i64,
-    clock: Option<f64>,
-    lang: Lang,
-    icons: &mut Icons,
-    inbox: &Inbox,
-) {
-    ui.label(RichText::new(lang.text("Recorded recommendations")).strong());
-    let Some(plan) = report.plan_at(packet_id, clock) else {
-        ui.weak(lang.text("No recommendation recorded at this moment"));
-        return;
-    };
-    let active = plan["selected_intent"].as_str().unwrap_or("");
-    let intent = plan["intents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|i| i["id"].as_str() == Some(active));
-    let localized = if lang == Lang::Russian {
-        "label_ru"
-    } else {
-        "label"
-    };
-    if let Some(label) = intent.and_then(|i| {
-        i[localized]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or(i["label"].as_str())
-    }) {
-        ui.colored_label(MINT, label);
-    }
-    for p in plan["purchases"]
-        .as_array()
-        .or_else(|| intent.and_then(|i| i["purchases"].as_array()))
-        .into_iter()
-        .flatten()
-    {
-        let name = p["item"].as_str().unwrap_or("").trim_start_matches("item_");
-        let title = entity_name(name);
-        ui.horizontal(|ui| {
-            icons.draw(ui, inbox, "items", name, vec2(37., 28.), &title);
-            ui.vertical(|ui| {
-                ui.strong(title);
-                let key = if lang == Lang::Russian {
-                    "reason_ru"
-                } else {
-                    "reason"
-                };
-                if let Some(reason) = p["reasons"][lang.code()]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or(p[key].as_str())
-                    .filter(|s| !s.is_empty())
-                    .or(p["reason"].as_str())
-                {
-                    text(ui, reason, icons, inbox, lang);
-                }
-            });
-        });
-    }
-    if let Some(e) = plan["error"].as_str() {
-        ui.weak(dk2b_locales::diagnostic(lang, e));
-    }
-}
-
-pub fn snapshot(ui: &mut Ui, review: &mut Review, lang: Lang, icons: &mut Icons, inbox: &Inbox) {
+pub fn snapshot(ui: &mut Ui, review: &mut Review, _lang: Lang, icons: &mut Icons, _inbox: &Inbox) {
     if review.offline_stats.is_some() || review.offline_chat.is_some() {
         let tab = dota_review::offline_stats::tabs_with_chat(
             ui,
             &review.report.id,
             review.offline_chat.is_some(),
         );
-        if tab == dota_review::offline_stats::Tab::Chat {
-            if let Some(chat) = &review.offline_chat {
-                if let Some(clock) = dota_review::offline_stats::show_chat(ui, chat, icons) {
-                    review.seek(clock);
-                    ui.ctx().request_repaint();
-                }
-            }
-            return;
-        }
         if tab != dota_review::offline_stats::Tab::Overview {
-            if let Some(stats) = &review.offline_stats {
-                let seek = if tab == dota_review::offline_stats::Tab::Vision { let bg = review.frame.as_ref().and_then(|(raw,_)|icons.terrain(ui.ctx(),raw)); dota_review::vision_actions::show_with_map(ui, &stats.vision_actions, icons, bg.as_ref()) } else if tab == dota_review::offline_stats::Tab::Teamfights { let bg=review.frame.as_ref().and_then(|(raw,_)|icons.terrain(ui.ctx(),raw)); dota_review::offline_stats::show_teamfights_with_map(ui,stats,icons,bg.as_ref()) } else { dota_review::offline_stats::show(ui, tab, stats, icons) }; if let Some(clock) = seek {
-                    review.seek(clock);
-                    ui.ctx().request_repaint();
-                }
-            }
+            let background=matches!(tab,dota_review::offline_stats::Tab::Vision|dota_review::offline_stats::Tab::Movement|dota_review::offline_stats::Tab::Teamfights).then(||review.frame.as_ref().and_then(|(raw,_)|icons.terrain(ui.ctx(),raw))).flatten();
+            let seek=ui.push_id(("report-analysis",&review.report.id),|ui|dota_review::dashboard::analysis(ui,tab,review.offline_stats.as_ref(),review.offline_chat.as_ref(),background.as_ref(),review.displayed_clock(),icons)).inner;
+            if let Some(clock)=seek {review.seek(clock);ui.ctx().request_repaint();}
             return;
         }
     }
     let cursor = review.displayed_clock();
-    let displayed_packet = review.displayed_cursor().packet_id;
     let mut seek = None;
     let catalog = icons.review_catalog(review.report.reference.as_ref());
     let Some((raw, peers)) = &review.frame else {
@@ -514,6 +376,7 @@ pub fn snapshot(ui: &mut Ui, review: &mut Review, lang: Lang, icons: &mut Icons,
         })
         .collect();
     let index = review.index.as_ref();
+    let empty_activity=dota_review::activity::ActivityAnalytics::default();
     let data = dota_review::dashboard::Overview {
         raw,
         result: &review.report.summary.result,
@@ -522,112 +385,25 @@ pub fn snapshot(ui: &mut Ui, review: &mut Review, lang: Lang, icons: &mut Icons,
         clock: cursor,
         peers: &score_peers,
         combat: Some(&combat),
-        analytics: index.map(|i| dota_review::dashboard::Analytics {
-            graphs: &i.graphs,
-            recommendations: &i.recommendations,
-            activity: &i.activity,
-            background: background.as_ref(), vision: review.offline_stats.as_ref().map(|s| &s.vision_actions),
+        analytics: Some(dota_review::dashboard::Analytics {
+            graphs:index.map(|i|i.graphs.as_slice()).unwrap_or_default(),
+            recommendations:review.recommendations(),
+            activity:index.map(|i|&i.activity).unwrap_or(&empty_activity),
+            background:background.as_ref(),vision:review.offline_stats.as_ref().map(|s|&s.vision_actions),
         }),
     };
+    // Same fitted dashboard as the desktop. No duplicate bottom inspector,
+    // party or recommendation panels: the shared strip/dashboard owns them.
+    if let Some(error)=&review.index_error {ui.weak(error);}
     if ui.available_width() >= 700. {
-        let pane = ui.available_rect_before_wrap();
-        let footer_height = 30.;
-        let area = egui::Rect::from_min_max(
-            pane.min,
-            egui::pos2(
-                pane.right(),
-                (pane.bottom() - footer_height).max(pane.top()),
-            ),
-        );
+        let area=ui.available_rect_before_wrap();
         if area.is_positive() {
-            let fit_id = ui.id().with(("report-overview-fit", &review.report.id));
-            dota_review::dashboard::fit(
-                ui,
-                area,
-                fit_id,
-                ("report-overview-content", &review.report.id),
-                |ui| {
-                    seek = dota_review::dashboard::show(ui, &data, false, icons, &catalog);
-                },
-            );
+            let fit_id=ui.id().with(("report-overview-fit",&review.report.id));
+            dota_review::dashboard::fit(ui,area,fit_id,("report-overview-content",&review.report.id),|ui|{seek=dota_review::dashboard::show(ui,&data,false,icons,&catalog);});
             ui.advance_cursor_after_rect(area);
         }
-        ui.horizontal(|ui| {
-            let details = ui.small_button(lang.text("Recorded recommendations"));
-            egui::Popup::from_toggle_button_response(&details)
-                .width(420.)
-                .show(|ui| {
-                    ScrollArea::vertical().max_height(280.).show(ui, |ui| {
-                        shop(
-                            ui,
-                            &review.report,
-                            displayed_packet,
-                            cursor,
-                            lang,
-                            icons,
-                            inbox,
-                        )
-                    });
-                });
-            let raw_button = ui.small_button(lang.text("Raw snapshot"));
-            egui::Popup::from_toggle_button_response(&raw_button)
-                .width(500.)
-                .show(|ui| {
-                    ScrollArea::vertical().max_height(320.).show(ui, |ui| {
-                        let text = review.formatted.get_or_insert_with(|| {
-                            serde_json::to_string_pretty(raw).unwrap_or_default()
-                        });
-                        ui.add(
-                            egui::Label::new(RichText::new(text.as_str()).monospace().size(12.))
-                                .wrap(),
-                        );
-                    });
-                });
-            if !peers.is_empty() {
-                let team = ui.small_button(lang.text("Party"));
-                egui::Popup::from_toggle_button_response(&team)
-                    .width(340.)
-                    .show(|ui| {
-                        ScrollArea::vertical().max_height(280.).show(ui, |ui| {
-                            for p in peers {
-                                ui.label(&p.nickname);
-                                slots(ui, &p.state, icons, inbox, "abilities", lang);
-                            }
-                        });
-                    });
-            }
-            if let Some(error) = &review.index_error {
-                ui.weak(error);
-            }
-        });
-    } else {
-        ScrollArea::vertical()
-            .id_salt(("snapshot", &review.report.id))
-            .show(ui, |ui| {
-                seek = dota_review::dashboard::show(ui, &data, true, icons, &catalog);
-                ui.collapsing(lang.text("Recorded recommendations"), |ui| {
-                    shop(
-                        ui,
-                        &review.report,
-                        displayed_packet,
-                        cursor,
-                        lang,
-                        icons,
-                        inbox,
-                    )
-                });
-                ui.collapsing(lang.text("Raw snapshot"), |ui| {
-                    let text = review.formatted.get_or_insert_with(|| {
-                        serde_json::to_string_pretty(raw).unwrap_or_default()
-                    });
-                    ui.add(
-                        egui::Label::new(RichText::new(text.as_str()).monospace().size(12.)).wrap(),
-                    );
-                });
-                if let Some(error) = &review.index_error {
-                    ui.weak(error);
-                }
-            });
+    }else{
+        ScrollArea::vertical().id_salt(("snapshot",&review.report.id)).show(ui,|ui|{seek=dota_review::dashboard::show(ui,&data,true,icons,&catalog);});
     }
     if let Some(clock) = seek {
         review.seek(clock);

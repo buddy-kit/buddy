@@ -13,7 +13,7 @@ if (typeof WebSocket === "undefined") {
     process.exit(child.status ?? 1);
 }
 const { values: opt } = parseArgs({ options: Object.fromEntries(
-    ["url", "packet-id", "clock", "hero", "browser", "screenshots", "expect-pending", "inject-frame-failures"].map(k => [k, {type:"string"}])) });
+    ["url", "packet-id", "clock", "hero", "browser", "screenshots", "expect-pending", "inject-frame-failures", "fixture-recommendations"].map(k => [k, {type:"string"}])) });
 for (const name of ["url", "packet-id", "clock", "hero"]) {
     if (!opt[name]) throw Error(`Missing --${name}`);
 }
@@ -132,9 +132,10 @@ try {
     async function expectFrame(expectedClock) {
         const packet = timed.findLast(p=>p.clock<=expectedClock) || timed[0];
         for(let i=0;i<(opt["inject-frame-failures"]?300:80);i++) {
-            const {result} = await cdp("Runtime.evaluate",{expression:'document.querySelector("canvas").getAttribute("aria-label")'});
+            const {result} = await cdp("Runtime.evaluate",{expression:'({label:document.querySelector("canvas").getAttribute("aria-label"),description:document.querySelector("canvas").getAttribute("aria-description")})',returnByValue:true});
             const response = packets.at(-1);
-            if(result.value?.endsWith("#"+packet.id) && response?.status===200 &&
+            const recommendationOk = !opt["fixture-recommendations"] || (result.value?.description?.includes("Review analytics ready") && result.value.description.includes(expectedClock >= timed.at(-1).clock ? "blink" : "boots"));
+            if(recommendationOk && result.value?.label?.endsWith("#"+packet.id) && response?.status===200 &&
                 response.url.pathname.endsWith("/packets/"+packet.id) &&
                 Number(response.url.searchParams.get("clock"))===expectedClock) return;
             await wait(60);
@@ -156,7 +157,8 @@ try {
                 canvasWidth:document.querySelector("canvas")?.getBoundingClientRect().width,
                 canvasHeight:document.querySelector("canvas")?.getBoundingClientRect().height,
                 scrollWidth:document.documentElement.scrollWidth, rendered:document.querySelector("canvas")?.getAttribute("aria-label"),
-                status:document.getElementById("startup")?.textContent
+                status:document.getElementById("startup")?.textContent,
+                description:document.querySelector("canvas")?.getAttribute("aria-description")
             })`,returnByValue:true});
             lastState=data.result.value || {};
             if(opt["expect-pending"] && !pendingSeen && /Queued for processing|Processing report/.test(lastState.rendered || "")) {
@@ -171,7 +173,8 @@ try {
             const right=packets.some(r=>r.status===200 &&
                 r.url.pathname.endsWith("/packets/"+opt["packet-id"]) &&
                 Number(r.url.searchParams.get("clock"))===seconds);
-            if(lastState.started && right && reviewLoaded && lastState.rendered?.endsWith("#"+opt["packet-id"]) && lastState.title.toLowerCase().startsWith(expectedHero+" · "+expectedTime)) {
+            const recommendationOk = !opt["fixture-recommendations"] || (lastState.description?.includes("Review analytics ready") && lastState.description.includes("boots"));
+            if(recommendationOk && lastState.started && right && reviewLoaded && lastState.rendered?.endsWith("#"+opt["packet-id"]) && lastState.title.toLowerCase().startsWith(expectedHero+" · "+expectedTime)) {
                 ok=true; break;
             }
             if(errors.length) break;
