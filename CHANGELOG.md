@@ -54,6 +54,8 @@
 
 ### Fixed
 
+- Match Back and Settings in the desktop Social header while keeping the full controller buttons.
+
 - Prefer high-resolution local artwork for shared builds in chat and the expanded plan.
 
 - Show equipment names in two rows on Dota 2 replay cards missing item artwork. Omit duplicate hero labels when portraits are unavailable.
