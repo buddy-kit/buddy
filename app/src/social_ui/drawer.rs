@@ -158,11 +158,22 @@ pub(crate) fn width(ctx: &Context) -> f32 {
     (ctx.content_rect().width() - 41.).clamp(180., 405.)
 }
 
-pub(crate) fn back(ui: &mut Ui) -> bool {
-    let (rect, r) = ui.allocate_exact_size(
-        vec2(44., 42.),
+const HEADER_HIT: egui::Vec2 = vec2(44., 42.);
+
+fn header_control(hit: Rect, desktop: bool) -> (Rect, f32) {
+    if desktop {
+        (Rect::from_center_size(hit.center(), vec2(34., 34.)), 0.82)
+    } else {
+        (hit, 1.)
+    }
+}
+
+fn back(ui: &mut Ui, desktop: bool) -> bool {
+    let (hit, r) = ui.allocate_exact_size(
+        HEADER_HIT,
         Sense::click() - Sense::focusable_noninteractive(),
     );
+    let (rect, scale) = header_control(hit, desktop);
     let hot = r.hovered() || r.has_focus();
     let fill = if hot {
         ui.visuals().selection.bg_fill
@@ -178,11 +189,12 @@ pub(crate) fn back(ui: &mut Ui) -> bool {
         .rect(rect, 5., fill, stroke, egui::StrokeKind::Inside);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Back"));
     let c = rect.center();
-    let stroke = Stroke::new(1.8_f32, ui.visuals().hyperlink_color);
+    let stroke = Stroke::new(1.8 * scale, ui.visuals().hyperlink_color);
+    let point = |x, y| c + vec2(x, y) * scale;
     let p = ui.painter();
-    p.line_segment([c + vec2(-9., 0.), c + vec2(9., 0.)], stroke);
+    p.line_segment([point(-9., 0.), point(9., 0.)], stroke);
     p.add(egui::Shape::line(
-        vec![c + vec2(-2., -7.), c + vec2(-9., 0.), c + vec2(-2., 7.)],
+        vec![point(-2., -7.), point(-9., 0.), point(-2., 7.)],
         stroke,
     ));
     r.clicked()
@@ -192,6 +204,7 @@ pub(crate) fn header(
     ui: &mut Ui,
     theme: &Theme,
     back_visible: bool,
+    controller: bool,
     profile: impl FnOnce(&mut Ui),
 ) -> bool {
     let compact = ui.available_width() <= 360.;
@@ -223,7 +236,7 @@ pub(crate) fn header(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             if back_visible {
-                close = back(ui);
+                close = back(ui, compact_desktop(controller));
                 ui.add_space(9.);
             }
             let icon = ui.allocate_exact_size(vec2(34., 38.), Sense::hover()).0;
@@ -437,7 +450,9 @@ impl Social {
                     - if self.error.is_empty() { 0. } else { 30. })
                 .max(156.);
                 let list = self.drawer.page == Page::List;
-                if header(ui, theme, !list, |ui| self.profile(ui, theme, mode, list)) {
+                if header(ui, theme, !list, self.device.is_some(), |ui| {
+                    self.profile(ui, theme, mode, list)
+                }) {
                     self.back_to_list();
                 }
                 if list {
@@ -1100,12 +1115,9 @@ impl Profile {
             .min((ui.available_width() - 104.).clamp(0., 140.));
         let w = if portrait { 104. + text_w } else { 44. };
         let (r, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
-        let hit = Rect::from_center_size(r.right_center() - vec2(22., 0.), vec2(44., 42.));
-        let settings = if self.desktop {
-            Rect::from_center_size(hit.center(), vec2(34., 34.))
-        } else {
-            hit
-        };
+        let hit =
+            Rect::from_center_size(r.right_center() - vec2(HEADER_HIT.x / 2., 0.), HEADER_HIT);
+        let (settings, scale) = header_control(hit, self.desktop);
         let b = ui.interact(
             hit,
             ui.id().with("social-gear"),
@@ -1135,12 +1147,7 @@ impl Profile {
             },
             egui::StrokeKind::Inside,
         );
-        icons::gear(
-            p,
-            settings.center(),
-            gold,
-            if self.desktop { 0.82 } else { 1. },
-        );
+        icons::gear(p, settings.center(), gold, scale);
         if portrait {
             let picture = Rect::from_center_size(
                 r.left_center() + vec2(19., 0.),
@@ -1674,6 +1681,43 @@ fn desktop_drawer_preserves_footer_height_until_controller_input() {
 }
 
 #[test]
+fn back_and_settings_share_a_centered_frame() {
+    let ctx = Context::default();
+    for controller in [false, true] {
+        let desktop = compact_desktop(controller);
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(if controller { 405. } else { 320. });
+                let theme = Theme::default();
+                theme.apply_social(ui);
+                header(ui, &theme, true, controller, |ui| {
+                    Profile {
+                        desktop,
+                        ..Default::default()
+                    }
+                    .paint(ui, &theme, false);
+                });
+            });
+        });
+        let size = if desktop {
+            vec2(34., 34.)
+        } else {
+            vec2(44., 42.)
+        };
+        let buttons: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == size => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert!((buttons[0].center().y - buttons[1].center().y).abs() <= 0.5);
+    }
+}
+
+#[test]
 fn desktop_profile_centers_text_on_the_gear() {
     let ctx = Context::default();
     for state in ["Online", "Invisible", "Offline"] {
@@ -1682,7 +1726,7 @@ fn desktop_profile_centers_text_on_the_gear() {
                 ui.set_width(320.);
                 let theme = Theme::default();
                 theme.apply_social(ui);
-                header(ui, &theme, false, |ui| {
+                header(ui, &theme, false, false, |ui| {
                     Profile {
                         desktop: true,
                         pointer: true,
