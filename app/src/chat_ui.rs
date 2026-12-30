@@ -762,84 +762,87 @@ impl ChatUi {
             });
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            let quick = ui.small_button("Quick");
-            egui::Popup::menu(&quick).show(|ui| {
-                let card = self.history.iter().any(|m| {
-                    Some(&m.id) == self.reply_target.as_ref()
-                        && matches!(m.payload, Payload::Share(_))
-                });
-                for &phrase in couch::phrases(card, self.reply_target.is_some()) {
-                    if ui
-                        .add_enabled(self.text.is_empty(), egui::Button::new(phrase))
-                        .clicked()
-                    {
-                        self.text = phrase.into();
-                        ui.close();
-                    }
-                }
-            });
-            let emoji = chat_action_icon(ui, "emoji", true).on_hover_text("Emoji");
-            egui::Popup::menu(&emoji)
-                .frame(theme.social_frame(ui.style()))
-                .show(|ui| {
-                    ui.horizontal(|ui| {
-                        for &emoji in buddy_net::chat::MAX_EMOJI {
-                            if cards::emoji_button(ui, emoji) && self.text.chars().count() < 1000 {
-                                self.text.push_str(emoji);
-                                ui.close();
-                            }
-                        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), COMPOSER_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.;
+                let quick = ui.add_sized(
+                    [55., COMPOSER_HEIGHT],
+                    egui::Button::new(egui::RichText::new("Quick").size(15.)),
+                );
+                egui::Popup::menu(&quick).show(|ui| {
+                    let card = self.history.iter().any(|m| {
+                        Some(&m.id) == self.reply_target.as_ref()
+                            && matches!(m.payload, Payload::Share(_))
                     });
+                    for &phrase in couch::phrases(card, self.reply_target.is_some()) {
+                        if ui
+                            .add_enabled(self.text.is_empty(), egui::Button::new(phrase))
+                            .clicked()
+                        {
+                            self.text = phrase.into();
+                            ui.close();
+                        }
+                    }
                 });
-            let text = egui::Frame::new()
-                .fill(ui.visuals().extreme_bg_color)
-                .corner_radius(4)
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.add_sized(
-                        [(ui.available_width() - 31.).max(85.), 34.],
-                        egui::TextEdit::multiline(&mut self.text)
-                            .frame(false)
-                            .desired_rows(2)
-                            .hint_text("Message")
-                            .char_limit(1000),
-                    )
-                })
-                .inner;
-            if std::mem::take(&mut self.reply_focus) {
-                text.request_focus();
-            }
-            let enter = text.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-            let can_send = !self.text.trim().is_empty();
-            if chat_action_icon(ui, "send", can_send)
-                .on_hover_text("Send message")
-                .clicked()
-                && can_send
-                || can_send && enter
-            {
-                let text_value = self.text.trim().to_owned();
-                let payload = if let Some(to) = self.reply_target.clone() {
-                    Payload::Reply {
-                        to,
-                        text: text_value,
-                    }
-                } else {
-                    Payload::Text(text_value)
-                };
-                match c.send_chat(peer.to_owned(), payload) {
-                    Ok(()) => {
-                        self.text.clear();
-                        self.reply_target = None;
-                        self.next_history = Instant::now();
-                        self.status.clear();
-                        text.request_focus();
-                    }
-                    Err(e) => self.status = e.to_string(),
+                let emoji = chat_action_icon(ui, "emoji", true).on_hover_text("Emoji");
+                egui::Popup::menu(&emoji)
+                    .frame(theme.social_frame(ui.style()))
+                    .show(|ui| {
+                        ui.horizontal(|ui| {
+                            for &emoji in buddy_net::chat::MAX_EMOJI {
+                                if cards::emoji_button(ui, emoji)
+                                    && self.text.chars().count() < 1000
+                                {
+                                    self.text.push_str(emoji);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                let width = ui.available_width() - ACTION_WIDTH - ui.spacing().item_spacing.x;
+                let text = message_field(
+                    ui,
+                    egui::Id::new(("floating-message", peer)),
+                    &mut self.text,
+                    width,
+                    true,
+                );
+                if std::mem::take(&mut self.reply_focus) {
+                    text.request_focus();
                 }
-            }
-        });
+                let enter = text.has_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                let can_send = !self.text.trim().is_empty();
+                if chat_action_icon(ui, "send", can_send)
+                    .on_hover_text("Send message")
+                    .clicked()
+                    && can_send
+                    || can_send && enter
+                {
+                    let text_value = self.text.trim().to_owned();
+                    let payload = if let Some(to) = self.reply_target.clone() {
+                        Payload::Reply {
+                            to,
+                            text: text_value,
+                        }
+                    } else {
+                        Payload::Text(text_value)
+                    };
+                    match c.send_chat(peer.to_owned(), payload) {
+                        Ok(()) => {
+                            self.text.clear();
+                            self.reply_target = None;
+                            self.next_history = Instant::now();
+                            self.status.clear();
+                            text.request_focus();
+                        }
+                        Err(e) => self.status = e.to_string(),
+                    }
+                }
+            },
+        );
         if self.downloading {
             ui.add(egui::Spinner::new().size(12.))
                 .on_hover_text("Downloading recording");
@@ -853,9 +856,77 @@ impl ChatUi {
         }
     }
 }
+const COMPOSER_HEIGHT: f32 = 34.;
+const ACTION_WIDTH: f32 = 32.;
+
+fn message_field(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &mut String,
+    width: f32,
+    multiline: bool,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width.max(64.), COMPOSER_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, 5., ui.visuals().extreme_bg_color);
+    let inner = rect.shrink(1.);
+    let field = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.shrink_clip_rect(inner);
+                let edit = if multiline {
+                    egui::TextEdit::multiline(text).desired_rows(1).return_key(
+                        egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter),
+                    )
+                } else {
+                    egui::TextEdit::singleline(text)
+                }
+                .id(id)
+                .frame(false)
+                .margin(egui::Margin::symmetric(7, 0))
+                .hint_text("Message")
+                .font(egui::FontId::proportional(16.))
+                .vertical_align(egui::Align::Center)
+                .min_size(egui::vec2(0., inner.height()))
+                .desired_width(f32::INFINITY)
+                .char_limit(1000);
+                if multiline {
+                    egui::ScrollArea::vertical()
+                        .id_salt(id.with("draft"))
+                        .max_height(inner.height())
+                        .min_scrolled_height(0.)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ui.add(edit))
+                        .inner
+                } else {
+                    ui.add(edit)
+                }
+            },
+        )
+        .inner;
+    let color = if field.has_focus() {
+        ui.visuals().hyperlink_color
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.55)
+    };
+    ui.painter().rect_stroke(
+        rect,
+        5.,
+        egui::Stroke::new(1_f32, color),
+        egui::StrokeKind::Inside,
+    );
+    field
+}
+
 fn chat_action_icon(ui: &mut egui::Ui, icon: &str, enabled: bool) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(
-        egui::vec2(if icon == "send" { 25. } else { 18. }, 25.),
+        egui::vec2(ACTION_WIDTH, COMPOSER_HEIGHT),
         if enabled {
             egui::Sense::click()
         } else {
@@ -874,20 +945,20 @@ fn chat_action_icon(ui: &mut egui::Ui, icon: &str, enabled: bool) -> egui::Respo
         p.rect_filled(r, 4., ui.visuals().widgets.hovered.bg_fill);
     }
     if icon == "send" {
-        let a = c + egui::vec2(-7., -4.);
-        let b = c + egui::vec2(8., 0.);
-        let d = c + egui::vec2(-7., 4.);
+        let a = c + egui::vec2(-10., -7.);
+        let b = c + egui::vec2(11., 0.);
+        let d = c + egui::vec2(-10., 7.);
         p.line_segment([a, b], stroke);
         p.line_segment([b, d], stroke);
-        p.line_segment([d, c + egui::vec2(-3., 0.)], stroke);
-        p.line_segment([c + egui::vec2(-3., 0.), a], stroke);
-        p.line_segment([c + egui::vec2(-3., 0.), b], stroke);
+        p.line_segment([d, c + egui::vec2(-5., 0.)], stroke);
+        p.line_segment([c + egui::vec2(-5., 0.), a], stroke);
+        p.line_segment([c + egui::vec2(-5., 0.), b], stroke);
     } else {
-        p.circle_stroke(c, 6., stroke);
-        p.circle_filled(c + egui::vec2(-2., -1.6), 0.8, color);
-        p.circle_filled(c + egui::vec2(2., -1.6), 0.8, color);
-        p.line_segment([c + egui::vec2(-2.8, 1.4), c + egui::vec2(0., 3.2)], stroke);
-        p.line_segment([c + egui::vec2(0., 3.2), c + egui::vec2(2.8, 1.4)], stroke);
+        p.circle_stroke(c, 9., stroke);
+        p.circle_filled(c + egui::vec2(-3., -2.), 1.1, color);
+        p.circle_filled(c + egui::vec2(3., -2.), 1.1, color);
+        p.line_segment([c + egui::vec2(-4., 2.), c + egui::vec2(0., 4.5)], stroke);
+        p.line_segment([c + egui::vec2(0., 4.5), c + egui::vec2(4., 2.)], stroke);
     }
     response
 }
@@ -1106,5 +1177,52 @@ fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Resu
         assert!(text.contains(expected), "{expected} missing from {text}");
     }
     assert_eq!(text.matches("Preview only").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn floating_composer_stays_inside_small_windows() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let controller = Controller::start(buddy_net::social::Store::at(tmp.path().join("social")))?;
+    let ctx = egui::Context::default();
+    let theme = Theme::default();
+    let mut chat = ChatUi::default();
+    for size in [egui::vec2(285., 245.), egui::vec2(380., 450.)] {
+        for draft in ["".to_owned(), "Long draft\n".repeat(80)] {
+            chat.text = draft;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(theme.social_frame(&ctx.style()))
+                    .show(ctx, |ui| {
+                        let bounds = ui.max_rect();
+                        chat.contents(ui, &controller, "fixture", "Example", &theme, &[]);
+                        assert!(
+                            bounds.expand(0.5).contains_rect(ui.min_rect()),
+                            "{:?} outside {bounds:?}",
+                            ui.min_rect()
+                        );
+                    });
+            });
+            if chat.text.is_empty() {
+                let center = |label: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == label => {
+                                Some(t.pos.y + t.galley.size().y / 2.)
+                            }
+                            _ => None,
+                        })
+                        .expect("visible composer label")
+                };
+                assert!((center("Message") - center("Quick")).abs() <= 1.);
+            }
+        }
+    }
     Ok(())
 }

@@ -1229,7 +1229,7 @@ pub(super) fn build_card(
         card.cells.iter().take(shown).collect()
     };
     let mut hint = if enabled {
-        "View build"
+        ""
     } else if downloading {
         "Loading…"
     } else {
@@ -1261,6 +1261,17 @@ pub(super) fn build_card(
             }
         }
     }
-    response.on_hover_text(hint);
+    if enabled {
+        response
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if !hint.is_empty() {
+        egui::Tooltip::for_enabled(&response)
+            .at_pointer()
+            .show(|ui| {
+                ui.label(hint);
+            });
+    }
     action
 }

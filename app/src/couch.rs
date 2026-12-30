@@ -98,11 +98,18 @@ fn suggestions(message: Option<&Message>, game: &str, now: u64, quoted: bool) ->
 impl ChatUi {
     pub(super) fn reserve(&self) -> f32 {
         if !self.inline {
-            return 48.;
+            return COMPOSER_HEIGHT
+                + 16.
+                + if self.downloading || !self.status.is_empty() {
+                    24.
+                } else {
+                    0.
+                };
         }
         let height = match self.panel.mode {
             Mode::Type => 245.,
             Mode::Confirm => 103.,
+            Mode::History if !self.gamepad => COMPOSER_HEIGHT + 16.,
             Mode::History => 67.,
         };
         height + if self.status.is_empty() { 0. } else { 24. }
@@ -180,17 +187,7 @@ impl ChatUi {
         {
             ui.memory_mut(|m| m.request_focus(id));
         }
-        let field = ui.add_sized(
-            [ui.available_width(), 47.],
-            egui::TextEdit::singleline(&mut self.text)
-                .id(id)
-                .hint_text("Message…")
-                .font(egui::FontId::proportional(17.))
-                .min_size(egui::vec2(0., 47.))
-                .vertical_align(egui::Align::Center)
-                .char_limit(1000)
-                .desired_width(f32::INFINITY),
-        );
+        let field = message_field(ui, id, &mut self.text, ui.available_width(), false);
         if focused && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.send_draft(c, peer);
             field.request_focus();
@@ -295,12 +292,8 @@ impl ChatUi {
                 }
             }
         }
-        let dismissed = crate::social_ui::drawer::panel(
-            ctx,
-            theme,
-            "buddy-conversation",
-            self.gamepad,
-            |ui| {
+        let dismissed =
+            crate::social_ui::drawer::panel(ctx, theme, "buddy-conversation", self.gamepad, |ui| {
                 ui.set_height((ctx.content_rect().height() - 88.).clamp(280., 470.));
                 close |= crate::social_ui::drawer::header(ui, theme, true, |ui| {
                     self.profile_settings |= self.profile.paint(ui, theme, false);
@@ -425,8 +418,7 @@ impl ChatUi {
                 if !self.status.is_empty() {
                     ui.vertical_centered(|ui| ui.add(egui::Label::new(&self.status).truncate()));
                 }
-            },
-        );
+            });
         if close || dismissed {
             self.profile_settings = false;
             self.peer = None;
