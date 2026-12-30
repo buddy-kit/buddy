@@ -18,10 +18,12 @@ struct Item {
     source: String,
     notice: Notice,
     created: Instant,
+    peer: Option<String>,
 }
 struct NativeWorker {
-    send: SyncSender<Item>,
+    send: SyncSender<(Item, Option<egui::Context>)>,
     failed: Receiver<Item>,
+    activated: Receiver<String>,
 }
 
 #[derive(Default)]
@@ -30,11 +32,25 @@ pub struct Notifications {
     recent: VecDeque<Item>,
     worker: Option<NativeWorker>,
     last_os: Option<Instant>,
+    local_activation: Option<String>,
 }
 impl Notifications {
     /// The caller decides focus across Buddy's native root and chat windows.
     /// Only the in-app body is allowed to contain a plugin/user message.
     pub fn push(&mut self, source: &str, notice: Notice, focused: bool) {
+        self.push_item(source, notice, focused, None, None);
+    }
+    pub fn push_chat(&mut self, ctx: &egui::Context, peer: String, notice: Notice, focused: bool) {
+        self.push_item("Chat", notice, focused, Some(peer), Some(ctx.clone()));
+    }
+    fn push_item(
+        &mut self,
+        source: &str,
+        notice: Notice,
+        focused: bool,
+        peer: Option<String>,
+        ctx: Option<egui::Context>,
+    ) {
         let notice = Notice::new(notice.kind, notice.message);
         if !notice.valid() {
             return;
@@ -48,8 +64,9 @@ impl Notifications {
             source,
             notice,
             created: Instant::now(),
+            peer,
         };
-        if !self.remember(&item) {
+        if item.peer.is_none() && !self.remember(&item) {
             return;
         }
         if focused {
@@ -57,23 +74,25 @@ impl Notifications {
             return;
         }
         // Burst coalescing: a dozen game/player updates should not flood the OS.
-        if self
-            .last_os
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        if item.peer.is_none()
+            && self
+                .last_os
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
         {
             return;
         }
-        self.last_os = Some(item.created);
+        if item.peer.is_none() {
+            self.last_os = Some(item.created);
+        }
         if self.worker.is_none() {
             self.worker = NativeWorker::start();
         }
         match self.worker.as_ref() {
             Some(worker) => {
-                if let Err(e) = worker.send.try_send(item) {
+                if let Err(e) = worker.send.try_send((item, ctx)) {
                     match e {
-                        mpsc::TrySendError::Full(item) | mpsc::TrySendError::Disconnected(item) => {
-                            self.enqueue(item)
-                        }
+                        mpsc::TrySendError::Full((item, _))
+                        | mpsc::TrySendError::Disconnected((item, _)) => self.enqueue(item),
                     }
                 }
             }
@@ -103,6 +122,11 @@ impl Notifications {
         }
         self.active.push_back(item);
     }
+    pub fn take_activation(&mut self) -> Option<String> {
+        self.local_activation
+            .take()
+            .or_else(|| self.worker.as_ref()?.activated.try_recv().ok())
+    }
     pub fn show(&mut self, ctx: &egui::Context, theme: &Theme) {
         let failed: Vec<_> = self
             .worker
@@ -119,6 +143,7 @@ impl Notifications {
         }
         let width = (ctx.content_rect().width() - 30.).clamp(100., 310.);
         let mut dismiss = None;
+        let mut activate = None;
         egui::Area::new(egui::Id::new((
             "buddy.host.notifications",
             ctx.viewport_id(),
@@ -159,6 +184,12 @@ impl Notifications {
                                     egui::Label::new(RichText::new(&item.notice.message).size(13.))
                                         .wrap(),
                                 );
+                                if let Some(peer) = &item.peer {
+                                    if ui.link("Open chat").clicked() {
+                                        activate = Some(peer.clone());
+                                        dismiss = Some(index);
+                                    }
+                                }
                             },
                         );
                         let (r, action) =
@@ -178,6 +209,10 @@ impl Notifications {
                 });
             }
         });
+        if let Some(peer) = activate {
+            self.local_activation = Some(peer);
+            ctx.request_repaint();
+        }
         if let Some(i) = dismiss {
             self.active.remove(i);
         }
@@ -208,33 +243,77 @@ fn mark(ui: &egui::Ui, r: egui::Rect, kind: Kind, color: Color32) {
 }
 impl NativeWorker {
     fn start() -> Option<Self> {
-        let (send, rx) = mpsc::sync_channel::<Item>(12);
+        let (send, rx) = mpsc::sync_channel::<(Item, Option<egui::Context>)>(12);
         let (failed, receive) = mpsc::sync_channel::<Item>(12);
+        let (activated_tx, activated) = mpsc::sync_channel::<String>(32);
         std::thread::Builder::new()
             .name("buddy-os-notice".into())
             .spawn(move || {
-                while let Ok(item) = rx.recv() {
-                    // Notification content is deliberately generic: no nicknames,
-                    // chat text, game telemetry, paths, or diagnostic strings.
-                    if show_native().is_err() {
-                        let _ = failed.try_send(item);
+                // Each OS handle waits independently: one friend's unanswered
+                // toast must not block another friend's notification.
+                let mut waits = Vec::<std::thread::JoinHandle<()>>::new();
+                while let Ok((item, ctx)) = rx.recv() {
+                    waits.retain(|w| !w.is_finished());
+                    if item.peer.is_none() {
+                        if show_native(false).is_err() {
+                            let _ = failed.try_send(item);
+                        }
+                        continue;
                     }
+                    if waits.len() >= 12 {
+                        let _ = failed.try_send(item);
+                        continue;
+                    }
+                    let tx = activated_tx.clone();
+                    let failed = failed.clone();
+                    waits.push(std::thread::spawn(move || match show_native(true) {
+                        Ok(handle) => {
+                            let peer = item.peer.expect("chat notice");
+                            let _ = handle.wait_for_response(
+                                |response: &notify_rust::NotificationResponse| {
+                                    if chat_clicked(response) && tx.try_send(peer).is_ok() {
+                                        if let Some(ctx) = &ctx {
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            let _ = failed.try_send(item);
+                            if let Some(ctx) = &ctx {
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+                    }));
                 }
             })
             .ok()?;
         Some(Self {
             send,
             failed: receive,
+            activated,
         })
     }
 }
-fn show_native() -> anyhow::Result<()> {
+fn chat_clicked(response: &notify_rust::NotificationResponse) -> bool {
+    matches!(response, notify_rust::NotificationResponse::Default)
+        || matches!(response, notify_rust::NotificationResponse::Action(id) if id == "open-chat" || id == "default")
+}
+fn show_native(chat: bool) -> anyhow::Result<notify_rust::NotificationHandle> {
     #[cfg(target_os = "macos")]
     notify_rust::set_application("io.dk2b.Buddy").map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let mut n = notify_rust::Notification::new();
-    n.appname("Buddy")
-        .summary("Buddy")
-        .body("New activity. Open Buddy to view details.");
+    n.appname("Buddy").summary("Buddy").body(if chat {
+        "New message. Open Buddy to view."
+    } else {
+        "New activity. Open Buddy to view details."
+    });
+    if chat {
+        #[cfg(target_os = "linux")]
+        n.action("default", "Open chat");
+        n.action("open-chat", "Open chat");
+    }
     #[cfg(target_os = "windows")]
     {
         // The current installer registers the executable-path AppID in Start.
@@ -250,9 +329,7 @@ fn show_native() -> anyhow::Result<()> {
             }
         }
     }
-    n.show()
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
+    n.show().map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 #[cfg(test)]
 mod tests {
@@ -266,6 +343,53 @@ mod tests {
         assert_eq!(q.active.len(), 3);
         assert_eq!(q.active[0].notice.message, "b");
         assert!(q.worker.is_none());
+    }
+    #[test]
+    fn activation_is_exact_peer_and_dismiss_is_not_activation() {
+        let ctx = egui::Context::default();
+        let mut q = Notifications::default();
+        for peer in ["profile-one", "profile-two"] {
+            q.push_chat(
+                &ctx,
+                peer.to_owned(),
+                Notice::new(Kind::Info, "New message from SameName"),
+                true,
+            );
+        }
+        assert_eq!(q.active.len(), 2);
+        assert_ne!(q.active[0].peer, q.active[1].peer);
+        q.local_activation = q.active[1].peer.clone();
+        assert_eq!(q.take_activation().as_deref(), Some("profile-two"));
+        assert!(q.take_activation().is_none());
+        assert!(chat_clicked(&notify_rust::NotificationResponse::Default));
+        assert!(chat_clicked(&notify_rust::NotificationResponse::Action(
+            "open-chat".into()
+        )));
+        assert!(!chat_clicked(&notify_rust::NotificationResponse::Action(
+            "unknown".into()
+        )));
+        assert!(!chat_clicked(&notify_rust::NotificationResponse::Closed(
+            notify_rust::CloseReason::Dismissed
+        )));
+    }
+    #[test]
+    fn native_activation_queue_delivers_one_exact_identity_per_click() {
+        let (send, _rx) = mpsc::sync_channel(1);
+        let (_failed_tx, failed) = mpsc::sync_channel(1);
+        let (activations, activated) = mpsc::sync_channel(2);
+        let mut q = Notifications {
+            worker: Some(NativeWorker {
+                send,
+                failed,
+                activated,
+            }),
+            ..Default::default()
+        };
+        activations.send("friend-b".into()).unwrap();
+        activations.send("friend-a".into()).unwrap();
+        assert_eq!(q.take_activation().as_deref(), Some("friend-b"));
+        assert_eq!(q.take_activation().as_deref(), Some("friend-a"));
+        assert!(q.take_activation().is_none());
     }
     #[test]
     fn focused_toast_geometry_renders_without_mutating_host_style() {

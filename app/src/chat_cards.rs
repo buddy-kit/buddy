@@ -121,6 +121,13 @@ fn slot_texture(
     }
     cache.get(data).map(|t| t.id())
 }
+/// Fit without changing the source aspect ratio; unused space remains the
+/// slot background, rather than stretching the hero/item artwork.
+pub(super) fn fit_art(rect: Rect, source: Vec2) -> Rect {
+    let scale =
+        (rect.width().max(0.) / source.x.max(1.)).min(rect.height().max(0.) / source.y.max(1.));
+    Rect::from_center_size(rect.center(), source * scale)
+}
 fn image(p: &egui::Painter, rect: Rect, tex: egui::TextureId) {
     p.image(
         tex,
@@ -490,7 +497,13 @@ fn paint_cell(
     );
     let hint = if let Some(cell) = cell {
         if let Some(tex) = slot_texture(ui, cache, cell) {
-            image(p, r.shrink(1.), tex);
+            let size = cell
+                .icon_png_hex
+                .as_ref()
+                .and_then(|key| cache.get(key))
+                .map(|texture| texture.size_vec2())
+                .unwrap_or(r.size());
+            image(p, fit_art(r.shrink(1.), size), tex);
         } else {
             text(
                 p,
@@ -600,7 +613,7 @@ pub(super) fn draw_card(
             Pos2::new(button.left() - 4., top + 25.),
         ),
         Align2::LEFT_CENTER,
-        &format!("{} · {size}", kind(card)),
+        &format!("Full {}: {size}", kind(card).to_lowercase()),
         10.,
         weak(ui),
     );
@@ -652,7 +665,8 @@ pub(super) fn draw_card(
         .cells
         .iter()
         .find(|c| c.label.eq_ignore_ascii_case(lead));
-    let hero_rect = Rect::from_min_size(Pos2::new(left, hero_y), Vec2::new(30., 27.));
+    let hero_width = if positions.is_some() { 44. } else { 30. };
+    let hero_rect = Rect::from_min_size(Pos2::new(left, hero_y), Vec2::new(hero_width, 27.));
     let portrait = hero.filter(|cell| slot_texture(ui, cache, cell).is_some());
     if let Some(hero) = portrait {
         paint_cell(
@@ -666,7 +680,11 @@ pub(super) fn draw_card(
         );
     }
     let hero_name = hero.map(|c| c.value.as_str()).unwrap_or(&card.title);
-    let hero_left = if portrait.is_some() { left + 34. } else { left };
+    let hero_left = if portrait.is_some() {
+        left + hero_width + 4.
+    } else {
+        left
+    };
     let mut metrics = stats(card);
     let all = metrics.join(" · ");
     let available = (right - hero_left).max(0.);
@@ -759,7 +777,7 @@ pub(super) fn draw_card(
             .iter()
             .filter(|c| !c.label.eq_ignore_ascii_case(lead))
             .collect();
-        let size = ((right - left - 5. * 3.) / 6.).min(25.).max(12.);
+        let size = ((right - left - 5. * 3.) / 6.).clamp(1., 25.);
         if let Some(count) = positions {
             let mut slots = vec![None; count];
             for cell in others {
@@ -1142,9 +1160,14 @@ pub(super) fn tile(
         .and_then(|dir| local_texture(ui, cache, dir, cell.icon_key.as_deref()?))
         .or_else(|| slot_texture(ui, cache, cell));
     if let Some(id) = texture {
-        egui::Image::from_texture((id, r.size()))
+        let source = cache
+            .values()
+            .find(|texture| texture.id() == id)
+            .map(|texture| texture.size_vec2())
+            .unwrap_or(r.size());
+        egui::Image::from_texture((id, source))
             .corner_radius(6)
-            .paint_at(ui, r);
+            .paint_at(ui, fit_art(r, source));
     } else {
         let initials: String = label
             .split_whitespace()
@@ -1350,4 +1373,16 @@ pub(super) fn build_card(
             });
     }
     action
+}
+
+#[test]
+fn hero_and_inventory_art_fit_without_stretch_or_overflow() {
+    for slot in [Vec2::new(44., 27.), Vec2::splat(25.), Vec2::new(7., 9.)] {
+        for source in [Vec2::new(32., 18.), Vec2::new(18., 32.), Vec2::splat(32.)] {
+            let r = Rect::from_min_size(Pos2::ZERO, slot);
+            let fit = fit_art(r, source);
+            assert!(r.contains_rect(fit));
+            assert!((fit.width() / fit.height() - source.x / source.y).abs() < 0.0001);
+        }
+    }
 }

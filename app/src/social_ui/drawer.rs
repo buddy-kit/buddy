@@ -22,6 +22,9 @@ pub(super) struct Drawer {
     rename: Option<String>,
     // Preserve identity when presence reorders the list.
     selected: [Option<String>; 2],
+    new_friend: Option<String>,
+    new_friend_scroll: bool,
+    new_friend_highlight_until: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,6 +356,35 @@ impl Social {
             avatar: self.steam_avatar.clone(),
         }
     }
+    /// Resolve the clicked notification against current confirmed membership.
+    /// A display name is never used for routing.
+    pub fn activate_chat(&mut self, peer: &str, inline: bool) -> bool {
+        let Some(friend) = self
+            .friends
+            .as_ref()
+            .and_then(|c| c.snapshot().friends.get(peer).cloned())
+        else {
+            return false;
+        };
+        self.tab = Tab::Friends;
+        self.picker = None;
+        self.drawer.open = false;
+        self.chat.profile_settings = false;
+        self.chat.friend_details = None;
+        self.chat
+            .open_notification(peer.to_owned(), friend.name, inline);
+        true
+    }
+    pub(super) fn show_new_friend(&mut self, id: String) {
+        self.tab = Tab::Friends;
+        self.drawer.selected[Tab::Friends as usize] = Some(id.clone());
+        self.drawer.new_friend = Some(id);
+        self.drawer.new_friend_scroll = true;
+        self.drawer.new_friend_highlight_until = Some(Instant::now() + Duration::from_secs(8));
+        if self.drawer.open {
+            self.enter_page(Page::List);
+        }
+    }
     pub fn chat_context(&mut self, game: Option<&str>, mode: NetworkMode) {
         if self.chat.modal() {
             self.chat.profile = self.profile_view(mode);
@@ -674,6 +706,11 @@ impl Social {
                 }
                 for item in &rows {
                     let active = selected == item.id;
+                    let newly_added = self.drawer.new_friend.as_ref() == Some(&item.id)
+                        && self
+                            .drawer
+                            .new_friend_highlight_until
+                            .is_some_and(|t| Instant::now() < t);
                     let r = row(
                         ui,
                         item,
@@ -683,8 +720,15 @@ impl Social {
                         devices.hints.get(&item.id).copied().unwrap_or_default(),
                         self.portraits.get(&item.id),
                     );
-                    if active && (step != 0 || change) {
+                    let scroll_new = newly_added && self.drawer.new_friend_scroll;
+                    if active && (step != 0 || change || scroll_new) {
                         r.scroll_to_me(None);
+                        if scroll_new {
+                            self.drawer.new_friend_scroll = false;
+                        }
+                    }
+                    if newly_added {
+                        outline(ui, r.rect);
                     }
                     if r.clicked() || (active && accept) {
                         action = Some((
@@ -1199,7 +1243,35 @@ impl Profile {
     }
 }
 pub(crate) fn title(ui: &mut Ui, name: &str, color: Color32, caption: &str) -> Rect {
+    title_impl(ui, name, color, caption, None)
+}
+pub(crate) fn title_with_portrait(
+    ui: &mut Ui,
+    name: &str,
+    color: Color32,
+    caption: &str,
+    portrait: Option<&egui::TextureHandle>,
+) -> Rect {
+    title_impl(ui, name, color, caption, Some(portrait))
+}
+fn title_impl(
+    ui: &mut Ui,
+    name: &str,
+    color: Color32,
+    caption: &str,
+    portrait: Option<Option<&egui::TextureHandle>>,
+) -> Rect {
     let (heading, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let left = if let Some(texture) = portrait {
+        let rect = Rect::from_center_size(
+            heading.left_center() + vec2(17., 0.),
+            egui::Vec2::splat(34.),
+        );
+        paint_portrait(ui, rect, name, texture);
+        heading.left() + 40.
+    } else {
+        heading.left()
+    };
     let p = ui.painter();
     let ink = ui.visuals().text_color();
     let dim = ui.visuals().weak_text_color();
@@ -1219,13 +1291,13 @@ pub(crate) fn title(ui: &mut Ui, name: &str, color: Color32, caption: &str) -> R
         heading.right() - 8.
     };
     let text = p.layout_no_wrap(name.into(), FontId::new(27., family.clone()), ink);
-    let dot = (heading.left() + text.size().x + 14.).min(x - 30.);
+    let dot = (left + text.size().x + 14.).min(x - 30.);
     p.with_clip_rect(Rect::from_min_max(
-        heading.min,
+        egui::pos2(left, heading.top()),
         egui::pos2(dot - 9., heading.bottom()),
     ))
     .galley(
-        heading.left_center() - vec2(0., text.size().y / 2.),
+        egui::pos2(left, heading.center().y - text.size().y / 2.),
         text,
         ink,
     );
@@ -1355,6 +1427,29 @@ pub(super) fn outline(ui: &Ui, r: Rect) {
         Stroke::NONE,
     ));
 }
+pub(crate) fn paint_portrait(
+    ui: &Ui,
+    rect: Rect,
+    name: &str,
+    portrait: Option<&egui::TextureHandle>,
+) {
+    let radius = (rect.width() * 0.25).min(10.);
+    ui.painter()
+        .rect_filled(rect, radius, ui.visuals().extreme_bg_color);
+    if let Some(t) = portrait {
+        egui::Image::from_texture((t.id(), rect.size()))
+            .corner_radius(radius)
+            .paint_at(ui, rect);
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            name.chars().next().unwrap_or('?').to_uppercase(),
+            FontId::proportional((rect.width() * 0.7).min(24.)),
+            ui.visuals().hyperlink_color,
+        );
+    }
+}
 fn row(
     ui: &mut Ui,
     item: &Entry,
@@ -1400,20 +1495,7 @@ fn row(
     let center = r.left_center() + vec2(inset + if compact { 28. } else { 44. }, 0.);
     let rect = Rect::from_center_size(center, egui::Vec2::splat(if compact { 34. } else { 54. }));
     if people {
-        p.rect_filled(rect, 10., ui.visuals().extreme_bg_color);
-        if let Some(t) = portrait {
-            egui::Image::from_texture((t.id(), rect.size()))
-                .corner_radius(10)
-                .paint_at(ui, rect);
-        } else {
-            p.text(
-                center,
-                Align2::CENTER_CENTER,
-                item.name.chars().next().unwrap_or('?').to_uppercase(),
-                FontId::proportional(24.),
-                gold,
-            );
-        }
+        paint_portrait(ui, rect, &item.name, portrait);
     } else {
         let icon = if item.id == LOCAL {
             Device::local()

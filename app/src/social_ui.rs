@@ -5,7 +5,7 @@ use buddy_net::{
     invites::{self, Published, Scope},
     local::Client,
     replica::{DeviceStore, PairRequest},
-    social::{Controller, Store},
+    social::{Controller, Store, SubmissionProgress},
 };
 use buddy_plugin_api::NetworkMode;
 use eframe::egui;
@@ -182,6 +182,32 @@ enum Tab {
     Friends,
     Devices,
 }
+struct FriendSubmission {
+    events: std::sync::mpsc::Receiver<SubmissionProgress>,
+    stage: SubmissionProgress,
+}
+impl FriendSubmission {
+    fn poll(&mut self) {
+        while !matches!(self.stage, SubmissionProgress::Complete(_)) {
+            match self.events.try_recv() {
+                Ok(stage) => self.stage = stage,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.stage =
+                        SubmissionProgress::Complete(Err("Friend request interrupted.".into()));
+                }
+            }
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self.stage {
+            SubmissionProgress::Resolving => "Finding friend...",
+            SubmissionProgress::Contacting => "Contacting friend...",
+            SubmissionProgress::AwaitingAcceptance => "Awaiting acceptance...",
+            SubmissionProgress::Complete(_) => "Updating friends...",
+        }
+    }
+}
 pub struct Social {
     pub mouse: bool,
     pub picker: Option<usize>,
@@ -195,6 +221,7 @@ pub struct Social {
     error: String,
     tab: Tab,
     friend_code: String,
+    friend_submission: Option<FriendSubmission>,
     device_code: String,
     friend_name: String,
     last_pending: Option<String>,
@@ -234,6 +261,7 @@ impl Default for Social {
             error: String::new(),
             tab: Tab::Friends,
             friend_code: String::new(),
+            friend_submission: None,
             device_code: String::new(),
             mouse: false,
             picker: None,
@@ -352,7 +380,9 @@ impl Social {
             self.devices = None;
             self.last_pending = None;
             self.pending_device = None;
-            self.error.clear();
+            if self.friend_submission.take().is_some() {
+                self.error = "Friend request interrupted: offline".into();
+            }
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -416,6 +446,31 @@ impl Social {
                 }
             }
         }
+        if let Some(submission) = &mut self.friend_submission {
+            submission.poll();
+            let result = match &submission.stage {
+                SubmissionProgress::Complete(Err(e)) => Some(Err(e.clone())),
+                SubmissionProgress::Complete(Ok(id))
+                    if self
+                        .friends
+                        .as_ref()
+                        .is_some_and(|c| c.snapshot().friends.contains_key(id)) =>
+                {
+                    Some(Ok(id.clone()))
+                }
+                _ => None,
+            };
+            if let Some(result) = result {
+                self.friend_submission = None;
+                match result {
+                    Ok(id) => {
+                        self.friend_code.clear();
+                        self.show_new_friend(id);
+                    }
+                    Err(e) => self.error = e,
+                }
+            }
+        }
         // One compatible game worker owns the shared device identity; the UI
         // controls that worker, not a second competing Iroh identity/session.
         let chosen = installed
@@ -461,6 +516,7 @@ impl Social {
         if self.picker.is_some() || self.chat.profile_settings {
             return None;
         }
+        self.chat.sync_portrait(&self.portraits);
         let was_chat = self.chat.modal();
         let open = self
             .chat
@@ -475,7 +531,24 @@ impl Social {
         }
         open
     }
-    pub fn take_chat_notices(&mut self) -> Vec<(String, usize)> {
+    pub fn background_chat(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        theme: &Theme,
+        installed: &[plugins::Installed],
+    ) -> Option<crate::chat_ui::OpenShared> {
+        if self.chat.notification_popout() {
+            // A notification may be activated while a game replay or settings is
+            // open. Render its separate conversation without discarding that view.
+            self.chat.sync_portrait(&self.portraits);
+            self.chat
+                .show(ctx, root, self.friends.as_ref(), theme, installed)
+        } else {
+            None
+        }
+    }
+    pub fn take_chat_notices(&mut self) -> Vec<(String, String, usize)> {
         self.chat.take_notices()
     }
     pub fn chat_focused(&self) -> bool {
@@ -552,7 +625,7 @@ impl Social {
             Tab::Friends => {
                 if let Some(c) = &self.friends {
                     let s = c.snapshot();
-                    if self.invite_pending && !s.busy {
+                    if self.invite_pending && !s.busy && self.friend_submission.is_none() {
                         self.invite_pending = false;
                         if !s.invite.as_ref().is_some_and(Published::valid) {
                             self.error = err(c.publish());
@@ -562,7 +635,7 @@ impl Social {
                         ui,
                         s.invite.as_ref(),
                         self.friend_code.is_empty(),
-                        s.busy,
+                        s.busy || self.friend_submission.is_some(),
                         || c.publish(),
                         &mut self.error,
                         &s.status,
@@ -570,21 +643,44 @@ impl Social {
                     ui.separator();
                     ui.weak("Friend code");
                     ui.horizontal(|ui| {
-                        let enter = code_edit(
-                            ui,
-                            &mut self.friend_code,
-                            std::mem::take(&mut self.add_focus),
-                        );
-                        let ready = !s.busy && invites::normalize(&self.friend_code).is_ok();
-                        if ui
-                            .add_enabled_ui(ready, |ui| check_button(ui))
-                            .inner
-                            .clicked()
-                            || (ready && enter)
-                        {
-                            self.error = err(c.submit(self.friend_code.clone()));
+                        let pending = self.friend_submission.is_some();
+                        let enter = ui
+                            .add_enabled_ui(!pending, |ui| {
+                                code_edit(
+                                    ui,
+                                    &mut self.friend_code,
+                                    std::mem::take(&mut self.add_focus),
+                                )
+                            })
+                            .inner;
+                        let ready =
+                            !pending && !s.busy && invites::normalize(&self.friend_code).is_ok();
+                        let confirm = ui.add_enabled_ui(ready, |ui| check_button(ui)).inner;
+                        let confirm = if let Some(submission) = &self.friend_submission {
+                            confirm.on_disabled_hover_text(submission.label())
+                        } else {
+                            confirm
+                        };
+                        if ready && (confirm.clicked() || enter) {
+                            match c.submit(self.friend_code.clone()) {
+                                Ok(events) => {
+                                    self.error.clear();
+                                    self.friend_submission = Some(FriendSubmission {
+                                        events,
+                                        stage: SubmissionProgress::Resolving,
+                                    });
+                                }
+                                Err(e) => self.error = e.to_string(),
+                            }
                         }
                     });
+                    if let Some(submission) = &self.friend_submission {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak(submission.label())
+                                .on_hover_text(submission.label());
+                        });
+                    }
                 } else {
                     ui.spinner();
                 }
@@ -1155,4 +1251,35 @@ fn reconnect_waits_for_own_worker_and_keeps_latest_presence_choice() {
     assert!(social.invisible());
     social.update(&ctx, dir.path(), NetworkMode::Disabled, &[]);
     assert!(social.requested_invisible.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn friend_submission_reports_pending_acceptance_and_distinct_completion() {
+    let (tx, events) = std::sync::mpsc::channel();
+    let mut request = FriendSubmission {
+        events,
+        stage: SubmissionProgress::Resolving,
+    };
+    assert_eq!(request.label(), "Finding friend...");
+    tx.send(SubmissionProgress::Contacting).unwrap();
+    request.poll();
+    assert_eq!(request.label(), "Contacting friend...");
+    tx.send(SubmissionProgress::AwaitingAcceptance).unwrap();
+    request.poll();
+    assert_eq!(request.label(), "Awaiting acceptance...");
+    assert!(!matches!(request.stage, SubmissionProgress::Complete(_)));
+    tx.send(SubmissionProgress::Complete(Ok("verified-peer".into())))
+        .unwrap();
+    request.poll();
+    assert!(matches!(&request.stage, SubmissionProgress::Complete(Ok(id)) if id=="verified-peer"));
+    let (tx, events) = std::sync::mpsc::channel();
+    let mut failed = FriendSubmission {
+        events,
+        stage: SubmissionProgress::Resolving,
+    };
+    tx.send(SubmissionProgress::Complete(Err("Declined".into())))
+        .unwrap();
+    failed.poll();
+    assert!(matches!(&failed.stage, SubmissionProgress::Complete(Err(e)) if e=="Declined"));
 }

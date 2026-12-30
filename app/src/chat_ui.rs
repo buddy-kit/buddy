@@ -117,6 +117,8 @@ pub struct ChatUi {
     pub friend_details: Option<String>,
     panel: couch::Panel,
     peer: Option<(String, String)>,
+    portrait: Option<egui::TextureHandle>,
+    notification_chat: bool,
     text: String,
     history: Vec<Message>,
     next_history: Instant,
@@ -135,7 +137,7 @@ pub struct ChatUi {
     read_local: BTreeMap<String, BTreeSet<String>>,
     known_local: BTreeMap<String, BTreeSet<String>>,
     unread: BTreeMap<String, usize>,
-    new_notices: Vec<(String, usize)>,
+    new_notices: Vec<(String, String, usize)>,
     scan_cursor: usize,
     next_unread: Instant,
     focused: bool,
@@ -148,6 +150,8 @@ impl Default for ChatUi {
     fn default() -> Self {
         Self {
             peer: None,
+            portrait: None,
+            notification_chat: false,
             inline: false,
             device: None,
             glyphs: None,
@@ -204,6 +208,21 @@ impl ChatUi {
         }
         self.peer = Some((id, name));
     }
+    pub fn open_notification(&mut self, id: String, name: String, inline: bool) {
+        self.inline = inline;
+        self.preview = None;
+        self.open(id, name);
+        self.notification_chat = true;
+    }
+    pub fn notification_popout(&self) -> bool {
+        self.notification_chat && !self.inline && self.peer.is_some()
+    }
+    pub fn sync_portrait(&mut self, portraits: &BTreeMap<String, egui::TextureHandle>) {
+        self.portrait = self
+            .peer
+            .as_ref()
+            .and_then(|(peer, _)| portraits.get(peer).cloned());
+    }
     pub fn unread_count(&self) -> usize {
         self.unread.values().copied().sum()
     }
@@ -218,7 +237,7 @@ impl ChatUi {
     pub fn unread_for(&self, peer: &str) -> usize {
         self.unread.get(peer).copied().unwrap_or_default()
     }
-    pub fn take_notices(&mut self) -> Vec<(String, usize)> {
+    pub fn take_notices(&mut self) -> Vec<(String, String, usize)> {
         std::mem::take(&mut self.new_notices)
     }
     pub fn focused(&self) -> bool {
@@ -268,7 +287,8 @@ impl ChatUi {
                     .filter(|v| !read.contains(*v))
                     .count();
                 if fresh > 0 && !reading && self.new_notices.len() < 32 {
-                    self.new_notices.push((friend.name.clone(), fresh));
+                    self.new_notices
+                        .push((id.clone(), friend.name.clone(), fresh));
                 }
             }
             self.unread
@@ -386,8 +406,10 @@ impl ChatUi {
                                     .get(&peer)
                                     .map(|p| p.name.clone())
                                     .unwrap_or_default();
-                                self.inline = true;
-                                self.open(peer, name);
+                                if !self.notification_chat || self.peer.is_none() {
+                                    self.inline = true;
+                                    self.open(peer, name);
+                                }
                                 self.status = "Queued".into();
                             }
                             Err(e) => self.status = e.to_string(),
@@ -465,7 +487,7 @@ impl ChatUi {
             }
             return None;
         }
-        if self.offer.is_some() {
+        if self.offer.is_some() && !(self.notification_chat && self.peer.is_some()) {
             self.offer_dialog(ctx, root, c, theme);
             return None;
         }
@@ -690,7 +712,13 @@ impl ChatUi {
             } else {
                 ui.visuals().weak_text_color()
             };
-            let header = crate::social_ui::drawer::title(ui, name, color, "Details");
+            let header = crate::social_ui::drawer::title_with_portrait(
+                ui,
+                name,
+                color,
+                "Details",
+                self.portrait.as_ref(),
+            );
             if ui
                 .interact(header, ui.id().with("friend-details"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -705,6 +733,14 @@ impl ChatUi {
         } else {
             ui.horizontal(|ui| {
                 let online = c.snapshot().online.contains(peer);
+                let (portrait, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(28.), egui::Sense::hover());
+                crate::social_ui::drawer::paint_portrait(
+                    ui,
+                    portrait,
+                    name,
+                    self.portrait.as_ref(),
+                );
                 let (r, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
                 ui.painter().circle_filled(
                     r.center(),
@@ -1253,7 +1289,7 @@ fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Resu
     for expected in [
         "Ready?",
         "Ravenswatch",
-        "Replay ·",
+        "Full replay:",
         "Piper",
         "example",
         "·  Build",
