@@ -5,6 +5,8 @@ mod build_view;
 mod cards;
 #[path = "couch.rs"]
 mod couch;
+#[path = "share_picker.rs"]
+mod picker;
 use crate::{plugins::Installed, theme::Theme};
 use buddy_net::{
     chat::{self, Direction, Message, Payload, ShareCard, ShareCell},
@@ -83,8 +85,7 @@ pub struct ChatUi {
     next_offers: Instant,
     preview: Option<build_view::Preview>,
     offer: Option<Offer>,
-    save_selected: bool,
-    target: Option<String>,
+    recipient: picker::Picker,
     staged: Option<mpsc::Receiver<StageResult>>,
     status: String,
     downloading: bool,
@@ -122,8 +123,7 @@ impl Default for ChatUi {
             next_offers: Instant::now(),
             preview: None,
             offer: None,
-            save_selected: false,
-            target: None,
+            recipient: Default::default(),
             staged: None,
             status: String::new(),
             downloading: false,
@@ -298,7 +298,7 @@ impl ChatUi {
                     continue;
                 }
                 self.status.clear();
-                self.save_selected = false;
+                self.recipient = Default::default();
                 self.offers_seen.insert(path.clone());
                 self.offer = Some(Offer {
                     plugin: plugin.manifest.id.clone(),
@@ -306,7 +306,7 @@ impl ChatUi {
                     dir: dir.clone(),
                     marker: path,
                 });
-                self.target = None;
+
                 return;
             }
         }
@@ -338,6 +338,7 @@ impl ChatUi {
                                     .get(&peer)
                                     .map(|p| p.name.clone())
                                     .unwrap_or_default();
+                                self.inline = true;
                                 self.open(peer, name);
                                 self.status = "Queued".into();
                             }
@@ -382,7 +383,10 @@ impl ChatUi {
             }
             return None;
         }
-        self.offer_dialog(ctx, root, c, theme);
+        if self.offer.is_some() {
+            self.offer_dialog(ctx, root, c, theme);
+            return None;
+        }
         let Some((peer, name)) = self.peer.clone() else {
             return None;
         };
@@ -449,91 +453,20 @@ impl ChatUi {
     fn offer_dialog(&mut self, ctx: &egui::Context, root: &Path, c: &Controller, theme: &Theme) {
         if let Some(offer) = &self.offer {
             let s = c.snapshot();
-            let mut send = false;
-            let mut cancel = false;
-            egui::Window::new(if is_build(&offer.draft.format) {
-                "Share build"
-            } else {
-                "Share replay"
-            })
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
-            .show(ctx, |ui| {
-                theme.apply_social(ui);
-                ui.strong(&offer.draft.title);
-                ui.weak(&offer.plugin);
-                for (label, value) in &offer.draft.stats {
-                    ui.label(format!("{label}: {value}"));
+            let action = self
+                .recipient
+                .show(ctx, theme, &s, &offer.draft, &self.status);
+            match action {
+                picker::Action::Wait => (),
+                picker::Action::Save => {
+                    self.status = build_view::save_draft(&offer.draft.path, &offer.plugin)
                 }
-                let choosing = egui::Popup::is_any_open(ctx);
-                let key = |k| !choosing && ctx.input(|i| i.key_pressed(k));
-                let build = is_build(&offer.draft.format);
-                if build && (key(egui::Key::ArrowLeft) || key(egui::Key::ArrowRight)) {
-                    self.save_selected = !self.save_selected;
-                }
-                let down = key(egui::Key::ArrowDown) || (!build && key(egui::Key::ArrowRight));
-                if down || key(egui::Key::ArrowUp) || (!build && key(egui::Key::ArrowLeft)) {
-                    let ids: Vec<_> = s.friends.keys().collect();
-                    if !ids.is_empty() {
-                        let at = ids.iter().position(|id| Some(*id) == self.target.as_ref());
-                        let next = at.map_or(0, |i| {
-                            if down {
-                                (i + 1) % ids.len()
-                            } else {
-                                (i + ids.len() - 1) % ids.len()
-                            }
-                        });
-                        self.target = Some(ids[next].clone());
-                    }
-                }
-                let selected = self
-                    .target
-                    .as_ref()
-                    .and_then(|id| s.friends.get(id))
-                    .map(|f| f.name.as_str())
-                    .unwrap_or("Choose friend");
-                egui::ComboBox::from_id_salt("share-target")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (id, f) in &s.friends {
-                            ui.selectable_value(&mut self.target, Some(id.clone()), &f.name);
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    let accept = key(egui::Key::Enter) && !egui::Popup::is_any_open(ctx);
-                    let button = |label, selected| {
-                        egui::Button::new(label)
-                            .selected(selected)
-                            .sense(egui::Sense::click() - egui::Sense::focusable_noninteractive())
-                    };
-                    let ready = s.authoritative
-                        && self
-                            .target
-                            .as_ref()
-                            .is_some_and(|id| s.friends.contains_key(id));
-                    send = ui
-                        .add_enabled(ready, button("Send", !self.save_selected))
-                        .clicked()
-                        || (ready && accept && !self.save_selected);
-                    if build
-                        && (ui.add(button("Save a copy", self.save_selected)).clicked()
-                            || (self.save_selected && accept))
-                    {
-                        self.status = build_view::save_draft(&offer.draft.path, &offer.plugin);
-                    }
-                    cancel = ui.add(button("Cancel", false)).clicked() || key(egui::Key::Escape);
-                });
-                if is_build(&offer.draft.format) && !self.status.is_empty() {
-                    ui.weak(&self.status);
-                }
-            });
-            if cancel {
-                if let Some(o) = self.offer.take() {
+                picker::Action::Cancel => {
+                    let o = self.offer.take().unwrap();
                     let _ = std::fs::rename(&o.marker, o.marker.with_extension("dismissed"));
                 }
-            } else if send {
-                if let (Some(o), Some(peer)) = (self.offer.take(), self.target.take()) {
+                picker::Action::Send(peer) => {
+                    let o = self.offer.take().unwrap();
                     let root = root.join("social/chat");
                     let (tx, rx) = mpsc::channel();
                     self.staged = Some(rx);

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Choose a friend from the sharing preview with the D-pad or mouse. Confirm the named recipient to queue the attachment and open the conversation.
 - Open supported chat replays inside Buddy with a fitted view and return to the conversation with Back or Escape.
 - Preview portable `.buddybuild` plans in Social, save a copy or copy the game payload without installing the originating plugin.
 - Desktop themes can select compact or regular Social sizing. Mouse and keyboard navigation preserves footer height and shows the plugin version first, followed by Buddy and API versions.
