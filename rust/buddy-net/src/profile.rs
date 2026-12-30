@@ -314,6 +314,10 @@ pub(crate) struct Bundle {
     pub(crate) chat_history: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) presence: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(crate) avatar_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) avatar_version: Option<crate::social::AvatarVersion>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Call {
@@ -539,6 +543,8 @@ impl Store {
             name,
             chat_history: None,
             presence: BTreeMap::new(),
+            avatar_sync: false,
+            avatar_version: None,
         }
     }
     pub(crate) fn handle(

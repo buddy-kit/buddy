@@ -66,7 +66,7 @@ fn load(path: &Path) -> Result<Option<Avatar>> {
 }
 
 /// Ordered revision of the user's shared portrait. Origin resolves concurrent
-/// edits deterministically; it is a public profile ID, never a private device ID.
+/// edits deterministically; the origin is an opaque random value, not a device ID.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AvatarVersion {
     counter: u64,
@@ -75,7 +75,7 @@ pub struct AvatarVersion {
 impl AvatarVersion {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
-            self.counter > 0 && canonical_id(&self.origin)? == self.origin,
+            self.counter > 0 && valid_digest(&self.origin),
             "Invalid avatar revision"
         );
         Ok(())
@@ -96,7 +96,19 @@ impl SharedAvatar {
 }
 
 impl Store {
-    fn shared_avatar_unlocked(&self) -> Result<Option<SharedAvatar>> {
+    fn avatar_origin(&self) -> Result<String> {
+        let path = self.0.join("avatar-origin-v1.json");
+        if let Some(origin) = read::<Option<String>>(&path)? {
+            ensure!(valid_digest(&origin), "Invalid avatar origin");
+            return Ok(origin);
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)?;
+        let origin = blake3::hash(&bytes).to_hex().to_string();
+        put(&path, &origin)?;
+        Ok(origin)
+    }
+    pub(super) fn shared_avatar_unlocked(&self) -> Result<Option<SharedAvatar>> {
         let path = self.0.join("shared-avatar-v2.json");
         if let Some(state) = read::<Option<SharedAvatar>>(&path)? {
             state.validate()?;
@@ -110,7 +122,7 @@ impl Store {
         let state = SharedAvatar {
             version: AvatarVersion {
                 counter: 1,
-                origin: self.id()?,
+                origin: self.avatar_origin()?,
             },
             avatar,
         };
@@ -153,10 +165,7 @@ impl Store {
     pub fn set_avatar(&self, avatar: &Avatar) -> Result<()> {
         let digest = avatar.digest()?;
         let _lock = self.lock()?;
-        ensure!(
-            self.authoritative()?,
-            "Use controlling device to change profile portrait"
-        );
+        ensure!(self.eligible()?, "Device revoked");
         let current = self.shared_avatar_unlocked()?;
         let source = self.0.join("avatar-source-v1.json");
         let previous: Option<String> = read(&source)?;
@@ -175,7 +184,7 @@ impl Store {
             let state = SharedAvatar {
                 version: AvatarVersion {
                     counter,
-                    origin: self.id()?,
+                    origin: self.avatar_origin()?,
                 },
                 avatar: avatar.clone(),
             };

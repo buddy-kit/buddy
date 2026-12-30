@@ -102,32 +102,40 @@ impl Replica {
 
     /// Separate bounded portrait exchange only when the advertised version
     /// differs. Never enlarge the already limited roster packet by 8 KiB.
+    fn avatar_peer(&self, peer: &str) -> Result<crate::social::Store> {
+        let devices = self.devices.as_ref().context("Missing devices")?;
+        ensure!(devices.trusted_devices()?.contains(peer), "Unknown device");
+        let store = self.shared_profile().context("Missing profile")?;
+        if !self.personal {
+            // For old single-authority profile adapters, a device must also
+            // be enrolled in the existing signed private membership.
+            ensure!(
+                store.has_private_member(peer)? && store.has_private_member(&self.id()?)?,
+                "Device not in profile"
+            );
+        }
+        Ok(store)
+    }
     fn import_personal_avatar(&self, peer: &str, data: &[u8]) -> Result<()> {
         ensure!(
-            self.personal && data.len() <= crate::MAX_BYTES,
+            data.len() <= crate::MAX_BYTES,
             "Invalid personal avatar exchange"
         );
         let devices = self.devices.as_ref().context("Missing devices")?;
         let _lock = devices.lock()?;
-        ensure!(devices.trusted_devices()?.contains(peer), "Unknown device");
+        let store = self.avatar_peer(peer)?;
         let incoming: Option<SharedAvatar> = serde_json::from_slice(data)?;
-        self.shared_profile()
-            .context("Missing profile")?
-            .merge_shared_avatar(incoming)
+        store.merge_shared_avatar(incoming)
     }
     pub(super) fn personal_avatar_response(&self, peer: &str, data: &[u8]) -> Result<Vec<u8>> {
         self.import_personal_avatar(peer, data)?;
         let devices = self.devices.as_ref().context("Missing devices")?;
         let _lock = devices.lock()?;
-        ensure!(devices.trusted_devices()?.contains(peer), "Device revoked");
         Ok(serde_json::to_vec(
-            &self
-                .shared_profile()
-                .context("Missing profile")?
-                .shared_avatar()?,
+            &self.avatar_peer(peer)?.shared_avatar()?,
         )?)
     }
-    async fn sync_personal_avatar(
+    pub(super) async fn sync_personal_avatar(
         &self,
         net: &Transport,
         peer: &str,

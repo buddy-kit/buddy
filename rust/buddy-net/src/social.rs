@@ -279,6 +279,12 @@ impl Store {
             .bundle(serde_json::to_value(roster)?, self.name())?;
         bundle.chat_history = history;
         bundle.presence = self.presence_map()?;
+        bundle.avatar_sync = true;
+        bundle.avatar_version = self
+            .shared_avatar_unlocked()
+            .ok()
+            .flatten()
+            .map(|value| value.version);
         Ok(bundle)
     }
     pub(crate) fn private_head(&self) -> Result<Option<String>> {
@@ -302,6 +308,12 @@ impl Store {
                 .handle(peer, call, serde_json::to_value(roster)?, self.name())?;
         bundle.chat_history = history;
         bundle.presence = self.presence_map()?;
+        bundle.avatar_sync = true;
+        bundle.avatar_version = self
+            .shared_avatar_unlocked()
+            .ok()
+            .flatten()
+            .map(|value| value.version);
         Ok(bundle)
     }
     pub(crate) fn private_accept(
@@ -312,7 +324,7 @@ impl Store {
         join: bool,
     ) -> Result<()> {
         let _lock = self.lock()?;
-        let roster: Roster = serde_json::from_value(bundle.roster.clone())?;
+        let mut roster: Roster = serde_json::from_value(bundle.roster.clone())?;
         let name = device_identity::normalize(&bundle.name)?;
         for (id, friend) in &roster.friends {
             ensure!(canonical_id(id)? == *id, "Invalid friend ID");
@@ -325,6 +337,12 @@ impl Store {
             join,
             self.roster()?.friends.is_empty(),
         )?;
+        let old_roster = self.roster()?;
+        for (id, friend) in &mut roster.friends {
+            if let Some(old) = old_roster.friends.get(id) {
+                friend.preserve_newer_avatar(old);
+            }
+        }
         put(&self.0.join("friends-v1.json"), &roster)?;
         put(&self.0.join("name.json"), &name)?;
         let mut presence = bundle.presence.clone();
