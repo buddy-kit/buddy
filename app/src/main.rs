@@ -1739,10 +1739,10 @@ fn main() -> eframe::Result<()> {
                 .iter()
                 .find(|p| Some(p.manifest.id.as_str()) == app.prefs.last_game.as_deref())
         });
-        identity::windows_window_icon(selected.map(|p| p.manifest.id.as_str()), selected)
+        identity::window_icon(selected.map(|p| p.manifest.id.as_str()), selected)
     };
     #[cfg(not(target_os = "windows"))]
-    let startup_icon = identity::buddy_icon();
+    let startup_icon = identity::window_icon(initial.as_ref().map(|p| p.manifest.id.as_str()), initial.as_ref());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(startup_icon)
