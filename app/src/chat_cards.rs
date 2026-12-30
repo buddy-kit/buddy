@@ -1078,6 +1078,27 @@ pub(super) fn tile(
     }
 }
 
+const TILE_GAP: f32 = 6.;
+
+fn build_strip(width: f32, available: usize, total: usize) -> (f32, usize, bool) {
+    // Fit as many legible tiles as possible. Reserve the last one only for overflow.
+    let capacity = (((width + TILE_GAP) / (30. + TILE_GAP)).floor() as usize).max(1);
+    let more = total > available.min(capacity);
+    let shown = available.min(capacity - usize::from(more));
+    let slots = (shown + usize::from(more)).max(1);
+    let size = ((width + TILE_GAP) / slots as f32 - TILE_GAP).min(44.);
+    (size, shown, more)
+}
+
+#[test]
+fn build_strip_only_uses_ellipsis_for_hidden_goals() {
+    assert_eq!(build_strip(398., 3, 3), (44., 3, false));
+    assert_eq!(build_strip(282., 8, 8), (30., 8, false));
+    assert_eq!(build_strip(282., 9, 9), (30., 7, true));
+    assert_eq!(build_strip(398., 7, 10), (44., 7, true));
+    assert_eq!(build_strip(398., 0, 0), (44., 0, false));
+}
+
 pub(super) fn build_card(
     ui: &mut egui::Ui,
     m: &Message,
@@ -1089,7 +1110,26 @@ pub(super) fn build_card(
     highlight: bool,
 ) -> MessageAction {
     let width = (ui.available_width() - 10.).clamp(55., 420.);
-    let side = ((width - 20. - 7. * 6.) / 8.).clamp(12., 44.);
+    let available = details.map_or(card.cells.len(), |d| {
+        d.groups.iter().map(|(_, cells)| cells.len()).sum()
+    });
+    let total = if details.is_some() {
+        available
+    } else {
+        card.stats
+            .iter()
+            .filter(|(k, _)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "talents" | "items" | "boons" | "hammers"
+                )
+            })
+            .filter_map(|(_, n)| n.parse::<u16>().ok())
+            .map(usize::from)
+            .sum::<usize>()
+            .max(available)
+    };
+    let (side, shown, more) = build_strip(width - 22., available, total);
     let (row, b) = row(ui, width, side + 105., m.direction == Direction::Outgoing);
     let mut action = MessageAction {
         rect: Some(row),
@@ -1174,19 +1214,19 @@ pub(super) fn build_card(
             .iter()
             .skip(1)
             .flat_map(|(_, v)| v)
-            .take(7)
+            .take(shown)
             .collect::<Vec<_>>();
         let mut first = d
             .groups
             .first()
             .into_iter()
             .flat_map(|(_, v)| v)
-            .take(7 - rest.len().min(3))
+            .take(shown - rest.len().min(shown / 2))
             .collect::<Vec<_>>();
-        first.extend(rest.into_iter().take(7 - first.len()));
+        first.extend(rest.into_iter().take(shown - first.len()));
         first
     } else {
-        card.cells.iter().take(7).collect()
+        card.cells.iter().take(shown).collect()
     };
     let mut hint = if enabled {
         "View build"
@@ -1196,8 +1236,8 @@ pub(super) fn build_card(
         "Shared by you"
     }
     .to_owned();
-    for i in 0..=cells.len() {
-        let offset = i as f32 * (inner.width() - side) / cells.len().max(1) as f32;
+    for i in 0..(cells.len() + usize::from(more)) {
+        let offset = i as f32 * (side + TILE_GAP);
         let r = Rect::from_min_size(pos + egui::vec2(offset, 82.), Vec2::splat(side));
         if let Some(cell) = cells.get(i) {
             tile(ui, r, cell, cache, a);
