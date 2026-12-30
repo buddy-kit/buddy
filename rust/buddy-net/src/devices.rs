@@ -94,6 +94,70 @@ impl DeviceStore {
         put(&self.0.join("device-name.txt"), normalize(name)?.as_bytes())
     }
 
+    /// Local labels never change the name advertised by another device.
+    pub fn alias(&self, id: &str) -> Option<String> {
+        normalize(&fs::read_to_string(self.0.join("aliases").join(canonical_id(id).ok()?)).ok()?)
+            .ok()
+    }
+
+    pub fn set_alias(&self, id: &str, name: &str) -> Result<()> {
+        let id = canonical_id(id)?;
+        let _lock = self.lock()?;
+        ensure!(
+            self.trusted_devices()?.contains(&id),
+            "Device is no longer paired"
+        );
+        let path = self.0.join("aliases").join(id);
+        if name.trim().is_empty() {
+            remove(&path)
+        } else {
+            put(&path, normalize(name)?.as_bytes())
+        }
+    }
+
+    /// Cache display metadata from an existing authenticated presence probe.
+    /// No grant, address or game settings are stored in this hint.
+    pub fn observe_device(&self, id: &str, kind: &str) -> Result<()> {
+        let id = canonical_id(id)?;
+        ensure!(
+            !kind.is_empty()
+                && kind.len() <= 40
+                && kind.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'),
+            "Invalid device type"
+        );
+        let _lock = self.lock()?;
+        ensure!(
+            self.trusted_devices()?.contains(&id),
+            "Device is no longer paired"
+        );
+        let path = self.0.join("observed").join(id);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 40)
+            && let Ok(previous) = fs::read_to_string(&path)
+            && (previous == kind || kind == "unknown")
+        {
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(std::time::SystemTime::now())?;
+            return Ok(());
+        }
+        put(&path, kind.as_bytes())
+    }
+
+    pub fn observed_device(&self, id: &str) -> Option<(String, std::time::Duration)> {
+        let path = self.0.join("observed").join(canonical_id(id).ok()?);
+        let info = path.symlink_metadata().ok()?;
+        if !info.is_file() || info.len() > 40 {
+            return None;
+        }
+        Some((
+            fs::read_to_string(path).ok()?,
+            info.modified().ok()?.elapsed().ok()?,
+        ))
+    }
+
     /// Local requests and directional sharing alone never establish device trust.
     pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
         let dir = self.0.join("trusted");
@@ -149,6 +213,8 @@ impl DeviceStore {
                 remove(&game.join(mode).join(&id))?;
             }
         }
+        remove(&self.0.join("aliases").join(id))?;
+        remove(&self.0.join("observed").join(id))?;
         remove(&self.0.join("names").join(id))
     }
 
@@ -294,6 +360,25 @@ mod tests {
     }
 
     #[test]
+    fn display_hints_and_nicknames_follow_trust() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = DeviceStore::at(dir.path().join("devices"));
+        let peer = iroh::SecretKey::generate().public().to_string();
+        assert!(store.set_alias(&peer, "Desk").is_err());
+        assert!(store.observe_device(&peer, "steam_desktop").is_err());
+        put(&store.0.join("trusted").join(&peer), b"")?;
+        store.set_alias(&peer, "Desk")?;
+        store.observe_device(&peer, "steam_desktop")?;
+        store.observe_device(&peer, "unknown")?;
+        assert_eq!(store.observed_device(&peer).unwrap().0, "steam_desktop");
+        assert_eq!(store.alias(&peer).as_deref(), Some("Desk"));
+        store.forget(&peer)?;
+        assert_eq!(store.alias(&peer), None);
+        assert!(store.observed_device(&peer).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn migrate_once_share_identity_and_keep_grants_per_game() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = DeviceStore::at(tmp.path().join("platform"));
@@ -404,6 +489,17 @@ impl DeviceStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Membership::new()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    // A missing grant file must never count as a vote to drop a device.
+    pub(super) fn retention_members(&self) -> Result<BTreeSet<String>> {
+        let mut members = self.trusted_devices()?;
+        for (id, (_, removed)) in self.generations()? {
+            if !removed {
+                members.insert(canonical_id(&id)?);
+            }
+        }
+        Ok(members)
     }
 
     pub(super) fn membership(&self) -> Result<Membership> {

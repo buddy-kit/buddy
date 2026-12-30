@@ -67,6 +67,14 @@ content digest, with 30 KiB of payload at most. Each plugin can register up to
 4096 names and must accept at most 4 MiB per file. Interrupted transfers retry
 on later scans. Asset failures are independent of replay and save sync.
 
+## Shared run favorites and cleanup
+
+Plugins opt in with `Replica::with_retention(Retention { legacy_stars, groups, limit })`. Supply the initial stars for each owner, an oldest-first list of completed runs (each a group of archive filenames), and the recording device’s current limit. Zero means Unlimited. Exclude active recordings and user imports. Use `Retention::stars` and `set_star` with `None` for originals or the recording peer’s ID for a cached run. Group all parts of a resumed run together.
+
+Call `Replica::request_cleanup()` on the recording device after a limit change or a new archive. A remote setting edit goes through the plugin’s normal settings authorization. Each owner merges stars from its confirmed devices. Any star protects the entire group, outside the count of newest unstarred runs. A disconnected device, missing grant or incompatible plugin blocks a pending cleanup until a complete round succeeds. Install the plugin on every paired device and keep their workers running together during cleanup.
+
+The SDK stores per-owner star counters and cleanup receipts under `.retention-v1` alongside the recordings directory. Keep this state with the library. Existing stars are imported once per owner. Only an explicit cleanup receipt from the original recording device can remove the corresponding cached archive, and the filename and content hash must both match. A local star added after that scan protects the cached copy but cannot restore an already removed original. Missing files, manual deletions, save backups, friends and unrelated libraries are outside this protocol.
+
 ## Personal groups
 
 A managed plugin using the shared device registry can call `with_personal_devices()` when Buddy sets `BUDDY_PERSONAL_GROUP=1`. The plugin must use the same policy for its UI and its worker. Older hosts and nonparticipating plugins retain their original per-game policy.
@@ -77,4 +85,8 @@ Use **Social → Friends** for another player. Personal devices exchange confirm
 
 ### Controller chat
 
-Open Social with R3 or F7. Use the D-pad to move, confirm to select and Back to return. In a code field, up and down change a character, right adds one and left deletes one. In chat, select a message with up and down. Left and right move through a recording in five-second steps. Use the west face button or F8 to reply and the north button or F9 for quick phrases. Confirm a draft with **Send**, edit it or discard it. Controller chat uses the same queue and verified downloads as desktop chat.
+Open **Social** with R3 or F7. The drawer opens above the footer. Use the shoulders, left and right, or Page Up and Page Down to switch between Friends and Devices. Up and down select a contact. Each tab remembers its selection. Move up from the first row to reach settings. The profile name is display only.
+
+Confirm opens a conversation or device details. The west button or F8 opens contact options. Remove and Forget require confirmation. This device opens networking settings and cannot remove itself. In a pairing code field, up and down change a character, right adds one and left deletes one.
+
+Move up and down through the conversation. On a replay card, left and right move five seconds at a time. Confirm opens a compatible replay. From the last message, move down to the three short replies and left or right to choose. The west button or F8 replies to a specific message. The north button or F9 opens more quick phrases. Confirm a draft with **Send**, edit it or discard it. Back returns to the previous level. Shift-click a friend to open a separate window on desktop.

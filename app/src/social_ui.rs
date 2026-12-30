@@ -16,11 +16,38 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+pub(crate) mod drawer;
+pub(crate) mod icons;
+
+#[derive(Clone, Copy, Default)]
+struct DeviceHint {
+    kind: buddy_widgets::connections::Device,
+    online: Option<bool>,
+}
+impl DeviceHint {
+    fn read(store: &DeviceStore, id: &str) -> Self {
+        let Some((kind, age)) = store.observed_device(id) else {
+            return Self::default();
+        };
+        Self {
+            kind: serde_json::from_value(serde_json::Value::String(kind)).unwrap_or_default(),
+            online: Some(age < Duration::from_secs(24)),
+        }
+    }
+    fn status(self) -> &'static str {
+        match self.online {
+            Some(true) => "Online",
+            Some(false) => "Offline",
+            None => "Paired",
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct Devices {
     name: String,
     peers: BTreeMap<String, String>,
+    hints: BTreeMap<String, DeviceHint>,
     invite: Option<Published>,
     pending: Option<PairRequest>,
     message: String,
@@ -38,6 +65,7 @@ enum DeviceEvent {
     Done(anyhow::Result<String>),
 }
 struct DeviceController {
+    registry: DeviceStore,
     plugin: String,
     tx: mpsc::Sender<DeviceCommand>,
     state: Arc<Mutex<Devices>>,
@@ -47,6 +75,7 @@ impl DeviceController {
         let control = root.join("network-control").join(plugin);
         let store_root = root.join("devices");
         let store = DeviceStore::at(store_root.clone());
+        let registry = store.clone();
         let client = Client::new(&control);
         let (tx, mut commands) = mpsc::channel(16);
         let state = Arc::new(Mutex::new(Devices {
@@ -67,17 +96,21 @@ impl DeviceController {
                         _ = tick.tick() => {
                             let available = client.ping().await.is_ok();
                             let pending = if available {client.pending().await.ok().flatten()} else {None};
+                            let mut hints=BTreeMap::new();
                             let peers = store.trusted_devices().unwrap_or_default().into_iter()
                                 .map(|id| {
                                     let label = std::fs::read_to_string(store_root.join("names").join(&id))
                                         .ok().and_then(|v| buddy_net::device_identity::normalize(&v).ok())
                                         .unwrap_or_else(|| format!("Device {}", short(&id)));
-                                    (id, label)
+                                    hints.insert(id.clone(),DeviceHint::read(&store,&id));
+                                    let label=store.alias(&id).unwrap_or(label);
+                                    (id,label)
                                 }).collect();
                             let mut state = output.lock().unwrap();
                             state.ready = available;
                             state.name = store.name();
                             state.peers = peers;
+                            state.hints = hints;
                             state.pending = pending;
                             if state.invite.as_ref().is_some_and(|v| !v.valid()) {state.invite = None;}
                             if available && state.message == "Waiting for the shared device service…" {state.message.clear();}
@@ -125,6 +158,7 @@ impl DeviceController {
             });
         })?;
         Ok(Self {
+            registry,
             plugin: plugin.into(),
             tx,
             state,
@@ -149,7 +183,12 @@ enum Tab {
     Devices,
 }
 pub struct Social {
+    pub mouse: bool,
+    pub picker: Option<usize>,
+    pub extra: Option<egui::TextureId>,
+    pub glyphs: Option<egui::TextureId>,
     friends: Option<Controller>,
+    stopping: Option<std::thread::JoinHandle<()>>,
     devices: Option<DeviceController>,
     retry: Instant,
     next_poll: Instant,
@@ -158,14 +197,13 @@ pub struct Social {
     friend_code: String,
     device_code: String,
     friend_name: String,
-    remove_friend: Option<String>,
-    remove_device: Option<String>,
     last_pending: Option<String>,
     pending_device: Option<String>,
     auto_open: bool,
-    add_open: bool,
-    add_anchor: egui::Pos2,
+    drawer: drawer::Drawer,
+    pub device: Option<crate::pad::Device>,
     add_focus: bool,
+    invite_pending: bool,
     profile_open: bool,
     name_focus: bool,
     steam_avatar: Option<egui::TextureHandle>,
@@ -173,14 +211,14 @@ pub struct Social {
     profile_store: Option<Store>,
     cached_name: String,
     local_name: String,
+    local_store: Option<DeviceStore>,
     steam_sync_path: Option<std::path::PathBuf>,
     steam_sync: bool,
     steam_name_seen: Option<String>,
     steam_name_refresh: Instant,
-    status_open: bool,
-    status_anchor: egui::Pos2,
     offline_change: Option<bool>,
     requested_invisible: Option<bool>,
+    visibility_sent: Option<Instant>,
     last_invisible: bool,
     chat: crate::chat_ui::ChatUi,
 }
@@ -188,6 +226,7 @@ impl Default for Social {
     fn default() -> Self {
         Self {
             friends: None,
+            stopping: None,
             devices: None,
             retry: Instant::now(),
             next_poll: Instant::now(),
@@ -195,36 +234,55 @@ impl Default for Social {
             tab: Tab::Friends,
             friend_code: String::new(),
             device_code: String::new(),
+            mouse: false,
+            picker: None,
+            extra: None,
+            glyphs: None,
             friend_name: String::new(),
-            remove_friend: None,
-            remove_device: None,
             last_pending: None,
             pending_device: None,
             auto_open: false,
-            add_open: false,
-            add_anchor: egui::Pos2::ZERO,
+            drawer: Default::default(),
+            device: None,
             add_focus: false,
+            invite_pending: false,
             profile_open: false,
             name_focus: false,
             steam_avatar: None,
             avatar_refresh: Instant::now(),
             profile_store: None,
             cached_name: String::new(),
+            local_store: None,
             local_name: buddy_net::device_identity::default_name(),
             steam_sync_path: None,
             steam_sync: false,
             steam_name_seen: None,
             steam_name_refresh: Instant::now(),
-            status_open: false,
-            status_anchor: egui::Pos2::ZERO,
             offline_change: None,
             requested_invisible: None,
+            visibility_sent: None,
             last_invisible: false,
             chat: Default::default(),
         }
     }
 }
 impl Social {
+    fn worker_stopped(&mut self) -> bool {
+        if self
+            .stopping
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return false;
+        }
+        self.stopping = None;
+        true
+    }
+
+    fn invisible(&self) -> bool {
+        self.requested_invisible.unwrap_or(self.last_invisible)
+    }
+
     pub fn update(
         &mut self,
         ctx: &egui::Context,
@@ -238,7 +296,9 @@ impl Social {
                 .unwrap_or_else(buddy_net::device_identity::default_name);
             let _ = store.adopt_name(&name);
             self.cached_name = store.name();
-            self.local_name = DeviceStore::at(root.join("devices")).name();
+            let devices = DeviceStore::at(root.join("devices"));
+            self.local_name = devices.name();
+            self.local_store = Some(devices);
             self.profile_store = Some(store);
             let path = root.join("steam-name-sync-v1.json");
             self.steam_sync = std::fs::read(&path)
@@ -264,7 +324,12 @@ impl Social {
             }
         }
         if mode == NetworkMode::Disabled {
-            self.friends = None;
+            if let Some(controller) = self.friends.take() {
+                self.stopping = controller.shutdown();
+                self.retry = Instant::now();
+            }
+            self.visibility_sent = None;
+            self.requested_invisible = None;
             self.devices = None;
             self.last_pending = None;
             self.pending_device = None;
@@ -277,7 +342,7 @@ impl Social {
             return;
         }
         self.next_poll = now + Duration::from_millis(250);
-        if self.friends.is_none() && now >= self.retry {
+        if self.friends.is_none() && now >= self.retry && self.worker_stopped() {
             self.retry = Instant::now() + Duration::from_secs(2);
             let store = Store::at(root.join("social"));
             let name = crate::steam_profile::display_name()
@@ -298,8 +363,21 @@ impl Social {
                 self.cached_name = profile.name.clone();
             }
             self.last_invisible = profile.invisible;
-            if let Some(invisible) = self.requested_invisible.take() {
-                self.error = err(c.set_invisible(invisible));
+            if let Some(invisible) = self.requested_invisible {
+                if let Some(sent) = self.visibility_sent {
+                    if profile.invisible == invisible || sent.elapsed() >= Duration::from_secs(10) {
+                        self.requested_invisible = None;
+                        self.visibility_sent = None;
+                    }
+                } else {
+                    match c.set_invisible(invisible) {
+                        Ok(()) => self.visibility_sent = Some(now),
+                        Err(e) => {
+                            self.requested_invisible = None;
+                            self.error = e.to_string();
+                        }
+                    }
+                }
             }
             if self.steam_sync && now >= self.steam_name_refresh {
                 self.steam_name_refresh = now + Duration::from_secs(30);
@@ -348,14 +426,6 @@ impl Social {
         self.last_pending = pending;
         self.pending_device = device;
     }
-    pub fn open_panel(&mut self) {
-        self.auto_open = true;
-        self.tab = Tab::Friends;
-        self.chat.inline = true;
-    }
-    pub fn hint(&mut self, hint: Option<&'static str>) {
-        self.chat.hint = hint;
-    }
     pub fn chat_modal(&self) -> bool {
         self.chat.modal()
     }
@@ -369,8 +439,22 @@ impl Social {
         theme: &Theme,
         installed: &[plugins::Installed],
     ) -> Option<crate::chat_ui::OpenShared> {
-        self.chat
-            .show(ctx, root, self.friends.as_ref(), theme, installed)
+        if self.picker.is_some() || self.chat.profile_settings {
+            return None;
+        }
+        let was_chat = self.chat.modal();
+        let open = self
+            .chat
+            .show(ctx, root, self.friends.as_ref(), theme, installed);
+        if was_chat && !self.chat.modal() {
+            if self.chat.profile_settings {
+                self.profile_from_chat();
+            }
+            self.drawer.open = true;
+            self.drawer.returning = true;
+            ctx.request_repaint();
+        }
+        open
     }
     pub fn take_chat_notices(&mut self) -> Vec<(String, usize)> {
         self.chat.take_notices()
@@ -383,235 +467,39 @@ impl Social {
             usize::from(self.last_pending.is_some()) + usize::from(self.pending_device.is_some());
         let total = self.chat.unread_count();
         let show_badge = total + pending > 0;
-        let response = social_button(ui, show_badge)
-            .on_hover_text(format!("Friends and devices • {total} unread • R3 / F7"));
+        if self.device.is_some() {
+            if self.expanded() {
+                self.bumper(ui, false);
+            } else {
+                self.menu_hint(ui);
+            }
+        }
+        let response = social_button(ui, show_badge, self.expanded() && self.picker.is_none())
+            .on_hover_text(format!("Friends and devices • {total} unread • F7"));
         if show_badge {
-            let pos = egui::pos2(response.rect.right() - 11., response.rect.center().y);
+            let pos = egui::pos2(response.rect.right() - 23., response.rect.center().y);
             paint_badge(ui, pos, total + pending);
         }
         if response.clicked() {
-            self.chat.inline = self.chat.hint.is_some();
-        }
-        if response.clicked() && total > 0 {
-            self.tab = Tab::Friends;
-        }
-        if std::mem::take(&mut self.auto_open) && !egui::Popup::is_any_open(ui.ctx()) {
-            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
-        }
-        let mut settings = false;
-        let shown = egui::Popup::menu(&response)
-            .layout(egui::Layout::top_down(egui::Align::Min))
-            .close_behavior(if self.add_open || self.status_open {
-                egui::PopupCloseBehavior::IgnoreClicks
+            if self.picker.is_some() {
+                self.change_section(0);
+            } else if self.expanded() {
+                self.dismiss();
             } else {
-                egui::PopupCloseBehavior::CloseOnClickOutside
-            })
-            .frame(theme.social_frame(ui.style()))
-            .width(176.)
-            .show(|ui| {
-                theme.apply_social(ui);
-                let contacts = self
-                    .friends
-                    .as_ref()
-                    .map(Controller::snapshot)
-                    .unwrap_or_default();
-                let f = contacts.friends.len();
-                let devices = self
-                    .devices
-                    .as_ref()
-                    .map(DeviceController::snapshot)
-                    .unwrap_or_default();
-                if !devices.name.is_empty() {
-                    self.local_name.clone_from(&devices.name);
-                }
-                let d = 1 + devices.peers.len();
-                // Measure both tabs together so switching lists keeps the same width.
-                let measure = |name: &str, size| {
-                    ui.painter()
-                        .layout_no_wrap(
-                            name.into(),
-                            egui::FontId::proportional(size),
-                            egui::Color32::PLACEHOLDER,
-                        )
-                        .size()
-                        .x
-                };
-                let profile = measure(&self.cached_name, 16.) + 74.;
-                let rows = std::iter::once(&self.local_name)
-                    .chain(devices.peers.values())
-                    .chain(contacts.friends.values().map(|f| &f.name))
-                    .map(|name| measure(name, 13.) + 120.)
-                    .fold(profile, f32::max);
-                let width = if self.profile_open || pending > 0 {
-                    230.
-                } else {
-                    rows.ceil().clamp(176., 230.)
-                };
-                ui.set_width(width);
-                // Header and add pane stay fixed. Only the roster below scrolls.
-                ui.horizontal(|ui| {
-                    ui.heading("Social");
-                    if !self.error.is_empty() {
-                        ui.colored_label(egui::Color32::LIGHT_RED, "!")
-                            .on_hover_text(&self.error);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if mini_icon(ui, "gear", false)
-                            .on_hover_text("Network settings")
-                            .clicked()
-                        {
-                            settings = true;
-                            self.add_open = false;
-                            self.status_open = false;
-                            ui.close();
-                        }
-                        let add = mini_icon(ui, "plus", self.add_open).on_hover_text("Add contact");
-                        if add.clicked() && mode != NetworkMode::Disabled {
-                            self.status_open = false;
-                            self.add_open = !self.add_open;
-                            self.add_anchor = add.rect.right_top();
-                            self.add_focus = self.add_open;
-                            self.error.clear();
-                            if self.add_open && mode != NetworkMode::Disabled {
-                                self.publish_if_needed();
-                            }
-                        }
-                    });
-                });
-                self.profile_row(ui, mode);
-                ui.horizontal(|ui| {
-                    let a = format!(
-                        "Friends {f}{}",
-                        if self.last_pending.is_some() {
-                            " •"
-                        } else {
-                            ""
-                        }
-                    );
-                    let b = format!(
-                        "Devices {d}{}",
-                        if self.pending_device.is_some() {
-                            " •"
-                        } else {
-                            ""
-                        }
-                    );
-                    let prev = self.tab;
-                    ui.selectable_value(
-                        &mut self.tab,
-                        Tab::Friends,
-                        egui::RichText::new(a).size(15.),
-                    );
-                    ui.selectable_value(
-                        &mut self.tab,
-                        Tab::Devices,
-                        egui::RichText::new(b).size(15.),
-                    );
-                    if self.tab != prev {
-                        self.add_open = false;
-                        self.error.clear();
-                    }
-                });
-                ui.separator();
-                if mode == NetworkMode::Disabled && self.tab == Tab::Friends {
-                    ui.weak("Offline");
-                    return;
-                }
-                match self.tab {
-                    Tab::Friends => self.show_friends(ui),
-                    Tab::Devices => self.show_devices(ui, devices),
-                }
-            });
-        if shown.is_none() {
-            self.add_open = false;
-            self.status_open = false;
+                self.toggle();
+            }
+            if total > 0 {
+                self.tab = Tab::Friends;
+            }
         }
-        if self.status_open {
-            let at = self.status_anchor;
-            egui::Window::new("Presence")
-                .id(egui::Id::new("buddy-presence-menu"))
-                .order(egui::Order::Foreground)
-                .title_bar(false)
-                .resizable(false)
-                .collapsible(false)
-                .movable(false)
-                .fixed_pos(at + egui::vec2(197., -18.))
-                .default_width(105.)
-                .frame(theme.social_frame(ui.style()))
-                .show(ui.ctx(), |ui| {
-                    theme.apply_social(ui);
-                    ui.set_width(105.);
-                    for (state, color, tip) in [
-                        (
-                            "Online",
-                            egui::Color32::from_rgb(74, 180, 118),
-                            "Friends can see you online",
-                        ),
-                        (
-                            "Invisible",
-                            egui::Color32::from_gray(136),
-                            "Keep the network active; show offline to friends",
-                        ),
-                        (
-                            "Offline",
-                            egui::Color32::from_gray(87),
-                            "Stop networking and syncing on this device",
-                        ),
-                    ] {
-                        let r = presence_row(ui, state, color, true);
-                        if r.on_hover_text(tip).clicked() {
-                            if state == "Offline" {
-                                self.offline_change = Some(true);
-                            } else {
-                                self.requested_invisible = Some(state == "Invisible");
-                                if mode == NetworkMode::Disabled {
-                                    self.offline_change = Some(false);
-                                }
-                            }
-                            self.status_open = false;
-                        }
-                    }
-                });
-        }
-        if self.add_open {
-            let at = self.add_anchor;
-            let position = egui::pos2(at.x + 40., (at.y - 115.).max(4.));
-            egui::Window::new("Add contact")
-                .id(egui::Id::new("buddy-add-contact"))
-                .title_bar(false)
-                .resizable(false)
-                .collapsible(false)
-                .movable(false)
-                .default_pos(position)
-                .fixed_pos(position)
-                .default_width(238.)
-                .frame(theme.social_frame(ui.style()))
-                .show(ui.ctx(), |ui| {
-                    theme.apply_social(ui);
-                    ui.set_width(238.);
-                    ui.horizontal(|ui| {
-                        ui.strong(match self.tab {
-                            Tab::Friends => "Add friend",
-                            Tab::Devices => "Pair device",
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if mini_icon(ui, "close", false)
-                                .on_hover_text("Close")
-                                .clicked()
-                            {
-                                self.add_open = false;
-                            }
-                        });
-                    });
-                    self.add_contents(ui);
-                });
-        }
-        settings
+        self.picker.is_none() && self.drawer_ui(ui.ctx(), theme, mode)
     }
     pub fn take_network_change(&mut self) -> Option<bool> {
         self.offline_change.take()
     }
     pub fn network_error(&mut self, message: String) {
+        self.requested_invisible = None;
+        self.visibility_sent = None;
         self.error = message;
     }
     fn set_steam_sync(&mut self, enabled: bool) {
@@ -640,121 +528,21 @@ impl Social {
         self.error = err(result);
         self.profile_open = false;
     }
-    fn profile_row(&mut self, ui: &mut egui::Ui, mode: NetworkMode) {
-        let name = if self.cached_name.is_empty() {
-            "Buddy player".into()
-        } else {
-            self.cached_name.clone()
-        };
-        ui.horizontal(|ui| {
-            if let Some(texture) = &self.steam_avatar {
-                ui.add(
-                    egui::Image::new((texture.id(), egui::vec2(34., 34.)))
-                        .corner_radius(egui::CornerRadius::same(4)),
-                )
-                .on_hover_text("Steam profile avatar");
-            } else {
-                avatar_sized(ui, &name, 34.);
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.;
-                ui.horizontal(|ui| {
-                    if self.profile_open {
-                        let edit = ui.add_sized(
-                            [(ui.available_width() - 30.).max(40.), 20.],
-                            egui::TextEdit::singleline(&mut self.friend_name)
-                                .frame(false)
-                                .char_limit(64)
-                                .font(egui::FontId::proportional(14.)),
-                        );
-                        if std::mem::take(&mut self.name_focus) {
-                            edit.request_focus();
-                        }
-                        let enter =
-                            edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if mini_icon(ui, "check", false)
-                            .on_hover_text("Save profile name")
-                            .clicked()
-                            || enter
-                        {
-                            self.save_profile_name();
-                        }
-                    } else {
-                        let label = ui
-                            .scope(|ui| {
-                                ui.set_max_width((ui.available_width() - 30.).max(40.));
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&name).strong().size(16.))
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
-                                )
-                            })
-                            .inner;
-                        if label.on_hover_text("Edit identity name").clicked() {
-                            self.friend_name = name.clone();
-                            self.profile_open = true;
-                            self.name_focus = true;
-                        }
-                        if steam_toggle(ui, self.steam_sync)
-                            .on_hover_text(if self.steam_sync {
-                                "Steam name sync enabled"
-                            } else {
-                                "Sync identity name with Steam"
-                            })
-                            .clicked()
-                        {
-                            self.set_steam_sync(!self.steam_sync);
-                        }
-                    }
-                });
-                let (state, color) = if mode == NetworkMode::Disabled {
-                    ("Offline", egui::Color32::from_gray(87))
-                } else if self.last_invisible {
-                    ("Invisible", egui::Color32::from_gray(136))
-                } else {
-                    ("Online", egui::Color32::from_rgb(74, 180, 118))
-                };
-                let r = presence_row(ui, state, color, false).on_hover_text("Change presence");
-                if r.clicked() {
-                    self.status_open = !self.status_open;
-                    self.add_open = false;
-                    self.status_anchor = r.rect.left_bottom();
-                }
-            });
-        });
-    }
-    fn publish_if_needed(&mut self) {
-        match self.tab {
-            Tab::Friends => {
-                if let Some(c) = &self.friends {
-                    let s = c.snapshot();
-                    if !s.busy && !s.invite.as_ref().is_some_and(Published::valid) {
-                        self.error = err(c.publish());
-                    }
-                }
-            }
-            Tab::Devices => {
-                if let Some(c) = &self.devices {
-                    let s = c.snapshot();
-                    if s.ready && !s.busy && !s.invite.as_ref().is_some_and(Published::valid) {
-                        self.error = err(c.send(DeviceCommand::Invite));
-                    }
-                }
-            }
-        }
-    }
     fn add_contents(&mut self, ui: &mut egui::Ui) {
-        let focus = std::mem::take(&mut self.add_focus);
-        if self.chat.hint.is_some() {
-            ui.weak("↑ ↓ Letter    → Next    ← Delete");
-        }
         match self.tab {
             Tab::Friends => {
                 if let Some(c) = &self.friends {
                     let s = c.snapshot();
+                    if self.invite_pending && !s.busy {
+                        self.invite_pending = false;
+                        if !s.invite.as_ref().is_some_and(Published::valid) {
+                            self.error = err(c.publish());
+                        }
+                    }
                     invite_row(
                         ui,
                         s.invite.as_ref(),
+                        self.friend_code.is_empty(),
                         s.busy,
                         || c.publish(),
                         &mut self.error,
@@ -763,10 +551,14 @@ impl Social {
                     ui.separator();
                     ui.weak("Friend code");
                     ui.horizontal(|ui| {
-                        let enter = code_edit(ui, &mut self.friend_code, focus);
+                        let enter = code_edit(
+                            ui,
+                            &mut self.friend_code,
+                            std::mem::take(&mut self.add_focus),
+                        );
                         let ready = !s.busy && invites::normalize(&self.friend_code).is_ok();
                         if ui
-                            .add_enabled_ui(ready, |ui| mini_icon(ui, "check", false))
+                            .add_enabled_ui(ready, |ui| check_button(ui))
                             .inner
                             .clicked()
                             || (ready && enter)
@@ -781,9 +573,16 @@ impl Social {
             Tab::Devices => {
                 if let Some(c) = &self.devices {
                     let s = c.snapshot();
+                    if self.invite_pending && s.ready && !s.busy {
+                        self.invite_pending = false;
+                        if !s.invite.as_ref().is_some_and(Published::valid) {
+                            self.error = err(c.send(DeviceCommand::Invite));
+                        }
+                    }
                     invite_row(
                         ui,
                         s.invite.as_ref(),
+                        self.device_code.is_empty(),
                         s.busy || !s.ready,
                         || c.send(DeviceCommand::Invite),
                         &mut self.error,
@@ -793,11 +592,15 @@ impl Social {
                     ui.weak("Your devices share friends, runs and game settings.");
                     ui.weak("Your other device code");
                     ui.horizontal(|ui| {
-                        let enter = code_edit(ui, &mut self.device_code, focus);
+                        let enter = code_edit(
+                            ui,
+                            &mut self.device_code,
+                            std::mem::take(&mut self.add_focus),
+                        );
                         let ready =
                             s.ready && !s.busy && invites::normalize(&self.device_code).is_ok();
                         if ui
-                            .add_enabled_ui(ready, |ui| mini_icon(ui, "check", false))
+                            .add_enabled_ui(ready, |ui| check_button(ui))
                             .inner
                             .clicked()
                             || (ready && enter)
@@ -811,224 +614,52 @@ impl Social {
             }
         };
     }
-    fn show_friends(&mut self, ui: &mut egui::Ui) {
-        let Some(c) = &self.friends else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak("Connecting…");
-            });
-            return;
-        };
-        let s = c.snapshot();
-        roster(
-            ui,
-            "friends-list",
-            s.friends.is_empty() && s.incoming.is_none(),
-            "No friends",
-            |ui| {
-                if let Some(req) = s.incoming {
-                    ui.group(|ui| {
-                        ui.strong(&req.name)
-                            .on_hover_text("Incoming friend request");
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Accept").clicked() {
-                                self.error = err(c.answer(req.clone(), true));
-                            }
-                            if ui.small_button("Decline").clicked() {
-                                self.error = err(c.answer(req, false));
-                            }
-                        });
-                    });
-                }
-
-                let mut friends: Vec<_> = s.friends.into_iter().collect();
-                friends.sort_by(|(ai, a), (bi, b)| {
-                    (!s.online.contains(ai), a.name.to_lowercase(), ai).cmp(&(
-                        !s.online.contains(bi),
-                        b.name.to_lowercase(),
-                        bi,
-                    ))
-                });
-                let mut last = None;
-                for (id, friend) in friends {
-                    let online = s.online.contains(&id);
-                    if last != Some(online) {
-                        ui.label(
-                            egui::RichText::new(if online { "ONLINE" } else { "OFFLINE" })
-                                .size(10.)
-                                .weak(),
-                        );
-                        last = Some(online);
-                    }
-                    ui.horizontal(|ui| {
-                        let (bar, _) =
-                            ui.allocate_exact_size(egui::vec2(2., 23.), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            bar,
-                            1.,
-                            if online {
-                                egui::Color32::from_rgb(74, 180, 118)
-                            } else {
-                                ui.visuals().widgets.inactive.bg_fill
-                            },
-                        );
-                        avatar(ui, &friend.name);
-                        if ui
-                            .add_sized(
-                                [(ui.available_width() - 84.).max(36.), 23.],
-                                egui::Label::new(&friend.name)
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("Open chat")
-                            .clicked()
-                        {
-                            self.chat.open(id.clone(), friend.name.clone());
-                            ui.close();
-                        }
-                        let (badge, response) =
-                            ui.allocate_exact_size(egui::vec2(20., 22.), egui::Sense::click());
-                        let count = self.chat.unread_for(&id);
-                        if count > 0 {
-                            paint_badge(ui, badge.center(), count);
-                            if response.on_hover_text(format!("{count} unread")).clicked() {
-                                self.chat.open(id.clone(), friend.name.clone());
-                                ui.close();
-                            }
-                        }
-                        if self.remove_friend.as_ref() == Some(&id) {
-                            if mini_icon(ui, "check", false)
-                                .on_hover_text("Confirm removal")
-                                .clicked()
-                            {
-                                self.error = err(c.forget(id.clone()));
-                                self.remove_friend = None;
-                            }
-                            if mini_icon(ui, "close", false)
-                                .on_hover_text("Cancel")
-                                .clicked()
-                            {
-                                self.remove_friend = None;
-                            }
-                        } else {
-                            if mini_icon(ui, "chat", false)
-                                .on_hover_text("Open chat")
-                                .clicked()
-                            {
-                                self.chat.open(id.clone(), friend.name.clone());
-                                ui.close();
-                            }
-                            if mini_icon(ui, "close", false)
-                                .on_hover_text("Remove friend")
-                                .clicked()
-                            {
-                                self.remove_friend = Some(id.clone());
-                            }
-                        }
-                    });
-                }
-            },
-        );
-    }
-    fn show_devices(&mut self, ui: &mut egui::Ui, s: Devices) {
-        roster(ui, "device-list", false, "", |ui| {
-            device_row(ui, &self.local_name, |ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new("This device").weak().size(12.)).extend(),
-                );
-            });
-            let Some(c) = &self.devices else { return };
-            if let Some(req) = s.pending {
-                ui.group(|ui| {
-                    ui.strong(&req.name);
-                    ui.weak("Only pair your own devices. They can see friends, read runs and change settings.");
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Accept").clicked() {
-                            self.error = err(c.send(DeviceCommand::Answer(req.clone(), true)));
-                        }
-                        if ui.small_button("Decline").clicked() {
-                            self.error = err(c.send(DeviceCommand::Answer(req, false)));
-                        }
-                    });
-                });
-            }
-
-            for (id, name) in s.peers {
-                device_row(ui, &name, |ui| {
-                    if self.remove_device.as_ref() == Some(&id) {
-                        if ui
-                            .small_button("✓")
-                            .on_hover_text("Confirm revoke")
-                            .clicked()
-                        {
-                            self.error = err(c.send(DeviceCommand::Forget(id.clone())));
-                            self.remove_device = None;
-                        }
-                        if ui.small_button("×").on_hover_text("Cancel").clicked() {
-                            self.remove_device = None;
-                        }
-                    } else if ui
-                        .small_button("×")
-                        .on_hover_text("Revoke device access")
-                        .clicked()
-                    {
-                        self.remove_device = Some(id.clone());
-                    }
-                });
-            }
-        });
-    }
 }
 
-fn device_row(ui: &mut egui::Ui, name: &str, trailing: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        avatar(ui, name);
-        ui.allocate_ui_with_layout(
-            egui::vec2((ui.available_width() - 74.).max(30.), 23.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(egui::Label::new(name).truncate())
-                    .on_hover_text(name);
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
-    });
+pub(crate) fn footer_highlight(ui: &egui::Ui, rect: egui::Rect) {
+    let fill = ui.visuals().selection.bg_fill;
+    let color = ui.visuals().hyperlink_color;
+    ui.painter().rect(
+        rect,
+        5.,
+        fill,
+        egui::Stroke::new(1_f32, fill.lerp_to_gamma(color, 0.42)),
+        egui::StrokeKind::Inside,
+    );
 }
 
-fn social_button(ui: &mut egui::Ui, badge: bool) -> egui::Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let label = ui
-        .painter()
-        .layout_no_wrap("Social".into(), font, egui::Color32::PLACEHOLDER);
-    let margin = if badge { 24. } else { 7. };
-    let size = egui::vec2(23. + label.size().x + margin, 18.);
-    let r = ui.add_sized(size, egui::Button::new(""));
+fn social_button(ui: &mut egui::Ui, badge: bool, active: bool) -> egui::Response {
+    use egui::{Color32, vec2};
+    let label = ui.painter().layout_no_wrap(
+        "Social".into(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    let offset = 44.;
+    let h = if active && ui.spacing().interact_size.y == crate::social_ui::drawer::LARGE_FOOTER {
+        37.
+    } else {
+        30.
+    };
+    let margin = if badge { 49. } else { 12. };
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(offset + label.size().x + margin, h),
+        egui::Sense::click(),
+    );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Social"));
     let p = ui.painter();
-    let color = ui.style().interact(&r).fg_stroke.color;
-    let c = r.rect.left_center() + egui::vec2(11., 0.);
-    let stroke = egui::Stroke::new(1.25_f32, color);
-    for (x, y, radius) in [(-2., -3., 2.2), (3.5, -2., 1.7)] {
-        p.circle_stroke(c + egui::vec2(x, y), radius, stroke);
+    let highlight = active || r.hovered() || r.has_focus();
+    let color = if highlight {
+        ui.visuals().hyperlink_color
+    } else {
+        ui.visuals().text_color()
+    };
+    if highlight {
+        footer_highlight(ui, rect);
     }
-    for (x, y, w) in [(-2., 4.5, 4.), (4.5, 4.5, 1.8)] {
-        let points = [
-            (-w, 0.),
-            (-w * 0.8, -2.4),
-            (0., -3.1),
-            (w * 0.8, -2.4),
-            (w, 0.),
-        ];
-        p.add(egui::Shape::line(
-            points
-                .into_iter()
-                .map(|(a, b)| c + egui::vec2(x + a, y + b))
-                .collect(),
-            stroke,
-        ));
-    }
+    icons::people(p, rect.left_center() + vec2(24., 0.), color, 24.);
     p.galley(
-        r.rect.left_center() + egui::vec2(23., -label.size().y / 2.),
+        rect.left_center() + vec2(offset, -label.size().y / 2.),
         label,
         color,
     );
@@ -1038,97 +669,119 @@ fn social_button(ui: &mut egui::Ui, badge: bool) -> egui::Response {
 fn err(result: anyhow::Result<()>) -> String {
     result.err().map(|e| e.to_string()).unwrap_or_default()
 }
-fn roster(
-    ui: &mut egui::Ui,
-    id: &str,
-    empty: bool,
-    caption: &str,
-    draw: impl FnOnce(&mut egui::Ui),
-) {
-    // Fixed header and action areas are deliberately outside this scroll view.
-    let max_height = (ui.ctx().content_rect().height() - 190.).clamp(72., 214.);
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height(max_height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            if empty {
-                ui.add_space(3.);
-                ui.weak(caption);
-                ui.add_space(3.);
+fn code_id() -> egui::Id {
+    egui::Id::new("buddy-invitation-editor")
+}
+
+fn invite_action_id() -> egui::Id {
+    egui::Id::new("buddy-invitation-action")
+}
+
+// Both shoulders arrive as Tab. Keep focus inside this form when the code is incomplete.
+fn invite_navigation(ui: &egui::Ui, available: bool, empty: bool) {
+    use egui::{Key, Modifiers};
+    let action = invite_action_id();
+    let editing = ui.memory(|m| m.has_focus(code_id()));
+    let on_action = ui.memory(|m| m.has_focus(action));
+    let switch = ui.input_mut(|i| {
+        i.consume_key(Modifiers::NONE, Key::Tab)
+            || i.consume_key(Modifiers::SHIFT, Key::Tab)
+            || (editing && empty && i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            || (on_action && i.consume_key(Modifiers::NONE, Key::ArrowDown))
+    });
+    if switch || (on_action && !available) {
+        ui.memory_mut(|m| {
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(if editing && available {
+                action
             } else {
-                draw(ui);
-            }
+                code_id()
+            });
         });
+    }
 }
-fn avatar(ui: &mut egui::Ui, name: &str) {
-    avatar_sized(ui, name, 23.);
-}
-fn avatar_sized(ui: &mut egui::Ui, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let fill = ui.visuals().widgets.inactive.bg_fill;
-    let stroke = ui.visuals().widgets.inactive.bg_stroke;
-    ui.painter()
-        .circle(rect.center(), size / 2. - 1., fill, stroke);
-    let initial = name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .collect::<String>();
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(size * 0.48),
-        ui.visuals().text_color(),
-    );
-}
+
 fn invite_row(
     ui: &mut egui::Ui,
     invite: Option<&Published>,
+    empty: bool,
     busy: bool,
     create: impl FnOnce() -> anyhow::Result<()>,
     error: &mut String,
     status: &str,
 ) {
-    ui.horizontal(|ui| {
-        ui.weak("My code");
-        if let Some(v) = invite.filter(|v| v.valid()) {
-            ui.monospace(&v.code);
-            if ui
-                .small_button("Copy")
-                .on_hover_text(format!(
-                    "Expires in {}s",
-                    v.expires.saturating_sub(invites::now())
-                ))
-                .clicked()
-            {
-                ui.ctx().copy_text(v.code.clone());
-            }
-            let (r, response) = ui.allocate_exact_size(egui::vec2(15., 18.), egui::Sense::hover());
-            let c = r.center();
-            let stroke = egui::Stroke::new(1.7_f32, egui::Color32::from_rgb(74, 180, 118));
-            ui.painter()
-                .line_segment([c + egui::vec2(-4., 0.), c + egui::vec2(-1., 3.)], stroke);
-            ui.painter()
-                .line_segment([c + egui::vec2(-1., 3.), c + egui::vec2(5., -4.)], stroke);
-            response.on_hover_text(status);
-        } else if busy {
-            ui.add_space(15.);
-            ui.add(egui::Spinner::new().size(13.)).on_hover_text(status);
-        } else if ui
-            .small_button("Retry")
-            .on_hover_text(if error.is_empty() {
-                status
-            } else {
-                error.as_str()
-            })
-            .clicked()
-        {
-            *error = err(create());
+    use egui::{Align2, FontId, Sense, Stroke, vec2};
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::hover());
+    let p = ui.painter();
+    let ink = ui.visuals().hyperlink_color;
+    let active = invite.filter(|v| v.valid());
+    invite_navigation(ui, active.is_some() || !busy, empty);
+    let button = egui::Rect::from_center_size(r.right_center() - vec2(51., 0.), vec2(102., 42.));
+    let compact = r.width() < 350.;
+    let start = r.left_center() + vec2(if compact { 0. } else { 82. }, 0.);
+    if !compact {
+        p.text(
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            "My code",
+            FontId::proportional(16.),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    if let Some(v) = active {
+        p.text(
+            start,
+            Align2::LEFT_CENTER,
+            &v.code,
+            FontId::monospace(if r.width() < 260. { 18. } else { 23. }),
+            ui.visuals().text_color(),
+        );
+    } else if busy {
+        egui::Spinner::new().paint_at(
+            ui,
+            egui::Rect::from_center_size(start + vec2(14., 0.), vec2(20., 20.)),
+        );
+        return;
+    }
+    let label = if active.is_some() { "Copy" } else { "Retry" };
+    let b = ui.interact(button, invite_action_id(), Sense::click());
+    b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let p = ui.painter();
+    if b.hovered() || b.has_focus() {
+        p.rect_filled(button, 7., ui.visuals().selection.bg_fill);
+        drawer::outline(ui, button);
+    }
+    if active.is_some() {
+        let c = button.left_center() + vec2(22., 0.);
+        for offset in [-2., 2.] {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c + vec2(offset, offset), vec2(11., 13.)),
+                2.,
+                Stroke::new(1.5_f32, ink),
+                egui::StrokeKind::Inside,
+            );
         }
-    });
+    }
+    p.text(
+        button.center() + vec2(if active.is_some() { 10. } else { 0. }, 0.),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(21., egui::TextStyle::Heading.resolve(ui.style()).family),
+        ink,
+    );
+    if let Some(v) = active {
+        if b.on_hover_text(format!(
+            "Expires in {}s",
+            v.expires.saturating_sub(invites::now())
+        ))
+        .clicked()
+            || ui.input(|i| i.key_pressed(egui::Key::F8))
+        {
+            ui.ctx().copy_text(v.code.clone());
+        }
+    } else if b.on_hover_text(status).clicked() {
+        *error = err(create());
+    }
 }
 fn formatted_code(raw: &str) -> String {
     let clean: String = raw
@@ -1149,72 +802,23 @@ fn paint_badge(ui: &egui::Ui, position: egui::Pos2, count: usize) {
     } else {
         count.to_string()
     };
-    let width = if count > 9 { 19. } else { 14. };
-    let rect = egui::Rect::from_center_size(position, egui::vec2(width, 13.));
+    let width = if count > 99 {
+        40.
+    } else if count > 9 {
+        32.
+    } else {
+        26.
+    };
+    let rect = egui::Rect::from_center_size(position, egui::vec2(width, 26.));
     ui.painter()
-        .rect_filled(rect, 6., egui::Color32::from_rgb(185, 52, 62));
+        .rect_filled(rect, 13., egui::Color32::from_rgb(103, 202, 232));
     ui.painter().text(
         position,
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(9.),
-        egui::Color32::WHITE,
+        egui::FontId::proportional(16.),
+        egui::Color32::from_rgb(19, 18, 24),
     );
-}
-fn presence_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    color: egui::Color32,
-    menu: bool,
-) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(
-        egui::vec2(if menu { 105. } else { 75. }, if menu { 20. } else { 14. }),
-        egui::Sense::click(),
-    );
-    let p = ui.painter();
-    if r.hovered() {
-        p.rect_filled(rect, 3., ui.visuals().widgets.hovered.bg_fill);
-    }
-    p.circle_filled(egui::pos2(rect.left() + 5., rect.center().y), 3., color);
-    p.text(
-        egui::pos2(rect.left() + 13., rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(11.),
-        ui.visuals().text_color(),
-    );
-    if !menu {
-        let c = egui::pos2(rect.right() - 5., rect.center().y);
-        let stroke = egui::Stroke::new(1.1_f32, ui.visuals().weak_text_color());
-        p.line_segment([c + egui::vec2(-3., -1.), c + egui::vec2(0., 2.)], stroke);
-        p.line_segment([c + egui::vec2(0., 2.), c + egui::vec2(3., -1.)], stroke);
-    }
-    r
-}
-fn steam_toggle(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(17., 17.), egui::Sense::click());
-    let p = ui.painter();
-    let c = rect.center();
-    let color = if on {
-        egui::Color32::from_rgb(74, 180, 118)
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    if r.hovered() {
-        p.rect_filled(rect, 3., ui.visuals().widgets.hovered.bg_fill);
-    }
-    let stroke = egui::Stroke::new(1.3_f32, color);
-    p.circle_stroke(c, 7., stroke);
-    let pivot = c + egui::vec2(2.6, -2.5);
-    let joint = c + egui::vec2(-2.2, 2.1);
-    p.circle_stroke(pivot, 2.5, stroke);
-    p.circle_stroke(joint, 1.8, stroke);
-    p.line_segment(
-        [pivot + egui::vec2(-1.6, 1.8), joint + egui::vec2(1.2, -1.3)],
-        stroke,
-    );
-    p.line_segment([joint, c + egui::vec2(-6.3, 0.)], stroke);
-    r
 }
 fn code_step(chars: &mut String, key: egui::Key) {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -1258,13 +862,25 @@ fn controller_can_build_and_correct_invitation() {
     assert_eq!(code.len(), 8);
 }
 fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(194., 28.), egui::Sense::click());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(234., 38.), egui::Sense::hover());
+    let r = ui.interact(rect, code_id(), egui::Sense::click());
     if r.clicked() || focus {
         r.request_focus();
     }
     let mut chars: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
     let mut enter = false;
     if r.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                r.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+            m.move_focus(egui::FocusDirection::None);
+        });
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new("buddy-code-input"), true));
         let events = ui.input(|i| i.events.clone());
@@ -1324,8 +940,8 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     let weak = ui.visuals().weak_text_color();
     let v: Vec<_> = chars.chars().collect();
     for i in 0..8 {
-        let x = rect.left() + 10. + i as f32 * 23. + if i >= 4 { 10. } else { 0. };
-        let active = r.has_focus() && i == v.len();
+        let x = rect.left() + 14. + i as f32 * 28. + if i >= 4 { 10. } else { 0. };
+        let active = r.has_focus() && i == v.len().saturating_sub(1);
         let fill = if active {
             ui.visuals().selection.stroke.color
         } else {
@@ -1343,13 +959,13 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
                 egui::pos2(x, rect.center().y - 1.),
                 egui::Align2::CENTER_CENTER,
                 c,
-                egui::FontId::monospace(15.),
+                egui::FontId::monospace(20.),
                 color,
             );
         }
     }
     p.text(
-        egui::pos2(rect.left() + 96., rect.center().y),
+        egui::pos2(rect.left() + 117., rect.center().y),
         egui::Align2::CENTER_CENTER,
         "-",
         egui::FontId::monospace(13.),
@@ -1357,60 +973,68 @@ fn code_edit(ui: &mut egui::Ui, code: &mut String, focus: bool) -> bool {
     );
     enter
 }
-fn mini_icon(ui: &mut egui::Ui, icon: &str, selected: bool) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new("")
-            .selected(selected)
-            .min_size(egui::vec2(24., 22.)),
-    );
-    let color = ui.style().interact(&r).fg_stroke.color;
+fn check_button(ui: &mut egui::Ui) -> egui::Response {
+    let r = ui.add_sized([36., 36.], egui::Button::new(""));
     let c = r.rect.center();
-    let p = ui.painter();
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        p.line_segment([c + egui::vec2(a.0, a.1), c + egui::vec2(b.0, b.1)], stroke);
-    };
-    match icon {
-        "plus" => {
-            line((-5., 0.), (5., 0.));
-            line((0., -5.), (0., 5.));
-        }
-        "check" => {
-            line((-5., 0.), (-1., 4.));
-            line((-1., 4.), (6., -4.));
-        }
-        "close" => {
-            line((-4., -4.), (4., 4.));
-            line((-4., 4.), (4., -4.));
-        }
-        "chat" => {
-            line((-6., -4.), (6., -4.));
-            line((6., -4.), (6., 3.));
-            line((6., 3.), (0., 3.));
-            line((0., 3.), (-4., 6.));
-            line((-4., 6.), (-4., 3.));
-            line((-4., 3.), (-6., 3.));
-            line((-6., 3.), (-6., -4.));
-        }
-        "pencil" => {
-            line((-5., 5.), (4., -4.));
-            line((-5., 5.), (-2., 5.));
-            line((-5., 5.), (-5., 2.));
-            line((-2., 5.), (6., -3.));
-            line((4., -4.), (6., -3.));
-        }
-        _ => {
-            p.circle_stroke(c, 4.5, stroke);
-            p.circle_stroke(c, 1.8, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::TAU / 8.;
-                let d = egui::vec2(a.cos(), a.sin());
-                p.line_segment([c + d * 4.5, c + d * 6.4], stroke);
-            }
-        }
-    }
+    let stroke = egui::Stroke::new(1.5_f32, ui.style().interact(&r).fg_stroke.color);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            c + egui::vec2(-5., 0.),
+            c + egui::vec2(-1., 4.),
+            c + egui::vec2(6., -4.),
+        ],
+        stroke,
+    ));
     r
 }
+#[test]
+fn invitation_underline_tracks_the_letter_changed_by_arrows() {
+    use egui::{Context, Event, Key::*, Shape};
+    let ctx = Context::default();
+    let mut code = String::new();
+    let mut frame = |key| {
+        let mut input = egui::RawInput::default();
+        for pressed in [true, false] {
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+        }
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                code_edit(ui, &mut code, true);
+            });
+        });
+        let lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::LineSegment { stroke, .. } => Some(stroke.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 8);
+        (code.clone(), lines.iter().position(|w| *w == 2.))
+    };
+    for (key, expected, slot) in [
+        (ArrowUp, "A", 0),
+        (ArrowDown, "9", 0),
+        (ArrowRight, "9A", 1),
+        (ArrowUp, "9B", 1),
+        (ArrowLeft, "9", 0),
+        (Backspace, "", 0),
+    ] {
+        assert_eq!(frame(key), (expected.into(), Some(slot)));
+    }
+    for i in 0..8 {
+        assert_eq!(frame(ArrowRight).1, Some(i));
+    }
+    assert_eq!(frame(ArrowUp), ("AAAA-AAAB".into(), Some(7)));
+}
+
 #[test]
 fn eight_character_code_entry() {
     assert_eq!(formatted_code(" abcd efgh "), "ABCD-EFGH");
@@ -1427,6 +1051,7 @@ fn devices_menu_counts_the_local_row_but_only_peers_have_remove_actions() {
         tab: Tab::Devices,
         auto_open: true,
         devices: Some(DeviceController {
+            registry: DeviceStore::at(std::path::PathBuf::new()),
             plugin: "fixture".into(),
             tx,
             state: Arc::new(Mutex::new(Devices {
@@ -1475,11 +1100,40 @@ fn devices_menu_counts_the_local_row_but_only_peers_have_remove_actions() {
             .unwrap_or_else(|| panic!("Missing {text} in {layout:?}"))
             .1
     };
-    assert_eq!(pos("Devices 3").y, pos("Friends 0").y);
+    assert_eq!(pos("Devices").y, pos("Friends").y);
+    assert_eq!(pos("3").y, pos("0").y);
+    assert!(pos("Devices").x < pos("3").x);
+    assert!(pos("Friends").x < pos("0").x);
     assert!(pos("Laptop").y < pos("Desktop").y);
-    assert!(pos("This device").x > pos("Laptop").x);
+    assert!(pos("This device").y > pos("Laptop").y);
     assert_eq!(pos("Desktop").x, pos("Handheld").x);
-    let removes: Vec<_> = layout.iter().filter(|t| t.0 == "×").collect();
-    assert_eq!(removes.len(), 2);
-    assert!(removes.iter().all(|t| t.1.y > pos("This device").y + 10.));
+    assert!(!layout.iter().any(|t| t.0.contains("Forget")));
+}
+
+#[test]
+fn reconnect_waits_for_own_worker_and_keeps_latest_presence_choice() {
+    let (release, wait) = std::sync::mpsc::channel();
+    let mut social = Social {
+        stopping: Some(std::thread::spawn(move || wait.recv().unwrap())),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    for invisible in [true, false, true] {
+        social.requested_invisible = Some(invisible);
+        social.next_poll = Instant::now();
+        social.update(&ctx, dir.path(), NetworkMode::Embedded, &[]);
+        assert!(social.friends.is_none());
+        assert!(social.error.is_empty());
+        assert_eq!(social.invisible(), invisible);
+    }
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !social.worker_stopped() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(social.invisible());
+    social.update(&ctx, dir.path(), NetworkMode::Disabled, &[]);
+    assert!(social.requested_invisible.is_none());
 }

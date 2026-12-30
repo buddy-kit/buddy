@@ -300,6 +300,15 @@ pub fn run_with_input(
         if let Ok(Request::SettingsWindow { general, .. }) = &request {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("buddy.general"), *general));
         }
+        #[cfg(target_os = "macos")]
+        match &request {
+            Ok(
+                Request::Window { input, closing, .. }
+                | Request::SettingsWindow { input, closing, .. },
+            ) => hosted_macos::hosted_frame(input.focused && !closing),
+            Ok(Request::Render { input, .. }) => hosted_macos::hosted_frame(input.focused),
+            _ => {}
+        }
         match request {
             Ok(Request::Render { protocol, input }) if protocol == PROTOCOL => {
                 if notify {
@@ -595,3 +604,6 @@ fn notifications_negotiation_preserves_legacy_frames_and_bounds_queue() {
     let huge = Notice::new(Kind::Warning, "é".repeat(1000));
     assert!(huge.valid() && huge.message.len() <= notifications::MAX_MESSAGE_BYTES);
 }
+
+#[cfg(target_os = "macos")]
+mod hosted_macos;

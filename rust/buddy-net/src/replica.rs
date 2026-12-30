@@ -10,6 +10,9 @@ mod pairing;
 mod personal;
 #[path = "replica_profile.rs"]
 mod profile_sync;
+#[path = "retention.rs"]
+mod retention;
+pub use retention::Retention;
 use crate::{
     Transport, assets, canonical_id,
     recordings::{self, Library},
@@ -40,6 +43,7 @@ pub struct Replica {
     personal: bool,
     library: Library,
     catalog: Option<Catalog>,
+    retention: Option<Retention>,
     assets: Option<assets::Factory>,
     service: Option<&'static PeerService>,
     local_name: Option<fn() -> String>,
@@ -124,6 +128,7 @@ impl Replica {
             personal: false,
             library,
             catalog: None,
+            retention: None,
             assets: None,
             service: None,
             local_name: None,
@@ -312,6 +317,7 @@ impl Replica {
         {
             let _ = std::sync::Arc::new(assets).sync(self, &net).await;
         }
+        self.retention_round(&net).await?;
         net.close().await;
         ensure!(
             failures.is_empty(),
@@ -349,6 +355,8 @@ impl Replica {
         let mut generating = false;
         let mut names = HashMap::<String, tokio::task::JoinHandle<()>>::new();
         let mut pulls = HashMap::<String, tokio::task::JoinHandle<()>>::new();
+        let mut cleanup = tokio::task::JoinSet::new();
+        let mut next_cleanup = tokio::time::Instant::now();
         let mut profile_job:Option<tokio::task::JoinHandle<()>>=None;
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
@@ -362,6 +370,12 @@ impl Replica {
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
+                    if let Some(body) = msg.bytes.strip_prefix(retention::PREFIX) {
+                        if let Ok(reply) = self.retention_reply(&msg.peer, body) {
+                            let _ = msg.reply.send(reply);
+                        }
+                        continue;
+                    }
                     if msg.bytes.starts_with(assets::PREFIX) || msg.bytes == assets::PROBE {
                         artwork.respond(self, msg);
                         continue;
@@ -415,6 +429,16 @@ impl Replica {
                     }
                 }
                 _ = tick.tick() => {
+                    if self.retention.is_some() && tokio::time::Instant::now() >= next_cleanup {
+                        while let Some(result) = cleanup.try_join_next() {
+                            if let Ok(Err(e)) = result { eprintln!("Run sync: {e}"); }
+                        }
+                        if cleanup.is_empty() {
+                            let (r, net) = (self.clone(), net.clone());
+                            cleanup.spawn(async move { r.retention_round(&net).await });
+                            next_cleanup = tokio::time::Instant::now() + Duration::from_secs(12);
+                        }
+                    }
                     if profile_job.as_ref().is_none_or(|t|t.is_finished()) {
                         let replica=self.clone();let net=net.clone();
                         profile_job=Some(tokio::spawn(async move{if replica.personal { let _=replica.personal_tick(&net).await; } else {let _=replica.profile_tick(&net).await;}}));

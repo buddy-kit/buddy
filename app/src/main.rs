@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod chat_ui;
 mod embedded;
+mod footer;
 mod game_watch;
 mod identity;
 mod network;
@@ -168,6 +169,7 @@ struct App {
     exiting: bool,
     initial: Option<plugins::Installed>,
     pad: pad::Pad,
+    host_help: bool,
     theme: theme::Theme,
     manager: bool,
     multiple: bool,
@@ -190,6 +192,69 @@ fn viewer_scale(size: egui::Vec2, fit: [f32; 2], native: f32, gaming: bool) -> f
     let handheld = (pixels.x / 1200.).min(pixels.y / 675.).clamp(1., 1.08);
     let large = (pixels.x / 1570.).min(pixels.y / 885.).clamp(handheld, 3.);
     (if scale < 1. { scale } else { large }) / native
+}
+
+// Host screens share the game's physical size on high-DPI Gamescope displays.
+fn fit_host(ctx: &egui::Context) {
+    let zoom = viewer_scale(
+        ctx.content_rect().size() * ctx.zoom_factor(),
+        [760., 520.],
+        ctx.native_pixels_per_point().unwrap_or(1.),
+        gamescope(),
+    );
+    if (zoom - ctx.zoom_factor()).abs() > 0.001 {
+        ctx.set_zoom_factor(zoom);
+    }
+}
+
+// Keep focus independent from the selected value and skip disabled rows.
+fn focus_rows(
+    ui: &egui::Ui,
+    rows: &[Vec<egui::Response>],
+    initial: Option<egui::Id>,
+    entering: bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let delta = ui.input(|i| {
+        i.key_pressed(egui::Key::ArrowDown) as isize - i.key_pressed(egui::Key::ArrowUp) as isize
+    });
+    if delta != 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    let focus = ui.memory(|m| m.focused());
+    let index = rows
+        .iter()
+        .enumerate()
+        .find_map(|(i, row)| row.iter().position(|b| Some(b.id) == focus).map(|j| (i, j)));
+    let selected = if let Some((i, j)) = index.filter(|_| !entering) {
+        let row = &rows[i.saturating_add_signed(delta).min(rows.len() - 1)];
+        &row[j.min(row.len() - 1)]
+    } else {
+        rows.iter()
+            .flatten()
+            .find(|r| Some(r.id) == initial)
+            .unwrap_or(&rows[0][0])
+    };
+    if !selected.has_focus() {
+        selected.request_focus();
+        ui.ctx().request_repaint();
+    }
+    if !ui.clip_rect().contains_rect(selected.rect) {
+        selected.scroll_to_me(None);
+    }
+}
+
+fn follow_focus(ui: &egui::Ui) {
+    if let Some(id) = ui.ctx().memory(|m| m.focused())
+        && let Some(r) = ui.ctx().read_response(id)
+        && r.layer_id == ui.layer_id()
+        && r.rect.intersects(ui.min_rect())
+        && !ui.clip_rect().contains_rect(r.rect)
+    {
+        ui.scroll_to_rect(r.rect.expand(4.), None);
+    }
 }
 
 impl App {
@@ -241,6 +306,7 @@ impl App {
             exiting: false,
             initial: None,
             pad: Default::default(),
+            host_help: false,
             theme: Default::default(),
             manager: true,
             multiple: false,
@@ -545,8 +611,7 @@ impl App {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Choose a game to play or manage its version.");
-            if ui
+            if !self.settings && ui
                 .checkbox(&mut self.prefs.prerelease, "Preview builds")
                 .on_hover_text(
                     "Allow RC installations and prefer the newest preview release when available.",
@@ -633,6 +698,7 @@ impl App {
                         }
                     });
                 }
+                follow_focus(ui);
             });
         if let Some(action) = action {
             self.apply(action, ctx);
@@ -767,6 +833,46 @@ fn footer_keeps_both_versions_and_api() {
     }
 }
 
+fn footer_game(
+    ui: &mut egui::Ui,
+    icon: &egui::TextureHandle,
+    name: &str,
+    active: bool,
+) -> egui::Response {
+    use egui::{Color32, TextStyle, vec2};
+    let height = if ui.spacing().interact_size.y == crate::social_ui::drawer::LARGE_FOOTER {
+        37.
+    } else {
+        30.
+    };
+    let label = ui.painter().layout_no_wrap(
+        name.into(),
+        TextStyle::Body.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    let width = (label.size().x + 49.).min((ui.available_width() * 0.32).max(28.));
+    let (rect, r) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    let p = ui.painter().with_clip_rect(rect);
+    let color = if active || r.hovered() || r.has_focus() {
+        social_ui::footer_highlight(ui, rect);
+        ui.visuals().hyperlink_color
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    egui::Image::from_texture((icon.id(), vec2(27., 27.)))
+        .corner_radius(6)
+        .paint_at(
+            ui,
+            egui::Rect::from_center_size(rect.left_center() + vec2(21.5, 0.), vec2(27., 27.)),
+        );
+    p.galley(
+        rect.left_center() + vec2(41., -label.size().y / 2.),
+        label,
+        color,
+    );
+    r
+}
 fn game_button<'a>(icon: &'a egui::TextureHandle, name: &str) -> egui::Button<'a> {
     egui::Button::image_and_text(
         egui::Image::from_texture((icon.id(), egui::vec2(16., 16.))),
@@ -831,63 +937,71 @@ fn versions_menu(
 ) {
     ui.menu_button("Versions", |ui| {
         ui.set_min_width(190.);
-        let installed = plugins::versions(dir, id).unwrap_or_default();
-        if !installed.is_empty() {
-            ui.weak("Installed versions");
-            for v in &installed {
-                let selected = active.is_some_and(|p| p.manifest.version == v.manifest.version);
-                let text = if selected {
-                    format!("v{} (active)", v.manifest.version)
-                } else {
-                    format!("Activate v{}", v.manifest.version)
-                };
-                if ui
-                    .add_enabled(!busy && !selected, egui::Button::new(text))
-                    .clicked()
-                {
-                    *action = Some(CardAction::Activate(v.clone()));
-                    ui.close();
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() * 0.45).min(360.))
+            .show(ui, |ui| {
+                let installed = plugins::versions(dir, id).unwrap_or_default();
+                if !installed.is_empty() {
+                    ui.weak("Installed versions");
+                    for v in &installed {
+                        let selected =
+                            active.is_some_and(|p| p.manifest.version == v.manifest.version);
+                        let text = if selected {
+                            format!("v{} (active)", v.manifest.version)
+                        } else {
+                            format!("Activate v{}", v.manifest.version)
+                        };
+                        if ui
+                            .add_enabled(!busy && !selected, egui::Button::new(text))
+                            .clicked()
+                        {
+                            *action = Some(CardAction::Activate(v.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                 }
-            }
-            ui.separator();
-        }
-        let releases = catalog_versions(all, id);
-        if releases.is_empty() {
-            ui.weak("No catalog versions available");
-        } else {
-            ui.weak("Catalog versions");
-            for r in releases {
-                let local = installed.iter().find(|p| p.manifest.version == r.version);
-                let exact = local.is_some_and(|p| plugins::installed_matches_release(p, r));
-                // Repair/replace an unverified package only after the same
-                // version's currently embedded process has stopped.
-                let replacing_active =
-                    active_view && active.is_some_and(|p| p.manifest.version == r.version);
-                let label = if exact {
-                    format!("v{} (installed)", r.version)
-                } else if local.is_some() {
-                    format!("Repair v{}", r.version)
+                let releases = catalog_versions(all, id);
+                if releases.is_empty() {
+                    ui.weak("No catalog versions available");
                 } else {
-                    format!("Download v{}", r.version)
-                };
-                let allowed =
-                    !busy && !exact && !replacing_active && (previews || !preview_release(r));
-                let button = ui.add_enabled(allowed, egui::Button::new(label));
-                if button
-                    .on_disabled_hover_text(if !previews && preview_release(r) {
-                        "Enable Preview builds to install an RC."
-                    } else if replacing_active {
-                        "Close this game before repairing its active version."
-                    } else {
-                        "Already installed or another operation is running."
-                    })
-                    .clicked()
-                {
-                    *action = Some(CardAction::Install(r.clone()));
-                    ui.close();
+                    ui.weak("Catalog versions");
+                    for r in releases {
+                        let local = installed.iter().find(|p| p.manifest.version == r.version);
+                        let exact = local.is_some_and(|p| plugins::installed_matches_release(p, r));
+                        // Repair/replace an unverified package only after the same
+                        // version's currently embedded process has stopped.
+                        let replacing_active =
+                            active_view && active.is_some_and(|p| p.manifest.version == r.version);
+                        let label = if exact {
+                            format!("v{} (installed)", r.version)
+                        } else if local.is_some() {
+                            format!("Repair v{}", r.version)
+                        } else {
+                            format!("Download v{}", r.version)
+                        };
+                        let allowed = !busy
+                            && !exact
+                            && !replacing_active
+                            && (previews || !preview_release(r));
+                        let button = ui.add_enabled(allowed, egui::Button::new(label));
+                        if button
+                            .on_disabled_hover_text(if !previews && preview_release(r) {
+                                "Enable Preview builds to install an RC."
+                            } else if replacing_active {
+                                "Close this game before repairing its active version."
+                            } else {
+                                "Already installed or another operation is running."
+                            })
+                            .clicked()
+                        {
+                            *action = Some(CardAction::Install(r.clone()));
+                            ui.close();
+                        }
+                    }
                 }
-            }
-        }
+                follow_focus(ui);
+            });
     });
 }
 fn installed_card(
@@ -1039,41 +1153,80 @@ impl eframe::App for App {
             self.close_pending |= tray::intercept_root_close(input, self.exiting);
         }
         let popup = egui::Popup::is_any_open(ctx);
-        let chat = self.social.chat_modal();
-        self.pad.chat = chat;
-        let modal = chat || self.social.offer_active();
+        let picker = self.social.picker.is_some();
+        let footer = self.social.expanded() && !self.network.open;
+        self.pad.footer = footer;
+        self.pad.chat = footer && !picker && self.social.chat_modal();
+        self.pad.row_navigation = self.network.open || picker || self.social.settings_active();
+        self.pad.invite = footer && !picker && self.social.invite_active();
+        self.pad.roster = footer && !picker && self.social.roster_active() && !self.pad.chat;
+        let offer = self.social.offer_active();
         self.pad.poll(
             ctx,
             input,
-            self.manager || popup || self.network.open || modal,
+            self.manager || popup || self.network.open || offer || footer,
         );
-        self.social.hint(self.pad.chat_hint);
-        if chat {
+        self.social.device = self.pad.device.filter(|_| !self.pad.keyboard);
+        self.social.mouse = self.pad.mouse;
+        if self.network.open || offer {
+            self.host_help = false;
             return;
         }
-        let social = input.focused
-            && (self.pad.social
-                || input.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key {
-                            key: egui::Key::F7,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
-                }));
-        if social && !self.network.open && !modal {
-            if popup {
-                egui::Popup::close_all(ctx)
-            } else {
-                self.social.open_panel();
+        let pressed = |key| {
+            input.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
+            })
+        };
+        let menu = input.focused && (self.pad.social || pressed(egui::Key::F7));
+        let help = input.focused && (self.pad.help || pressed(egui::Key::F1));
+        if self.host_help || (help && (footer || self.manager) && !popup) {
+            let click = input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+            if !self.host_help || help || menu || pressed(egui::Key::Escape) || click {
+                self.host_help = !self.host_help;
+                ctx.request_repaint();
             }
             input.events.clear();
             return;
         }
-        if self.network.open {
+        if menu || self.pad.switch {
+            egui::Popup::close_all(ctx);
+            ctx.memory_mut(|m| m.stop_text_input());
+            if menu {
+                if footer {
+                    self.social.dismiss();
+                } else {
+                    self.social.toggle();
+                }
+            } else {
+                let at = self
+                    .preview
+                    .as_ref()
+                    .and_then(|v| self.installed.iter().position(|g| g.manifest.id == v.id))
+                    .unwrap_or(self.installed.len());
+                self.social.change_section(if self.manager {
+                    self.installed.len()
+                } else {
+                    at
+                });
+            }
+            input.events.clear();
+            ctx.request_repaint();
+            return;
+        }
+        if footer {
+            return;
+        }
+        if self.manager
+            && !popup
+            && (self.pad.tab || pressed(egui::Key::PageUp) || pressed(egui::Key::PageDown))
+        {
+            self.settings = !self.settings;
+            ctx.memory_mut(|m| m.stop_text_input());
+            input.events.clear();
+            ctx.request_repaint();
             return;
         }
         if self.pad.back
@@ -1102,7 +1255,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(any(windows, target_os = "linux"))]
         if self.tray_events(ctx) || self.exiting { return; }
-        if self.network.show(ctx, &self.root) {
+        self.pad.schedule_poll(ctx);
+        if self.network.show(
+            ctx,
+            &self.root,
+            &self.theme,
+            self.pad.device.is_some() && !self.pad.keyboard,
+        ) {
             return;
         }
         if !self.initialized {
@@ -1124,7 +1283,20 @@ impl eframe::App for App {
         self.watch(ctx);
         self.social
             .update(ctx, &self.root, self.network.mode(), &self.installed);
-        let handling_chat = self.social.chat_modal() || self.social.offer_active();
+        self.social.extra = self
+            .preview
+            .as_mut()
+            .and_then(|view| view.prompts.load(ctx, self.social.device, true));
+        self.social.glyphs = self
+            .preview
+            .as_mut()
+            .filter(|_| self.social.expanded())
+            .and_then(|view| view.prompts.texture(ctx, self.social.device));
+        self.social.chat_context(
+            self.preview.as_ref().map(|view| view.name.as_str()),
+            self.network.mode(),
+        );
+        let handling_chat = self.social.expanded() || self.social.offer_active();
         if let Some(open) = self
             .social
             .windows(ctx, &self.root, &self.theme, &self.installed)
@@ -1163,19 +1335,25 @@ impl eframe::App for App {
             scale_step: self.prefs.scale_step,
             prerelease: self.prefs.prerelease,
         };
+        if self.host_help {
+            footer::controls(ctx, &self.social, &self.theme);
+        }
+        let picked = footer::picker(ctx, &mut self.social, &self.theme, &self.installed);
         if !self.manager
             && let Some(view) = &mut self.preview
         {
             // One compact switcher in the independently reserved footer.
             // Never paint a second Games row over a plugin's own header.
-            let mut switch = None;
-            let mut manage = false;
+            let switch = picked.and_then(|i| self.installed.get(i)).cloned();
+            let manage = picked == Some(self.installed.len());
             let popup_was_open = egui::Popup::is_any_open(ctx);
+            let expanded = self.social.expanded();
             egui::TopBottomPanel::bottom("embedded-platform-status")
-                .frame(self.theme.footer_frame(&ctx.style(), true))
-                .exact_height(20.)
+                .frame(self.theme.status_frame(&ctx.style(), true, expanded))
+                .exact_height(self.social.footer_height())
                 .show(ctx, |ui| {
-                    self.theme.apply_footer(ui, true);
+                    self.theme
+                        .status_style(ui, true, self.social.footer_height());
                     ui.horizontal(|ui| {
                         if self.social.footer(ui, &self.theme, self.network.mode()) {
                             self.network.open = true;
@@ -1194,39 +1372,30 @@ impl eframe::App for App {
                                 p.manifest.id == view.id && p.manifest.version == view.version
                             }),
                         );
-                        let select = ui.add(game_button(&icon, &view.name));
-                        if self.pad.switch {
-                            egui::Popup::open_id(ctx, egui::Popup::default_response_id(&select));
+                        let select =
+                            footer_game(ui, &icon, &view.name, self.social.picker.is_some());
+                        if select.clicked() {
+                            self.social.picker = Some(
+                                self.installed
+                                    .iter()
+                                    .position(|g| g.manifest.id == view.id)
+                                    .unwrap_or(0),
+                            );
+                            ctx.request_repaint();
                         }
-                        egui::Popup::menu(&select).show(|ui| {
-                            self.theme.apply_switcher(ui);
-                            ui.set_min_width(158.);
-                            for game in &self.installed {
-                                let icon = game_icon(ctx, &game.manifest.id, Some(game));
-                                let button = ui.add(
-                                    game_button(&icon, &game.manifest.name)
-                                        .selected(game.manifest.id == view.id),
-                                );
-                                if self.pad.switch && game.manifest.id == view.id {
-                                    button.request_focus();
-                                }
-                                if button.clicked() {
-                                    switch = Some(game.clone());
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Plugin Manager").clicked() {
-                                manage = true;
-                                ui.close();
-                            }
-                        });
+                        if expanded {
+                            self.social.bumper(ui, true);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.network.needs_attention()
                                 && ui.button("Networking stopped · Review").clicked()
                             {
                                 self.network.open = true;
                                 ctx.request_repaint();
+                            }
+                            if expanded {
+                                self.social.guide(ui);
+                                return;
                             }
                             let (full, compact) = version_labels(&view.name, &view.version);
                             let width = ui.available_width();
@@ -1251,7 +1420,7 @@ impl eframe::App for App {
                     });
                 });
             let popup_active = handling_chat
-                || self.social.chat_modal()
+                || self.social.expanded()
                 || self.social.offer_active()
                 || self.pad.social
                 || self.pad.back
@@ -1343,9 +1512,12 @@ impl eframe::App for App {
             self.notices.show(ctx, &self.theme);
             return;
         }
-        if (ctx.zoom_factor() - 1.).abs() > 0.001 {
-            ctx.set_zoom_factor(1.);
+        if let Some(game) = picked.and_then(|i| self.installed.get(i)).cloned() {
+            self.open(&game, ctx);
+            ctx.request_repaint();
+            return;
         }
+        fit_host(ctx);
         self.multiple = self.installed.len() > 1;
         egui::TopBottomPanel::top("header")
             .frame(
@@ -1365,7 +1537,9 @@ impl eframe::App for App {
                             .map(|p| p.manifest.version.as_str());
                         let label = resume_label(&view.name, &view.version, active);
                         if ui.button(label).clicked()
-                            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                            || (!handling_chat
+                                && !self.social.active()
+                                && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
                         {
                             self.manager = false;
                             ctx.request_repaint();
@@ -1378,10 +1552,13 @@ impl eframe::App for App {
                     });
                 });
             });
+        let expanded = self.social.expanded();
         egui::TopBottomPanel::bottom("status")
-            .frame(self.theme.footer_frame(&ctx.style(), false))
+            .frame(self.theme.status_frame(&ctx.style(), false, expanded))
+            .exact_height(self.social.footer_height())
             .show(ctx, |ui| {
-                self.theme.apply_footer(ui, false);
+                self.theme
+                    .status_style(ui, false, self.social.footer_height());
                 ui.horizontal(|ui| {
                     if self.social.footer(ui, &self.theme, self.network.mode()) {
                         self.network.open = true;
@@ -1392,6 +1569,19 @@ impl eframe::App for App {
                             self.social.network_error(e.to_string());
                         }
                         ctx.request_repaint();
+                    }
+                    if expanded {
+                        if ui
+                            .selectable_label(self.social.picker.is_some(), "Plugins")
+                            .clicked()
+                        {
+                            self.social.change_section(self.installed.len());
+                        }
+                        self.social.bumper(ui, true);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.social.guide(ui)
+                        });
+                        return;
                     }
                     ui.separator();
                     if let Some(transfer) = &self.transfer {

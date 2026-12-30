@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, TextStyle};
 use std::{io::Read, path::Path};
 
-fn asset(path: &Path, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn asset(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > limit {
         return None;
@@ -20,7 +20,59 @@ pub struct Theme {
     palette: Option<[Color32; 7]>,
     heading: Option<FontFamily>,
     footer: Option<Footer>,
+    pub social: SocialStyle,
 }
+#[derive(Default, Clone, Copy)]
+pub struct SocialStyle {
+    pub background: Option<Color32>,
+    pub header: Option<Color32>,
+    pub edge: Option<Color32>,
+    pub highlight: Option<Color32>,
+    pub tab: Option<Color32>,
+    pub focus: Option<Color32>,
+    pub footer: Option<Color32>,
+    pub avatar_radius: Option<u8>,
+}
+
+fn color(value: &str) -> Option<Color32> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn social(css: &str) -> SocialStyle {
+    let mut style = SocialStyle::default();
+    let Some((_, body)) = css.split_once('{') else {
+        return style;
+    };
+    for declaration in body.trim().trim_end_matches('}').split(';') {
+        let Some((key, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "--buddy-social-background" => style.background = color(value),
+            "--buddy-social-header" => style.header = color(value),
+            "--buddy-social-edge" => style.edge = color(value),
+            "--buddy-social-highlight" => style.highlight = color(value),
+            "--buddy-social-tab" => style.tab = color(value),
+            "--buddy-social-focus" => style.focus = color(value),
+            "--buddy-social-footer" => style.footer = color(value),
+            "--buddy-social-avatar-radius" => {
+                style.avatar_radius = value
+                    .trim()
+                    .strip_suffix("px")
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| *v <= 19)
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
 #[derive(Clone, Copy)]
 struct Footer {
     fill: Color32,
@@ -39,16 +91,11 @@ fn footer(css: &str) -> Option<Footer> {
         };
         match key.trim() {
             "--buddy-footer-background" => {
-                let hex = value.trim().strip_prefix('#')?;
-                if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
-                let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
-                fill = Some(Color32::from_rgb(r, g, b));
+                fill = Some(color(value)?);
             }
             "--buddy-footer-font-size" => {
                 size = value.trim().strip_suffix("px")?.parse().ok()?;
-                if !(11.0..=14.0).contains(&size) {
+                if !(11.0..=16.0).contains(&size) {
                     return None;
                 }
             }
@@ -81,12 +128,7 @@ fn parse(css: &str) -> Option<[Color32; 7]> {
         .position(|k| Some(*k) == key.trim().strip_prefix("--buddy-")) else {
             continue;
         };
-        let hex = value.trim().strip_prefix('#')?;
-        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
-        values[i] = Some(Color32::from_rgb(r, g, b));
+        values[i] = Some(color(value)?);
     }
     values
         .into_iter()
@@ -124,6 +166,7 @@ impl Theme {
             palette,
             heading,
             footer,
+            social: palette.map(|_| social(css)).unwrap_or_default(),
         }
     }
     pub fn footer_frame(&self, style: &egui::Style, embedded: bool) -> egui::Frame {
@@ -157,11 +200,49 @@ impl Theme {
         style.visuals.widgets.noninteractive.bg_fill = footer.fill;
     }
 
+    pub fn status_frame(&self, style: &egui::Style, embedded: bool, expanded: bool) -> egui::Frame {
+        let mut frame = self.footer_frame(style, embedded);
+        frame.inner_margin = egui::Margin {
+            left: 15,
+            right: 22,
+            top: 0,
+            bottom: 0,
+        };
+        if expanded {
+            frame.fill = self.social.footer.unwrap_or(frame.fill);
+        }
+        frame
+    }
+    pub fn status_style(&self, ui: &mut egui::Ui, embedded: bool, height: f32) {
+        self.apply_footer(ui, embedded);
+        let style = ui.style_mut();
+        let size = if height > 36. {
+            if height == crate::social_ui::drawer::DESKTOP_FOOTER {
+                16.
+            } else {
+                18.
+            }
+        } else {
+            self.footer.map_or(16., |f| f.size)
+        };
+        for key in [TextStyle::Button, TextStyle::Body] {
+            style.text_styles.insert(key, FontId::proportional(size));
+        }
+        style.spacing.interact_size.y = height;
+        style.spacing.item_spacing.x = if height == crate::social_ui::drawer::DESKTOP_FOOTER {
+            9.
+        } else {
+            14.
+        };
+        style.spacing.button_padding = egui::vec2(0., 0.);
+    }
     /// Shared social geometry is fixed; a plugin may only supply its established colors and fonts.
     pub fn social_frame(&self, style: &egui::Style) -> egui::Frame {
         let frame = egui::Frame::popup(style).inner_margin(egui::Margin::same(6));
         if let Some(p) = self.palette {
-            frame.fill(p[1]).stroke(egui::Stroke::new(1.0_f32, p[2]))
+            frame
+                .fill(self.social.background.unwrap_or(p[1]))
+                .stroke(egui::Stroke::new(1.0_f32, self.social.edge.unwrap_or(p[2])))
         } else {
             frame
         }
@@ -178,11 +259,20 @@ impl Theme {
     pub fn apply_social(&self, ui: &mut egui::Ui) {
         self.apply(ui);
         let style = ui.style_mut();
+        if self.palette.is_none() && style.visuals.dark_mode {
+            style.visuals.override_text_color = Some(Color32::from_rgb(227, 230, 235));
+            style.visuals.weak_text_color = Some(Color32::from_rgb(177, 181, 190));
+            style.visuals.selection.bg_fill = Color32::from_rgb(26, 54, 75);
+            style.visuals.hyperlink_color = Color32::from_rgb(131, 200, 255);
+        }
+        if let Some(focus) = self.social.focus {
+            style.visuals.selection.bg_fill = focus;
+        }
         for (key, size) in [
-            (TextStyle::Heading, 17.),
-            (TextStyle::Button, 13.),
-            (TextStyle::Body, 13.),
-            (TextStyle::Small, 11.),
+            (TextStyle::Heading, 24.),
+            (TextStyle::Button, 18.),
+            (TextStyle::Body, 16.),
+            (TextStyle::Small, 14.),
         ] {
             let family = style
                 .text_styles
@@ -191,9 +281,9 @@ impl Theme {
                 .unwrap_or(FontFamily::Proportional);
             style.text_styles.insert(key, FontId::new(size, family));
         }
-        style.spacing.interact_size.y = 20.;
-        style.spacing.button_padding = egui::vec2(5., 2.);
-        style.spacing.item_spacing = egui::vec2(4., 2.);
+        style.spacing.interact_size.y = 32.;
+        style.spacing.button_padding = egui::vec2(8., 4.);
+        style.spacing.item_spacing = egui::vec2(6., 5.);
     }
     pub fn frame(&self, base: egui::Frame, center: bool) -> egui::Frame {
         match self.palette {
@@ -269,6 +359,7 @@ fn footer_is_opt_in_and_keeps_body_type_and_compact_controls() {
         palette: Some([Color32::GOLD; 7]),
         footer: footer(css),
         heading: None,
+        social: Default::default(),
     };
     let ctx = egui::Context::default();
     let _ = ctx.run(Default::default(), |ctx| {
@@ -298,6 +389,7 @@ fn social_layout_is_constant_across_themes() {
     let theme = Theme {
         palette: Some([Color32::GOLD; 7]),
         heading: None,
+        social: Default::default(),
         footer: None,
     };
     let ctx = egui::Context::default();
@@ -321,4 +413,14 @@ fn social_layout_is_constant_across_themes() {
             );
         });
     });
+}
+
+#[test]
+fn social_tokens_are_optional_and_bounded() {
+    let css = ":root{--buddy-social-tab:#513c2e;--buddy-social-header:url(remote);--buddy-social-avatar-radius:10px;}";
+    let t = social(css);
+    assert_eq!(t.tab, Some(Color32::from_rgb(81, 60, 46)));
+    assert_eq!(t.header, None);
+    assert_eq!(t.avatar_radius, Some(10));
+    assert_eq!(social(&css.replace("10px", "20px")).avatar_radius, None);
 }

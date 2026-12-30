@@ -133,6 +133,12 @@ fn status_notifier_reachable() -> bool {
 #[cfg(target_os = "linux")]
 pub fn create(cc: &eframe::CreationContext<'_>) -> Result<Tray, Box<dyn std::error::Error>> {
     use std::time::Duration;
+    // libappindicator-sys panics if neither runtime is installed (e.g. SteamOS).
+    // SAFETY: Load the same system libraries as the tray backend, without calling symbols.
+    let _indicator = unsafe {
+        libloading::Library::new("libayatana-appindicator3.so.1")
+            .or_else(|_| libloading::Library::new("libappindicator3.so.1"))
+    }?;
     let (send, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (stop, stopped) = mpsc::channel();

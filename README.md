@@ -15,7 +15,7 @@ All are sibling checkouts during development.
 Download [Buddy for Windows, Linux or macOS](https://github.com/buddy-kit/buddy/releases/latest).
 Choose the Windows setup executable, Linux x64 ZIP or Arch package, or the DMG for your Mac’s processor. Compare the downloaded file with the release’s `SHA256SUMS`.
 
-Open **Your games**, select **Refresh**, then install and open a game. Buddy reopens your last game on startup. Use the bottom game menu to switch games or return to **Plugin Manager**. Press both sticks together to open the menu with a controller. Use the D-pad to move, shoulders to cycle focus, the south button to select and east to go back. Text fields still require text input. See [controller and theme support](docs/plugin-ui.md#optional-game-picker-theme).
+Open **Your games**, select **Refresh**, then install and open a game. Buddy reopens your last game on startup. Use the bottom game menu to switch games or return to **Plugin Manager**. Press Options, Menu or + to open Social. Use the bumpers to switch between Social and Plugins, the triggers to change tabs and the D-pad to move. Select with the south button and go back with the east button. Click the right stick for help. Text fields still require text input. See [controller and theme support](docs/plugin-ui.md#optional-game-picker-theme).
 
 ## Networking
 
@@ -36,6 +36,32 @@ Run `buddy --status` to check the local owner. Use `buddy --network-mode standal
 `embedded` or `disabled` to change it explicitly. `buddy --shutdown` disables sync.
 The service manager runs `buddy --network`. Before manually removing Buddy, turn
 networking off to remove its login entry. See [plugin integration](docs/plugin-sync.md).
+
+### Replacing a Mac app bundle
+
+For an Always available installation, check the candidate before closing Buddy
+or changing the login agent. Run this from the SDK checkout.
+
+```sh
+scripts/check_macos_update.sh /Applications/Buddy.app /path/to/new/Buddy.app
+```
+
+If the check fails, leave the host running. You can still update plugins separately.
+[Ad hoc signatures](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+identify one specific build. Even after unregistering the agent, macOS can reject
+the next build at launch. For repeated host upgrades, sign both builds with a
+consistent identity using `BUDDY_SIGN_IDENTITY`. This check tests signing continuity
+only. Verify the source of the update independently.
+
+After a successful check, close the viewer. For builds that support the update commands, run
+`/Applications/Buddy.app/Contents/MacOS/buddy --prepare-update` before replacing
+the app. Wait for success, replace the bundle, then run
+`/Applications/Buddy.app/Contents/MacOS/buddy --finish-update` from the installed
+copy. If replacement fails, run the finish command on the restored copy.
+These steps detach and re-register the login agent for Always available without
+changing your preference. They leave embedded and disabled networking alone.
+A Finder drag cannot run the preparation step automatically. For older builds,
+turn off Always available before replacement and restore it from the new app.
 
 ## How Buddy loads games
 
@@ -85,7 +111,7 @@ keys local. Existing plugins keep their own identity until they opt in.
   `answer_pair`. Keep the replica worker running on both ends. Validate the
   requesting ID on screen. Codes expire in five minutes. Friend profiles and
   private device trust are independent.
-- With matching Buddy hosts, plugins can opt into [personal groups](docs/plugin-sync.md#personal-groups). Each paired computer can introduce your other devices and change settings on a selected gaming machine. Use **Social → Friends** for people outside that circle. Open Social with **R3** or **F7**.
+- With matching Buddy hosts, plugins can opt into [personal groups](docs/plugin-sync.md#personal-groups). Each paired computer can introduce your other devices and change settings on a selected gaming machine. Use **Social → Friends** for people outside that circle. Open Social with **Options**, **Menu**, **+** or **F7**.
 - For legacy per-game access, read `trusted_devices` to offer a previously approved device in another game.
   The registry also recognizes confirmed pairs in participating games when
   their shared entry is missing. Pending pairs and directional grants stay

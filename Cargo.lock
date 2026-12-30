@@ -388,12 +388,13 @@ dependencies = [
 
 [[package]]
 name = "buddy"
-version = "0.4.0-rc2"
+version = "0.4.0-rc12"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "buddy-net",
  "buddy-plugin-api",
+ "buddy-widgets",
  "directories",
  "eframe",
  "gtk",
@@ -442,6 +443,9 @@ version = "0.2.0-rc1"
 dependencies = [
  "dk2b-overlay-wire",
  "egui",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-game-controller",
  "serde",
  "serde_json",
 ]

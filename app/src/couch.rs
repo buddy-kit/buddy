@@ -8,14 +8,20 @@ pub(super) struct Panel {
     cursor: usize,
     pub(super) open_card: bool,
     just_opened: bool,
+    chip: Option<usize>,
+    choices: [String; 3],
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     History,
-    Quick,
     Type,
     Confirm,
+}
+impl Panel {
+    pub(super) fn in_history(&self) -> bool {
+        self.mode == Mode::History && self.chip.is_none()
+    }
 }
 pub(super) fn phrases(card: bool, reply: bool) -> &'static [&'static str] {
     if card {
@@ -49,28 +55,150 @@ fn navigate(at: usize, cols: usize, len: usize, dx: isize, dy: isize) -> usize {
     at.saturating_add_signed(dx + dy * cols as isize)
         .min(len.saturating_sub(1))
 }
+fn invitation(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    text.starts_with("ready when")
+        || text.ends_with('?')
+            && ["ready", "go ", "run", "play", "one more", "again", "free"]
+                .iter()
+                .any(|word| text.contains(word))
+}
+fn suggestions(message: Option<&Message>, game: &str, now: u64, quoted: bool) -> [String; 3] {
+    use Direction::*;
+    let age = message.map_or(u64::MAX, |m| now.saturating_sub(m.created));
+    if !quoted && age >= 6 * 3600 {
+        let invite = if game.is_empty() || game.chars().count() > 22 {
+            "Up for a run?".into()
+        } else {
+            format!("Go {game}?")
+        };
+        return [invite, "Free later?".into(), "Hey!".into()];
+    }
+    let Some(m) = message else {
+        return ["Up for a run?", "Free later?", "Hey!"].map(String::from);
+    };
+    match (&m.payload, m.direction) {
+        (Payload::Share(card), Incoming) if is_build(&card.format) => {
+            ["Looks fun!", "I'll try it!", "Any tips?"]
+        }
+        (Payload::Share(card), Outgoing) if is_build(&card.format) => {
+            ["Try this!", "Thoughts?", "Let's test it!"]
+        }
+        (Payload::Share(_), Outgoing) => ["Thoughts?", "Check the end!", "One more?"],
+        (Payload::Share(_), Incoming) if age < 1800 => ["Good game!", "One more?", "Nice build!"],
+        (Payload::Share(_), Incoming) => ["Nice run!", "Any tips?", "Try together?"],
+        (Payload::Text(t) | Payload::Reply { text: t, .. }, Incoming) if invitation(t) => {
+            ["I'm in!", "Back in 5", "Later?"]
+        }
+        _ => ["Good game!", "One more?", "Back in 5"],
+    }
+    .map(String::from)
+}
+
 impl ChatUi {
     pub(super) fn reserve(&self) -> f32 {
         if !self.inline {
             return 48.;
         }
-        match self.panel.mode {
-            Mode::Quick => 150.,
-            Mode::Type => 204.,
-            _ => 94.,
-        }
+        let height = match self.panel.mode {
+            Mode::Type => 245.,
+            Mode::Confirm => 103.,
+            Mode::History => 67.,
+        };
+        height + if self.status.is_empty() { 0. } else { 24. }
     }
     pub fn modal(&self) -> bool {
-        self.inline && self.peer.is_some()
+        self.inline && self.peer.is_some() && !self.profile_settings
     }
     pub fn offering(&self) -> bool {
         self.offer.is_some()
     }
     fn mode(&mut self, mode: Mode) {
         self.panel.just_opened = true;
+        self.panel.chip = None;
         self.panel.mode = mode;
         self.panel.cursor = 0;
     }
+    fn suggestions(&self) -> [String; 3] {
+        let quoted = self
+            .reply_target
+            .as_ref()
+            .and_then(|id| self.history.iter().find(|m| &m.id == id));
+        suggestions(
+            quoted.or_else(|| self.history.last()),
+            &self.active_game,
+            buddy_net::invites::now(),
+            quoted.is_some(),
+        )
+    }
+    fn focus_replies(&mut self) {
+        if !self.gamepad {
+            self.reply_focus = true;
+        } else if self.text.is_empty() {
+            self.panel.choices = self.suggestions();
+            self.panel.chip = Some(0);
+        } else {
+            self.mode(Mode::Type);
+        }
+    }
+    fn discard_draft(&mut self) {
+        self.text.clear();
+        self.reply_target = None;
+        self.reply_focus = false;
+        self.status.clear();
+        self.mode(Mode::History);
+    }
+    fn send_draft(&mut self, c: &Controller, peer: &str) {
+        let text = self.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let payload = match self.reply_target.clone() {
+            Some(to) => Payload::Reply { to, text },
+            None => Payload::Text(text),
+        };
+        if let Err(e) = c.send_chat(peer.into(), payload) {
+            self.status = e.to_string();
+            return;
+        }
+        self.status = "Queued".into();
+        self.next_history = Instant::now();
+        self.panel.selected = None;
+        self.text.clear();
+        self.reply_target = None;
+        self.mode(Mode::History);
+    }
+    fn composer(&mut self, ui: &mut egui::Ui, c: &Controller, peer: &str) {
+        let id = egui::Id::new(("buddy-message", peer));
+        let focused = ui.memory(|m| m.has_focus(id));
+        if !focused
+            && ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)))
+            })
+        {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let field = ui.add_sized(
+            [ui.available_width(), 47.],
+            egui::TextEdit::singleline(&mut self.text)
+                .id(id)
+                .hint_text("Message…")
+                .font(egui::FontId::proportional(17.))
+                .min_size(egui::vec2(0., 47.))
+                .vertical_align(egui::Align::Center)
+                .char_limit(1000)
+                .desired_width(f32::INFINITY),
+        );
+        if focused && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.send_draft(c, peer);
+            field.request_focus();
+        } else if std::mem::take(&mut self.reply_focus) {
+            field.request_focus();
+        }
+    }
+
     pub(super) fn conversation(
         &mut self,
         ctx: &egui::Context,
@@ -80,20 +208,57 @@ impl ChatUi {
         theme: &Theme,
         installed: &[Installed],
     ) {
+        if !self.gamepad {
+            if self.panel.mode != Mode::History {
+                self.mode(Mode::History);
+                self.reply_focus = true;
+            }
+            self.panel.chip = None;
+        }
+        let editing =
+            !self.gamepad && ctx.memory(|m| m.has_focus(egui::Id::new(("buddy-message", peer))));
         let press = |key| ctx.input(|i| i.key_pressed(key));
         let dy = press(Key::ArrowDown) as isize - press(Key::ArrowUp) as isize;
         let dx = press(Key::ArrowRight) as isize - press(Key::ArrowLeft) as isize;
         let accept = press(Key::Enter);
         let mut close = false;
+        // The pad cursor owns actions. Native button focus must not also send on Enter.
+        if !editing {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         self.panel.open_card = false;
-        if press(Key::Escape) {
+        if editing && !(self.text.is_empty() && press(Key::ArrowUp)) {
+            // TextEdit owns arrows, Escape and Enter while composing.
+        } else if press(Key::Escape) {
             match self.panel.mode {
+                Mode::History if self.panel.chip.is_some() => self.panel.chip = None,
                 Mode::History if self.reply_target.is_some() => self.reply_target = None,
                 Mode::History => close = true,
-                Mode::Confirm => self.mode(Mode::Type),
+                Mode::Confirm => self.discard_draft(),
                 _ => self.mode(Mode::History),
             }
+        } else if let Some(at) = self.panel.chip {
+            if dy < 0 {
+                self.panel.chip = None;
+            } else if press(Key::F9) || press(Key::F8) {
+                if press(Key::F8) {
+                    self.reply_target = self.panel.selected.clone();
+                }
+                self.focus_replies();
+            } else if accept {
+                self.text = self.panel.choices[at].clone();
+                self.mode(Mode::Confirm);
+            } else {
+                self.panel.chip = Some(navigate(at, 1, 3, dx, 0));
+            }
         } else if self.panel.mode == Mode::History {
+            if editing {
+                ctx.memory_mut(|m| m.stop_text_input());
+            }
             let at = self
                 .history
                 .iter()
@@ -120,77 +285,70 @@ impl ChatUi {
             if press(Key::F8) {
                 self.reply_target = self.panel.selected.clone();
             }
-            if press(Key::F9) || press(Key::F8) {
-                self.mode(if self.text.is_empty() {
-                    Mode::Quick
-                } else {
-                    Mode::Type
-                });
+            if press(Key::F9) || press(Key::F8) || (dy > 0 && at + 1 >= self.history.len()) {
+                self.focus_replies();
             } else if accept && !self.panel.open_card {
-                self.mode(Mode::Type);
+                if self.gamepad {
+                    self.mode(Mode::Type);
+                } else {
+                    self.reply_focus = true;
+                }
             }
         }
-        let size = ctx.content_rect().size() - egui::vec2(48., 48.);
-        egui::Modal::new(egui::Id::new("buddy-conversation"))
-            .frame(theme.social_frame(&ctx.style()))
-            .show(ctx, |ui| {
-                ui.set_width(size.x.clamp(250., 470.));
-                ui.set_height(size.y.clamp(280., 570.));
+        let dismissed = crate::social_ui::drawer::panel(
+            ctx,
+            theme,
+            "buddy-conversation",
+            self.gamepad,
+            |ui| {
+                ui.set_height((ctx.content_rect().height() - 88.).clamp(280., 470.));
+                close |= crate::social_ui::drawer::header(ui, theme, true, |ui| {
+                    self.profile_settings |= self.profile.paint(ui, theme, false);
+                });
                 self.contents(ui, c, peer, name, theme, installed);
                 ui.separator();
                 if let Some(to) = self.reply_target.as_ref() {
-                    ui.weak(format!("Reply · {}", cards::quote(&self.history, to)));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Reply · {}",
+                                cards::quote(&self.history, to)
+                            ))
+                            .weak(),
+                        )
+                        .truncate(),
+                    );
                 }
                 let tapped = |ui: &mut egui::Ui, i: usize, label: &str, w: f32, cursor: usize| {
-                    ui.add_sized([w, 26.], egui::Button::new(label).selected(cursor == i))
+                    ui.add_sized([w, 32.], egui::Button::new(label).selected(cursor == i))
                         .clicked()
                 };
                 // Only keys that were pressed in this mode may confirm a choice.
                 let enter = accept && !self.panel.just_opened;
                 match self.panel.mode {
+                    Mode::History if !self.gamepad => self.composer(ui, c, peer),
                     Mode::History => {
-                        ui.weak(
-                            self.hint
-                                .unwrap_or("F8 Reply    F9 Quick    Enter Select    Esc Back"),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("Reply").clicked() {
-                                self.reply_target = self.panel.selected.clone();
-                                self.mode(if self.text.is_empty() {
-                                    Mode::Quick
-                                } else {
-                                    Mode::Type
-                                });
+                        if self.text.is_empty() {
+                            if self.panel.chip.is_none() {
+                                self.panel.choices = self.suggestions();
                             }
-                            if ui
-                                .add_enabled(self.text.is_empty(), egui::Button::new("Quick"))
-                                .clicked()
-                            {
-                                self.mode(Mode::Quick);
-                            }
-                            if ui.button("Write").clicked() {
-                                self.mode(Mode::Type);
-                            }
-                            if ui.button("Close").clicked() {
-                                close = true;
-                            }
-                        });
-                    }
-                    Mode::Quick => {
-                        let card = self.history.iter().any(|m| {
-                            Some(&m.id) == self.reply_target.as_ref()
-                                && matches!(m.payload, Payload::Share(_))
-                        });
-                        let list = phrases(card, self.reply_target.is_some());
-                        self.panel.cursor = navigate(self.panel.cursor, 1, list.len(), 0, dy);
-                        for (i, p) in list.iter().enumerate() {
-                            if tapped(ui, i, p, ui.available_width(), self.panel.cursor)
-                                || enter && i == self.panel.cursor
-                            {
-                                self.text = p.to_string();
-                                self.mode(Mode::Confirm);
-                                break;
-                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.;
+                                let w = (ui.available_width() - 20.) / 3.;
+                                for i in 0..3 {
+                                    if crate::social_ui::drawer::action(
+                                        ui,
+                                        &self.panel.choices[i],
+                                        w,
+                                        Some(self.panel.chip == Some(i)),
+                                    ) {
+                                        self.text = self.panel.choices[i].clone();
+                                        self.mode(Mode::Confirm);
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.add(egui::Label::new(format!("Draft · {}", self.text)).truncate());
                         }
                     }
                     Mode::Type => {
@@ -207,8 +365,8 @@ impl ChatUi {
                                 for i in row * 8..row * 8 + 8 {
                                     let ch = KEYS[i];
                                     let label = match ch {
-                                        ' ' => "␣".into(),
-                                        '⌫' => "←".into(),
+                                        ' ' => "_".into(),
+                                        '⌫' => "<".into(),
                                         _ => ch.to_string(),
                                     };
                                     if tapped(ui, i, &label, width, self.panel.cursor)
@@ -237,38 +395,25 @@ impl ChatUi {
                         }
                     }
                     Mode::Confirm => {
-                        ui.add(egui::Label::new(&self.text).truncate());
+                        ui.vertical_centered(|ui| ui.add(egui::Label::new(&self.text).truncate()));
                         self.panel.cursor = navigate(self.panel.cursor, 1, 3, dx, dy);
                         ui.horizontal(|ui| {
+                            let width = ui.available_width();
                             for (i, label) in ["Send", "Edit", "Discard"].iter().enumerate() {
                                 if tapped(
                                     ui,
                                     i,
                                     label,
-                                    (size.x.min(470.) - 24.) / 3.,
+                                    (width - 2. * ui.spacing().item_spacing.x) / 3.,
                                     self.panel.cursor,
                                 ) || enter && i == self.panel.cursor
                                 {
                                     if i == 0 {
-                                        let text = self.text.trim().to_owned();
-                                        let payload = match self.reply_target.clone() {
-                                            Some(to) => Payload::Reply { to, text },
-                                            None => Payload::Text(text),
-                                        };
-                                        if let Err(e) = c.send_chat(peer.into(), payload) {
-                                            self.status = e.to_string();
-                                            break;
-                                        }
-                                        self.status = "Queued".into();
-                                        self.next_history = Instant::now();
-                                        self.panel.selected = None;
-                                    }
-                                    if i == 1 {
+                                        self.send_draft(c, peer);
+                                    } else if i == 1 {
                                         self.mode(Mode::Type);
                                     } else {
-                                        self.text.clear();
-                                        self.reply_target = None;
-                                        self.mode(Mode::History);
+                                        self.discard_draft();
                                     }
                                     break;
                                 }
@@ -278,10 +423,12 @@ impl ChatUi {
                 }
                 self.panel.just_opened = false;
                 if !self.status.is_empty() {
-                    ui.add(egui::Label::new(&self.status).truncate());
+                    ui.vertical_centered(|ui| ui.add(egui::Label::new(&self.status).truncate()));
                 }
-            });
-        if close {
+            },
+        );
+        if close || dismissed {
+            self.profile_settings = false;
             self.peer = None;
         }
     }
@@ -304,6 +451,7 @@ fn selecting_a_phrase_only_prepares_a_draft() -> anyhow::Result<()> {
     let ctx = egui::Context::default();
     let mut chat = ChatUi {
         inline: true,
+        gamepad: true,
         ..ChatUi::default()
     };
     chat.open("fixture".into(), "Example".into());
@@ -333,12 +481,97 @@ fn selecting_a_phrase_only_prepares_a_draft() -> anyhow::Result<()> {
             chat.status.clone(),
         )
     };
-    step(Key::F9);
     step(Key::ArrowDown);
+    step(Key::ArrowRight);
     assert_eq!(
         step(Key::Enter),
-        (true, phrases(false, false)[1].into(), String::new())
+        (true, "Free later?".to_string(), String::new())
     );
-    assert!(!step(Key::Escape).0);
+    step(Key::ArrowRight);
+    step(Key::ArrowRight);
+    assert_eq!(step(Key::Enter), (false, String::new(), String::new()));
+    step(Key::F9);
+    step(Key::ArrowRight);
+    assert_eq!(
+        step(Key::Enter),
+        (true, "Free later?".into(), String::new())
+    );
+    assert_eq!(step(Key::Escape), (false, String::new(), String::new()));
+    assert!(chat.panel.mode == Mode::History);
+    assert!(chat.modal());
+    Ok(())
+}
+
+#[test]
+fn context_uses_direction_age_and_the_active_game() {
+    let mut m: Message = serde_json::from_value(serde_json::json!({
+        "id":"a","peer":"fixture","created":100,"delivered":true,"direction":"Incoming",
+        "payload":{"Share":{"plugin_id":"test","format":"replay","title":"Run","stats":[],
+        "recording_ref":"a","size_bytes":1,"blake3":"0"}}
+    }))
+    .unwrap();
+    let replies = |m: &Message, age: u64| suggestions(Some(m), "Ravenswatch", 100 + age, false);
+    assert_eq!(replies(&m, 2)[0], "Good game!");
+    assert_eq!(replies(&m, 1800)[0], "Nice run!");
+    assert_eq!(replies(&m, 21600)[0], "Go Ravenswatch?");
+    assert_eq!(suggestions(Some(&m), "", 99999, true)[0], "Nice run!");
+    m.direction = Direction::Outgoing;
+    assert_eq!(replies(&m, 1)[0], "Thoughts?");
+    if let Payload::Share(card) = &mut m.payload {
+        card.format = "buddybuild-v1".into();
+    }
+    assert_eq!(replies(&m, 1)[0], "Try this!");
+    m.direction = Direction::Incoming;
+    assert_eq!(replies(&m, 1)[0], "Looks fun!");
+    m.payload = Payload::Text("One more?".into());
+    assert_eq!(replies(&m, 1)[0], "I'm in!");
+    assert_eq!(suggestions(None, "Hades II", 0, false)[0], "Go Hades II?");
+}
+
+#[test]
+fn switching_input_preserves_drafts_and_keyboard_submit_checks_the_recipient() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let c = Controller::start(buddy_net::social::Store::at(tmp.path().join("social")))?;
+    let ctx = egui::Context::default();
+    let mut chat = ChatUi {
+        inline: true,
+        ..ChatUi::default()
+    };
+    chat.open("fixture".into(), "Example".into());
+    let step = |chat: &mut ChatUi, events| {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 800.),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            chat.conversation(ctx, &c, "fixture", "Example", &Theme::default(), &[])
+        });
+    };
+    step(&mut chat, vec![]);
+    step(&mut chat, vec![egui::Event::Text("Hello".into())]);
+    assert_eq!(chat.text, "Hello");
+    chat.gamepad = true;
+    step(&mut chat, vec![]);
+    assert_eq!(chat.text, "Hello");
+    chat.gamepad = false;
+    step(&mut chat, vec![egui::Event::Text("!".into())]);
+    assert_eq!(chat.text, "Hello!");
+    step(
+        &mut chat,
+        vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    assert_eq!(chat.status, "Not a confirmed friend");
+    assert_eq!(chat.text, "Hello!");
     Ok(())
 }
