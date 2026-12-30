@@ -4,6 +4,8 @@
 
 ### Added
 
+- Plugins can sync run favorites across paired devices. Optional retention waits for every paired device and removes matching cached copies only after cleanup on the recording device.
+
 - Switch between Social and Plugins with the bumpers. Triggers switch tabs and the D-pad stays in the list. Open Social settings with the west button and view contextual help with R3 or F1.
 - Device status dots appear to the left of the hardware icons. Keyboard and mouse drawers use a single border.
 
