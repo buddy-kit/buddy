@@ -30,6 +30,7 @@ pub(super) fn save_draft(path: &Path, id: &str) -> String {
 pub(super) struct Details {
     pub groups: Vec<(String, Vec<ShareCell>)>,
     pub summary: String,
+    pub art_dir: PathBuf,
 }
 fn words(id: &str) -> String {
     let mut label = String::new();
@@ -53,7 +54,10 @@ impl Details {
             .and_then(|_| std::fs::read(path).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let mut out = Self::default();
+        let mut out = Self {
+            art_dir: root.join("build-art").join(&plan.plugin),
+            ..Default::default()
+        };
         let mut stats = vec![];
         if let Some(aspect) = plan.build["aspect"].as_str() {
             let name = card
@@ -113,9 +117,13 @@ impl Details {
                         .or_else(|| value["id"].as_str())
                         .map(str::to_string)
                         .unwrap_or_else(|| value.to_string());
+                    use sha2::{Digest, Sha256};
                     let lookup = local
-                        .get(&format!("{hero}/{raw}"))
-                        .or_else(|| local.get(&raw));
+                        .get_key_value(&format!("{hero}/{raw}"))
+                        .or_else(|| local.get_key_value(&raw));
+                    let icon_key =
+                        lookup.map(|(key, _)| format!("{:x}", Sha256::digest(key.as_bytes())));
+                    let lookup = lookup.map(|(_, entry)| entry);
                     let name = lookup.map(|x| x.0.clone()).unwrap_or_else(|| words(&raw));
                     let thumb = card
                         .cells
@@ -129,7 +137,7 @@ impl Details {
                         label: title.clone(),
                         value: display,
                         tooltip: None,
-                        icon_key: None,
+                        icon_key,
                         icon_png_hex: lookup
                             .filter(|x| !x.1.is_empty())
                             .map(|x| x.1.clone())
@@ -269,7 +277,14 @@ impl Preview {
                                                 egui::Vec2::splat(36.),
                                                 egui::Sense::hover(),
                                             );
-                                            cards::tile(ui, r, cell, cache, accent);
+                                            cards::tile(
+                                                ui,
+                                                r,
+                                                cell,
+                                                cache,
+                                                accent,
+                                                Some(&self.details.art_dir),
+                                            );
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(

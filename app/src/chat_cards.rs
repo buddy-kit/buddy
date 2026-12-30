@@ -1072,12 +1072,60 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
     }
 }
 
+// Only resolved local plans supply the directory and hashed catalog key.
+fn local_icon(dir: &std::path::Path, key: &str) -> Option<egui::ColorImage> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let path = dir.join(format!("{key}.png"));
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    super::decode_png(&std::fs::read(path).ok()?, 96)
+}
+
+fn local_texture(
+    ui: &egui::Ui,
+    cache: &mut BTreeMap<String, TextureHandle>,
+    dir: &std::path::Path,
+    key: &str,
+) -> Option<egui::TextureId> {
+    let id = format!("{}:{key}", dir.display());
+    if let Some(texture) = cache.get(&id) {
+        return Some(texture.id());
+    }
+    let img = local_icon(dir, key)?;
+    let texture = ui
+        .ctx()
+        .load_texture(&id, img, egui::TextureOptions::LINEAR);
+    let tex = texture.id();
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(id, texture);
+    Some(tex)
+}
+
+#[test]
+fn local_build_art_has_separate_limits_from_chat_thumbnails() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "a".repeat(64);
+    let path = dir.path().join(format!("{key}.png"));
+    image::RgbaImage::new(96, 96).save(&path).unwrap();
+    assert_eq!(local_icon(dir.path(), &key).unwrap().size, [96, 96]);
+    assert!(super::decode_png(&std::fs::read(&path).unwrap(), 32).is_none());
+    image::RgbaImage::new(97, 97).save(&path).unwrap();
+    assert!(local_icon(dir.path(), &key).is_none());
+}
+
 pub(super) fn tile(
     ui: &egui::Ui,
     r: Rect,
     cell: &ShareCell,
     cache: &mut BTreeMap<String, TextureHandle>,
     accent: Color32,
+    art_dir: Option<&std::path::Path>,
 ) {
     let p = ui.painter();
     let (label, stack) = cell
@@ -1087,7 +1135,10 @@ pub(super) fn tile(
             (s, n.parse::<u64>().ok())
         });
     p.rect_filled(r, 6., Color32::from_rgb(24, 22, 32));
-    if let Some(id) = slot_texture(ui, cache, cell) {
+    let texture = art_dir
+        .and_then(|dir| local_texture(ui, cache, dir, cell.icon_key.as_deref()?))
+        .or_else(|| slot_texture(ui, cache, cell));
+    if let Some(id) = texture {
         egui::Image::from_texture((id, r.size()))
             .corner_radius(6)
             .paint_at(ui, r);
@@ -1281,7 +1332,7 @@ pub(super) fn build_card(
         let offset = i as f32 * (side + TILE_GAP);
         let r = Rect::from_min_size(pos + egui::vec2(offset, 82.), Vec2::splat(side));
         if let Some(cell) = cells.get(i) {
-            tile(ui, r, cell, cache, a);
+            tile(ui, r, cell, cache, a, details.map(|d| d.art_dir.as_path()));
             if ui.rect_contains_pointer(r) {
                 hint = cell.value.clone();
             }

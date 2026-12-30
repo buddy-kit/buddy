@@ -1001,11 +1001,15 @@ fn decode_icon(hex: &str) -> Option<egui::ColorImage> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
         .collect::<Option<Vec<_>>>()?;
+    decode_png(&bytes, 32)
+}
+
+fn decode_png(bytes: &[u8], side: u32) -> Option<egui::ColorImage> {
     let mut reader =
         image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(32);
-    limits.max_image_height = Some(32);
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
     limits.max_alloc = Some(64 * 1024);
     reader.limits(limits);
     let img = reader.decode().ok()?.into_rgba8();
