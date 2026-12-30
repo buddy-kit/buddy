@@ -1214,7 +1214,11 @@ impl eframe::App for App {
                 matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
             })
         };
-        let menu = input.focused && (self.pad.social || pressed(egui::Key::F7));
+        // A focused plugin editor (including shortcut recording) owns its
+        // physical keystrokes; the host must not turn F7 into a social menu.
+        let plugin_keyboard = !self.manager && !footer && !popup
+            && self.preview.as_ref().is_some_and(embedded::Preview::wants_keyboard);
+        let menu = input.focused && (self.pad.social || (!plugin_keyboard && pressed(egui::Key::F7)));
         let help = input.focused && (self.pad.help || pressed(egui::Key::F1));
         if self.host_help || (help && (footer || self.manager) && !popup) {
             let click = input

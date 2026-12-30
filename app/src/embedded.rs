@@ -126,6 +126,10 @@ impl Drop for Preview {
     }
 }
 impl Preview {
+    pub fn wants_keyboard(&self) -> bool {
+        self.frame.as_ref().is_some_and(|frame| frame.wants_keyboard)
+    }
+
     /// Explicit tray exit lets the subprocess persist and release its bridge.
     pub fn shutdown(self) -> bool {
         let _ = self.tx.send(Request::Exit);
