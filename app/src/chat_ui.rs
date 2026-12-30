@@ -69,6 +69,8 @@ struct OfferFile {
     #[serde(flatten)]
     draft: Draft,
     source_blake3: Option<String>,
+    #[serde(default)]
+    inventory: Option<chat::InventoryTimeline>,
 }
 
 fn linked_replay<'a>(messages: &'a [Message], card: &ShareCard) -> Option<&'a ShareCard> {
@@ -98,6 +100,7 @@ fn source_id<'a>(messages: &'a [Message], plugin: &str, digest: &str) -> Option<
 
 struct Offer {
     source_blake3: Option<String>,
+    inventory: Option<chat::InventoryTimeline>,
     plugin: String,
     draft: Draft,
     dir: PathBuf,
@@ -344,6 +347,7 @@ impl ChatUi {
                 let Some(OfferFile {
                     draft,
                     source_blake3,
+                    inventory,
                 }) = std::fs::read(&path)
                     .ok()
                     .and_then(|v| serde_json::from_slice::<OfferFile>(&v).ok())
@@ -369,6 +373,7 @@ impl ChatUi {
                 self.offers_seen.insert(path.clone());
                 self.offer = Some(Offer {
                     source_blake3,
+                    inventory,
                     plugin: plugin.manifest.id.clone(),
                     draft,
                     dir: dir.clone(),
@@ -616,7 +621,7 @@ impl ChatUi {
                         {
                             stats.push(("@source".into(), id.to_owned()));
                         }
-                        let result = store.stage_share(
+                        let result = store.stage_share_with_inventory(
                             &o.dir,
                             &o.draft.path,
                             o.plugin,
@@ -634,6 +639,7 @@ impl ChatUi {
                                     points: s.points,
                                 })
                                 .collect(),
+                            o.inventory,
                         );
                         let _ = tx.send((peer, o.marker, result));
                     });
@@ -677,6 +683,12 @@ impl ChatUi {
                     .series
                     .iter()
                     .filter_map(|s| s.points.last().map(|p| p.0))
+                    .chain(
+                        card.inventory
+                            .as_ref()
+                            .and_then(|i| i.changes.last())
+                            .map(|e| e.0),
+                    )
                     .max()
                     .unwrap_or_default();
                 let selected = self.at.entry(m.id.clone()).or_insert(end);
@@ -1216,6 +1228,7 @@ fn one_friend_history_renders_across_games_without_any_plugins() -> anyhow::Resu
     let store = chat::Store::at(dir.path().join("chat"));
     let share = |plugin: &str, format: &str, title: &str| {
         Payload::Share(ShareCard {
+            inventory: None,
             plugin_id: plugin.into(),
             format: format.into(),
             title: title.into(),

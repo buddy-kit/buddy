@@ -801,6 +801,7 @@ fn replay_build_cancel_and_import() -> anyhow::Result<()> {
     let ctx = egui::Context::default();
     let mut replay = ChatReplay::open(&plugin, &ctx, root.path(), &path, None)?.with_card(
         buddy_net::chat::ShareCard {
+            inventory: None,
             plugin_id: plugin.manifest.id.clone(),
             format: crate::chat_ui::capability(&plugin).unwrap().format,
             title: "Sample".into(),

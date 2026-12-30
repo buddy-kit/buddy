@@ -79,9 +79,22 @@ pub fn new_export(ext: &str) -> io::Result<PathBuf> {
     Ok(root()?.join(format!("recording-{}.{}", nonce(), ext)))
 }
 pub fn offer(draft: Draft) -> io::Result<()> {
-    publish(draft, None)
+    publish(draft, None, None)
 }
-fn publish(mut draft: Draft, source_blake3: Option<String>) -> io::Result<()> {
+/// Bounded, dictionary-indexed changes in a six-slot inventory. Times are ms.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryTimeline {
+    pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub icons: std::collections::BTreeMap<u8, String>,
+    pub changes: Vec<(u32, u8, Option<u8>)>,
+}
+fn publish(
+    mut draft: Draft,
+    source_blake3: Option<String>,
+    inventory: Option<InventoryTimeline>,
+) -> io::Result<()> {
     let root = root()?;
     if !slug(&draft.format)
         || draft.title.trim().is_empty()
@@ -108,6 +121,16 @@ fn publish(mut draft: Draft, source_blake3: Option<String>) -> io::Result<()> {
             return Err(invalid("Invalid source digest or no space for reference"));
         }
         offer["source_blake3"] = digest.into();
+    }
+    if let Some(inventory) = inventory {
+        if serde_json::to_vec(&inventory)
+            .map_err(io::Error::other)?
+            .len()
+            > 8192
+        {
+            return Err(invalid("Inventory timeline too large"));
+        }
+        offer["inventory"] = serde_json::to_value(inventory).map_err(io::Error::other)?;
     }
     let bytes = serde_json::to_vec(&offer).map_err(io::Error::other)?;
     if bytes.len() > 64 * 1024 {
@@ -149,7 +172,14 @@ pub struct CardView<'a> {
 }
 
 impl CardView<'_> {
-    pub fn offer(self, mut draft: Draft) -> io::Result<()> {
+    pub fn offer(self, draft: Draft) -> io::Result<()> {
+        self.offer_with_inventory(draft, None)
+    }
+    pub fn offer_with_inventory(
+        self,
+        mut draft: Draft,
+        inventory: Option<InventoryTimeline>,
+    ) -> io::Result<()> {
         for &(key, title) in self.groups {
             if !slug(key)
                 || key.len() > 17
@@ -179,7 +209,7 @@ impl CardView<'_> {
             }
             draft.stats.push(("@slots".into(), n.to_string()));
         }
-        publish(draft, self.source_blake3)
+        publish(draft, self.source_blake3, inventory)
     }
 }
 

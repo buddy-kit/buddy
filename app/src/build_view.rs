@@ -419,6 +419,7 @@ fn build_preview_does_not_import_on_open_or_cancel() -> anyhow::Result<()> {
         r#"{"format":"buddy.build","version":1,"plugin":"example","build_version":1,"name":"Guard","build":{"talents":["Shield"],"items":[{"id":"Potion","count":3}]}}"#,
     )?;
     let mut card = ShareCard {
+        inventory: None,
         plugin_id: "example".into(),
         format: buddy_plugin_api::build::FORMAT.into(),
         title: "Guard".into(),

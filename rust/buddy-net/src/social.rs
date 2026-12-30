@@ -734,6 +734,12 @@ enum Call {
     Profile(Friend, profile::Proof),
     Remove(profile::Proof),
     Chat(chat::WireMessage, profile::Proof),
+    ShareInventory {
+        id: String,
+        recording_ref: String,
+        inventory: chat::InventoryTimeline,
+        proof: profile::Proof,
+    },
     ShareChunk {
         recording_ref: String,
         offset: u64,
@@ -751,6 +757,7 @@ enum Reply {
     Profile(Friend, profile::Proof),
     Removed,
     ChatAck(String, profile::Proof),
+    ShareInventoryAck(String, profile::Proof),
     ShareChunk(chat::ShareChunk, profile::Proof),
 }
 struct Inbox {
@@ -815,6 +822,7 @@ impl Inbox {
             | Call::Profile(_, proof)
             | Call::Remove(proof)
             | Call::Chat(_, proof)
+            | Call::ShareInventory { proof, .. }
             | Call::ShareChunk { proof, .. } => proof,
         };
         proof.verify(peer)?;
@@ -893,10 +901,29 @@ impl Inbox {
                     return Ok(Reply::Denied);
                 }
                 store.accept_route(&id, proof)?;
+                ensure!(
+                    message == message.legacy(),
+                    "Inventory must be sent separately"
+                );
                 let ack = message.id.clone();
                 store.chat().receive(&id, message, true)?;
                 let _ = store.mark_online(&id, true);
                 Ok(Reply::ChatAck(ack, store.proof()?))
+            }
+            Call::ShareInventory {
+                id: message_id,
+                recording_ref,
+                inventory,
+                proof,
+            } => {
+                if !store.friends()?.contains_key(&id) {
+                    return Ok(Reply::Denied);
+                }
+                store.accept_route(&id, proof)?;
+                store
+                    .chat()
+                    .attach_inventory(&id, &message_id, &recording_ref, inventory, true)?;
+                Ok(Reply::ShareInventoryAck(message_id, store.proof()?))
             }
             Call::ShareChunk {
                 recording_ref,
@@ -1049,7 +1076,7 @@ async fn send_message(
     let message_id = message.id.clone();
     let reply = timeout(
         Duration::from_secs(12),
-        ask(&net, &route, &Call::Chat(message, proof)),
+        ask(&net, &route, &Call::Chat(message.legacy(), proof)),
     )
     .await??;
     let Reply::ChatAck(ack, proof) = reply else {
@@ -1063,7 +1090,40 @@ async fn send_message(
     store.accept_route(id, proof)?;
     store
         .chat()
-        .ack(id, &ack, store.friends()?.contains_key(id))
+        .ack(id, &ack, store.friends()?.contains_key(id))?;
+    // The primary message has been delivered. Older peers deny unknown calls;
+    // extensions are best-effort and must never mark a successful send failed.
+    if let chat::Payload::Share(card) = message.payload
+        && let Some(inventory) = card.inventory
+    {
+        for _ in 0..2 {
+            if !store.friends()?.contains_key(id) {
+                break;
+            }
+            let Ok(proof) = store.proof() else {
+                break;
+            };
+            let call = Call::ShareInventory {
+                id: message_id.clone(),
+                recording_ref: card.recording_ref.clone(),
+                inventory: inventory.clone(),
+                proof,
+            };
+            match timeout(Duration::from_secs(8), ask(&net, &route, &call)).await {
+                Ok(Ok(Reply::Denied)) => break,
+                Ok(Ok(Reply::ShareInventoryAck(ack, proof)))
+                    if ack == message_id
+                        && proof.verify(&route).is_ok()
+                        && store.roster()?.owner(&proof).is_ok_and(|owner| owner == id) =>
+                {
+                    let _ = store.accept_route(id, proof);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+    }
+    Ok(())
 }
 async fn download_recording(
     store: Store,
@@ -1587,6 +1647,43 @@ mod tests {
         bj.await??;
         Ok(())
     }
+    #[test]
+    fn legacy_peer_can_parse_primary_chat_but_denies_inventory_call() -> Result<()> {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum LegacyCall {
+            Chat(serde_json::Value, profile::Proof),
+        }
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().join("social"));
+        let _ = store.id()?;
+        let proof = store.proof()?;
+        let message = chat::WireMessage {
+            id: chat::new_message_id()?,
+            created: invites::now(),
+            payload: chat::Payload::Text("hello".into()),
+        };
+        let encoded = serde_json::to_vec(&Call::Chat(message, proof.clone()))?;
+        assert!(serde_json::from_slice::<LegacyCall>(&encoded).is_ok());
+        let extension = Call::ShareInventory {
+            id: chat::new_message_id()?,
+            recording_ref: "sample".into(),
+            inventory: chat::InventoryTimeline {
+                items: vec!["Boots".into()],
+                icons: BTreeMap::new(),
+                changes: vec![(0, 0, Some(0))],
+            },
+            proof,
+        };
+        assert!(serde_json::from_slice::<LegacyCall>(&serde_json::to_vec(&extension)?).is_err());
+        // Existing handler maps unknown calls to the existing Denied reply.
+        assert!(matches!(
+            serde_json::from_slice::<Reply>(&serde_json::to_vec(&Reply::Denied)?)?,
+            Reply::Denied
+        ));
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn friend_profile_survives_private_handoff_and_chat() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1678,7 +1775,7 @@ mod tests {
         let source = export.join("recording.bin");
         let bytes = vec![17u8; chat::SHARE_CHUNK_BYTES * 5 + 13];
         fs::write(&source, &bytes)?;
-        let card = a2.chat().stage_share(
+        let card = a2.chat().stage_share_with_inventory(
             &export,
             &source,
             "ravenswatch".into(),
@@ -1687,7 +1784,16 @@ mod tests {
             vec![],
             vec![],
             None,
-            vec![],
+            vec![chat::ShareSeries {
+                label: "GPM".into(),
+                unit: "gold/min".into(),
+                points: vec![(0, 100), (5000, 200)],
+            }],
+            Some(chat::InventoryTimeline {
+                items: vec!["Boots".into()],
+                icons: BTreeMap::new(),
+                changes: vec![(0, 0, Some(0))],
+            }),
         )?;
         a2c.send_chat(bid.clone(), chat::Payload::Share(card.clone()))?;
         wait(|| {
