@@ -24,6 +24,35 @@ pub(super) struct Drawer {
     selected: [Option<String>; 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RosterInput {
+    Pointer,
+    Keyboard,
+    Controller,
+}
+
+impl RosterInput {
+    fn highlight(self, selected: bool, hovered: bool) -> bool {
+        if self == Self::Pointer {
+            hovered
+        } else {
+            selected
+        }
+    }
+}
+
+impl Social {
+    fn roster_input(&self) -> RosterInput {
+        if self.device.is_some() {
+            RosterInput::Controller
+        } else if self.mouse {
+            RosterInput::Pointer
+        } else {
+            RosterInput::Keyboard
+        }
+    }
+}
+
 fn compact_desktop(controller: bool) -> bool {
     !controller && !crate::gamescope()
 }
@@ -317,6 +346,7 @@ impl Social {
             "Online"
         };
         Profile {
+            pointer: self.mouse,
             desktop: compact_desktop(self.device.is_some()),
             name: label.into(),
             state,
@@ -327,6 +357,7 @@ impl Social {
         if self.chat.modal() {
             self.chat.profile = self.profile_view(mode);
             self.chat.gamepad = self.device.is_some();
+            self.chat.pointer = self.mouse;
             self.chat.device = self.device;
             self.chat.glyphs = self.glyphs;
             self.chat.active_game.clear();
@@ -453,6 +484,7 @@ impl Social {
         network
     }
     fn list(&mut self, ui: &mut Ui, theme: &Theme, mode: NetworkMode, max_h: f32) -> bool {
+        let input = self.roster_input();
         let friends = self
             .friends
             .as_ref()
@@ -495,7 +527,7 @@ impl Social {
                     )
                 });
                 let p = ui.painter().with_clip_rect(r);
-                if active || response.hovered() {
+                if active || (input == RosterInput::Pointer && response.hovered()) {
                     p.rect_filled(
                         r,
                         5.,
@@ -646,6 +678,7 @@ impl Social {
                         ui,
                         item,
                         active,
+                        input,
                         people,
                         devices.hints.get(&item.id).copied().unwrap_or_default(),
                         self.portraits.get(&item.id),
@@ -654,7 +687,11 @@ impl Social {
                         r.scroll_to_me(None);
                     }
                     if r.clicked() || (active && accept) {
-                        action = Some(item);
+                        action = Some((
+                            item,
+                            r.clicked_by(egui::PointerButton::Primary)
+                                && ui.input(|i| i.modifiers.shift),
+                        ));
                     } else if r.secondary_clicked() {
                         self.drawer.selected[idx] = Some(item.id.clone());
                         self.enter_page(Page::Contact(item.id.clone()));
@@ -675,7 +712,7 @@ impl Social {
         );
         add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         let p = ui.painter();
-        if selected == ADD || add.hovered() {
+        if input.highlight(selected == ADD, add.hovered()) {
             p.rect_filled(r, 7., ui.visuals().selection.bg_fill);
         }
         let c = r.left_center() + vec2(23., 0.);
@@ -699,7 +736,7 @@ impl Social {
             ),
             accent,
         );
-        if selected == ADD {
+        if input == RosterInput::Controller && selected == ADD {
             outline(ui, r);
         }
         if add.clicked() || (accept && selected == ADD) {
@@ -712,10 +749,10 @@ impl Social {
             }
         } else if selected == GEAR && accept {
             self.enter_page(Page::Settings);
-        } else if let Some(item) = action {
+        } else if let Some((item, pop_out)) = action {
             self.drawer.selected[idx] = Some(item.id.clone());
             if people && !item.status.ends_with("request") {
-                self.chat.inline = !ui.input(|i| i.modifiers.shift);
+                self.chat.inline = !pop_out;
                 self.chat.open(item.id.clone(), item.name.clone());
                 self.drawer.open = false;
             } else {
@@ -1015,6 +1052,7 @@ impl DeviceHint {
 }
 #[derive(Default)]
 pub(crate) struct Profile {
+    pointer: bool,
     desktop: bool,
     name: String,
     state: &'static str,
@@ -1077,7 +1115,11 @@ impl Profile {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Social settings")
         });
         let p = ui.painter();
-        let hot = selected || b.hovered() || b.has_focus();
+        let hot = if self.pointer {
+            b.hovered()
+        } else {
+            selected || b.has_focus()
+        };
         p.rect(
             settings,
             5.,
@@ -1315,6 +1357,7 @@ fn row(
     ui: &mut Ui,
     item: &Entry,
     active: bool,
+    input: RosterInput,
     people: bool,
     hint: DeviceHint,
     portrait: Option<&egui::TextureHandle>,
@@ -1344,10 +1387,11 @@ fn row(
     });
     let p = ui.painter();
     let gold = ui.visuals().hyperlink_color;
-    if active || response.hovered() {
+    let highlighted = input.highlight(active, response.hovered());
+    if highlighted {
         p.rect_filled(r, 7., ui.visuals().selection.bg_fill);
     }
-    if active {
+    if input == RosterInput::Controller && active {
         outline(ui, r);
     }
     let inset = if people { 0. } else { 20. };
@@ -1407,7 +1451,7 @@ fn row(
             },
             name.family,
         ),
-        if active {
+        if highlighted {
             gold
         } else {
             ui.visuals().text_color()
@@ -1598,7 +1642,15 @@ fn roster_geometry_switches_with_input_without_changing_the_viewport() {
                     count: 0,
                 };
                 for people in [true, false] {
-                    let r = row(ui, &entry, false, people, DeviceHint::default(), None);
+                    let r = row(
+                        ui,
+                        &entry,
+                        false,
+                        RosterInput::Keyboard,
+                        people,
+                        DeviceHint::default(),
+                        None,
+                    );
                     assert_eq!(r.rect.height(), if compact { 43. } else { 83. });
                 }
             });
@@ -1631,6 +1683,7 @@ fn desktop_profile_centers_text_on_the_gear() {
                 header(ui, &theme, false, |ui| {
                     Profile {
                         desktop: true,
+                        pointer: true,
                         name: "Player".into(),
                         state,
                         avatar: None,
@@ -1658,5 +1711,25 @@ fn desktop_profile_centers_text_on_the_gear() {
         let gap = lines[1].top() - lines[0].bottom();
         assert!((2.5..=4.5).contains(&gap));
         assert!((lines[0].union(lines[1]).center().y - center.unwrap()).abs() <= 0.5);
+    }
+}
+
+#[test]
+fn roster_only_highlights_the_active_input() {
+    let mut social = Social::default();
+    for (mouse, device, expected) in [
+        (false, Some(crate::pad::Device::Xbox), [true, false]),
+        (true, None, [false, true]),
+        (false, None, [true, false]),
+        (false, Some(crate::pad::Device::PlayStation), [true, false]),
+    ] {
+        social.mouse = mouse;
+        social.device = device;
+        let mode = social.roster_input();
+        assert_eq!(
+            [mode.highlight(true, false), mode.highlight(false, true)],
+            expected
+        );
+        assert_eq!(mode == RosterInput::Controller, device.is_some());
     }
 }

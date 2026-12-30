@@ -6,7 +6,7 @@
 
 - Choose a friend from the sharing preview with the D-pad or mouse. Confirm the named recipient to queue the attachment and open the conversation.
 - Open supported chat replays inside Buddy with a fitted view and return to the conversation with Back or Escape.
-- Open shared builds in Social from a single card with up to seven icons. Scroll the grouped plan and import a private copy without changing the active build.
+- Open shared builds from one Social card. Icons sit together in a compact row, with an ellipsis only when more goals are hidden. Scroll the grouped plan and import a private copy without changing the active build.
 - Show a local portrait for a friend when one is available.
 - Desktop themes can select compact or regular Social sizing. Mouse and keyboard navigation preserves footer height and shows the plugin version first, followed by Buddy and API versions.
 
@@ -47,6 +47,8 @@
 - Game cards have explicitly bounded rows, an in-header View game action, six inventory slots where recorded and labeled chart plots.
 
 ### Fixed
+
+- Show a single highlight in Friends and Devices. Mouse hover takes over from navigation, and the outlined selection returns with controller input.
 
 - Keep controller navigation responsive on idle Networking screens. Show the selected mode with a filled row and use an outline for focus, without a font-dependent checkmark.
 

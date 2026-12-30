@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "buddy"
-version = "0.4.0-rc15"
+version = "0.4.0-rc16"
 dependencies = [
  "ab_glyph",
  "anyhow",
