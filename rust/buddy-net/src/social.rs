@@ -25,6 +25,7 @@ mod avatar;
 pub(crate) use avatar::SharedAvatar;
 pub use avatar::{AVATAR_SIDE, Avatar, AvatarVersion};
 mod directory;
+mod host_avatar;
 pub(crate) use directory::Directory;
 const PROTOCOL: &[u8] = b"buddy/social/2";
 const MAX_GAMES: usize = 32;
@@ -692,7 +693,8 @@ impl Controller {
                         let (net, incoming) =
                             Transport::open_protocol(&worker_store.0, PROTOCOL, "buddy-social")
                                 .await?;
-                        run(
+                        let avatar_worker = tokio::spawn(host_avatar::run(worker_store.clone()));
+                        let result = run(
                             worker_store,
                             net,
                             incoming,
@@ -700,7 +702,10 @@ impl Controller {
                             output.clone(),
                             results,
                         )
-                        .await
+                        .await;
+                        avatar_worker.abort();
+                        let _ = avatar_worker.await;
+                        result
                     })
                 })();
                 if let Err(e) = result {
