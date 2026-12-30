@@ -6,6 +6,22 @@ Use the optional `buddy_widgets::shell` defaults or supply a custom layout. Keep
 
 Test switching, settings and focus at 640×480, 720×412 and 1400×950. Include a plugin without artwork or a theme. Run `cargo test --locked -p buddy --bins` from the SDK root.
 
+## Playtest checklist
+
+Run these checks in the hosted game. Use a disposable profile for pairing, import and deletion tests. Repeat the relevant checks in the standalone viewer and overlay when provided.
+
+| Check | Expected behavior |
+| --- | --- |
+| Keyboard and mouse | Click through the primary flow, then navigate it with keys. Show one active highlight. Hover clears stale controller focus. Escape returns one level. |
+| PlayStation, Xbox and Switch | Try each supported layout with the stick and D-pad. A tap advances one enabled target. Held input repeats predictably. Prompts match the action and current device. Test the [fallback prompts](#optional-social-prompts) with missing artwork. |
+| Switch input mid-task | Start a draft, switch inputs, open Social and return. Keep drafts and selection. Opening or dismissing a host panel must never trigger the game action underneath. |
+| Small screens and long lists | Test the sizes above and 1280×800 on a handheld. Try long translated labels, empty and full lists, and high display scaling. Keep the focused row visible, wrap text without clipping, and keep Back and primary actions reachable. |
+| Settings and pairing | Distinguish focus from the saved value. Show pending edits and restart requirements. Check loading, retry and cancellation without moving unrelated controls. |
+| Replays and builds | Try an older recording, missing art, another game's card and a missing viewer. Check that Back restores the conversation. Cancel leaves the active build unchanged. |
+| Offline and destructive actions | Disconnect a paired device. Distinguish last-known data from live status and pending sync. Before deletion, show which copies are affected. Verify cancellation preserves them. |
+
+Plugins can implement their own navigation inside game pages. Keep the [host shortcuts](#host-social-drawer) available while Buddy owns focus. Provide a visible alternative for actions otherwise discoverable only by hover or a shortcut.
+
 ## Match review policy (desktop and reports)
 
 Buddy and Report Server own the outer shell, game selection, common transport and storage. Each game registers its own review renderer (desktop plugin and `rust/reports-web/src/plugins.rs` viewer); the plugin owns layout, interaction, visual style, and scroll policy. Reuse shared widgets for familiar controls where useful, but a game may choose its own layout, colors, or scrolling.
@@ -138,7 +154,7 @@ either trigger to switch between the field and Copy or Retry.
 Left on an empty field also moves to that action. Down returns to the field.
 Circle, B on Xbox or Escape returns to the list without submitting the code.
 
-Both footers reserve 36 points when closed and 52 while Social is open.
+Both footers reserve 36 points when closed. Opening Social keeps 36 points with keyboard or mouse and uses 52 with a controller.
 Desktop lists use closer spacing with a keyboard or mouse. Controllers and
 Gamescope keep the larger targets. Long lists scroll within the window.
 
@@ -166,6 +182,10 @@ F8 and F9. The host checks for late arrivals and uses its built-in prompts
 if artwork is missing or malformed. Only supply artwork permitted for local use.
 
 #### Friends and theming
+
+Buddy 0.4 shares a 32×32 portrait from the controlling device’s Steam cache with confirmed friends independently of Steam name sync. A local override wins. Use a fallback when a portrait is absent. Route notifications by confirmed friend ID, never by display name or portrait.
+
+For Rust callers, `buddy_net::social::Friend` now includes `avatar_digest`. Use `..Default::default()` for unused fields in test fixtures. The native plugin API remains at 1.
 
 Friends require bilateral acceptance. A friend connection grants no private
 device access. Plugins use the SDK roster and register their own game peer
@@ -204,7 +224,7 @@ a build or read a recording to show a card. Missing viewers show **Preview only*
 Players can still inspect the preview and reply. Both controller and pointer
 require an incoming card and a compatible viewer to open a full file.
 
-### Sharing one recording through Buddy (0.4 RC1)
+### Sharing one recording through Buddy (0.4)
 
 An opted-in plugin ships a regular `buddy-share.json` containing the SDK
 `Capability { version: 1, format }`. The host provides `BUDDY_SHARE_DIR`,
@@ -225,7 +245,7 @@ and optional `--buddy-share-at MS`, with `BUDDY_SHARE_INBOX` set to the
 validated cache directory. The plugin must validate the archive and show only a
 read-only single-recording viewer, not the normal library or destructive actions.
 
-### Profile authority and presence (0.4 RC1)
+### Profile authority and presence (0.4)
 
 Friends see one signed stable profile identifier and display name, independent
 of a machine's private membership. Paired devices have distinct keys; the
@@ -275,7 +295,7 @@ The card body uses bounded typed metadata and a fixed-height host layout, not ex
 One Hero cell and up to six inventory/talent cells are supported (per-icon and total PNG limits apply).
 Charts carry recorded values only; names and values are painted inside distinct bounded plots.
 A reply carries only the target chat message ID and new message text. The receiver resolves the excerpt from the same authorized conversation; it never receives quoted private text or a new file grant.
-The review branches use the minor-version RC convention for new capabilities. Native API 1 remains negotiated with older packages; full social-profile/chat support requires updated Buddy peers.
+Native API 1 remains negotiated with older packages; full social-profile/chat support requires updated Buddy peers.
 
 ### Hosted macOS controller input
 

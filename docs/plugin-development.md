@@ -10,6 +10,17 @@ Bring a permitted data source (for example a public game-state feed, replay pars
 4. Provide `scripts/build-plugin.py --target <rust-target> --stage <directory>`. It must compile against the pinned SDK and stage executable, native resources and required notices; it may do additional checks and packaging. Copy the thin caller from `mod-dota` or `mod-ravenswatch`. Other jobs are free to run before or after it.
 5. Run native CI, verify the plugin report/UI and actual supported overlay backend, then publish an immutable matching `v<VERSION>` tag. The common workflow builds and validates artifacts; once approved, add the repository/id to Buddy's `catalog-plugins.json` to make the package visible. The client only attempts compatible packages.
 
+## Design the player experience
+
+Start with the [desktop UI contract](plugin-ui.md) and its [playtest checklist](plugin-ui.md#playtest-checklist). Use the same game vocabulary in the desktop viewer, overlay and shared cards. A player should be able to open a run, inspect an event, share it and return to the same selection with either a controller or a mouse.
+
+- Give the game its own palette, type and licensed artwork. Ship a clean `buddy-icon.png`. Buddy adds the Grimoire badge to the active window. Leave room for the host footer and use the [theme settings](plugin-ui.md#optional-game-picker-theme) instead of changing window scale.
+- Handle only input owned by the focused game view. When Social or the manager opens, pause game navigation. Restore focus, scroll position and unsent edits when control returns.
+- Keep a working path through empty history, offline play and missing artwork. Explain what data is unavailable and how to continue. Confirm destructive actions and name the affected device or library.
+- For sharing, provide a self-contained preview with meaningful labels. The recipient may have no viewer installed. Show the difference between sending a recording and sending a plan, and let Buddy handle recipient confirmation.
+
+Include tested platforms, input families, smallest viewport and any untested paths in the plugin PR. Capture the normal and compact layouts using synthetic data.
+
 ## API scope
 
 The package discovery and install contract (API 1) and experimental local paint protocol are already executable. A Rust native trait object is not a plugin ABI. Process isolation allows independently compiled game UI and analytics to evolve safely. Native window lifecycle, overlay routing, host-owned connection and AI RPC, and independent report viewer adapters will be formalized before the new hosted client is treated as production-ready. Plugin authors should avoid assuming those methods are remotely available until specified. Existing linked reference implementations remain in the compatibility build.
