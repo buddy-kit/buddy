@@ -35,6 +35,12 @@ objc2 = "0.5.2"
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSBitmapImageRep", "NSResponder", "NSGraphics"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSGeometry"] }
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.21", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Registry"] }
 raw-window-handle = "0.6"

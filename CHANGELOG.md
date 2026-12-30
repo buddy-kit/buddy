@@ -4,6 +4,8 @@
 
 ### Added
 
+- Windows and Linux can keep Buddy in the tray. Linux falls back to minimizing if the tray is unavailable. Opted-in embedded games can keep their HUD running when hidden. Windows installers and window icons now use the Buddy artwork.
+
 - Plugins can sync run favorites across paired devices. Optional retention waits for every paired device and removes matching cached copies only after cleanup on the recording device.
 
 - Switch between Social and Plugins with the bumpers. Triggers switch tabs and the D-pad stays in the list. Open Social settings with the west button and view contextual help with R3 or F1.
