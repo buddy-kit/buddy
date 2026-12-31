@@ -352,6 +352,122 @@ fn draw_bubble_text(
     }
     p.galley(pos, galley, c);
 }
+// Chat text occupies at most 82% of the lane, even on the compact HUD.
+// Keep a visible opposite-side gutter and never exceed the available width.
+#[derive(Clone, Copy)]
+struct TextBubbleLayout {
+    maximum: f32,
+    pad: f32,
+    delivery_width: f32,
+    delivery_footer: f32,
+}
+
+impl TextBubbleLayout {
+    fn new(available: f32, outgoing: bool) -> Self {
+        let available = available.max(1.);
+        let maximum = (available * 0.82).min(CARD_MAX).max(available.min(45.));
+        let pad = 10_f32.min(maximum / 5.);
+        let delivery_width = if outgoing && maximum >= 60. { 15. } else { 0. };
+        let delivery_footer = if outgoing && delivery_width == 0. {
+            15.
+        } else {
+            0.
+        };
+        Self {
+            maximum,
+            pad,
+            delivery_width,
+            delivery_footer,
+        }
+    }
+
+    fn text_width(self) -> f32 {
+        (self.maximum - 2. * self.pad - self.delivery_width).max(1.)
+    }
+
+    fn width(self, text_width: f32, quote_width: f32) -> f32 {
+        ((text_width + self.delivery_width).max(quote_width) + 2. * self.pad)
+            .max(34_f32.min(self.maximum))
+            .min(self.maximum)
+    }
+}
+
+fn blend(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let channel = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
+    Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+fn luminance(c: Color32) -> f32 {
+    let linear = |channel: u8| {
+        let s = channel as f32 / 255.;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn readable_fill(fill: Color32, text: Color32) -> Color32 {
+    if contrast(fill, text) >= 4.5 {
+        return fill;
+    }
+    let opposite = if contrast(Color32::BLACK, text) >= contrast(Color32::WHITE, text) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    // A themed accent may be too close to its text color. Choose the smallest
+    // opaque shade adjustment that keeps normal message text readable.
+    for step in 1..=10 {
+        let candidate = blend(fill, opposite, step as f32 / 10.);
+        if contrast(candidate, text) >= 4.5 {
+            return candidate;
+        }
+    }
+    opposite
+}
+
+fn bubble_paint(
+    visuals: &egui::Visuals,
+    outgoing: bool,
+    highlight: bool,
+) -> (Color32, Stroke, CornerRadius) {
+    let base = visuals.window_fill;
+    let ink = visuals.text_color();
+    let accent = visuals.selection.stroke.color;
+    let candidate = if outgoing {
+        blend(blend(base, visuals.selection.bg_fill, 0.75), accent, 0.18)
+    } else {
+        blend(base, ink, 0.12)
+    };
+    let fill = readable_fill(candidate, ink);
+    let edge = if highlight {
+        Stroke::new(1.7_f32, accent)
+    } else if outgoing {
+        Stroke::new(1_f32, blend(fill, accent, 0.40))
+    } else {
+        Stroke::new(1_f32, blend(fill, ink, 0.20))
+    };
+    let radius = CornerRadius {
+        nw: 12,
+        ne: 12,
+        sw: if outgoing { 12 } else { 4 },
+        se: if outgoing { 4 } else { 12 },
+    };
+    (fill, edge, radius)
+}
+
 pub(super) fn draw_text(
     ui: &mut egui::Ui,
     m: &Message,
@@ -361,32 +477,19 @@ pub(super) fn draw_text(
     highlight: bool,
 ) -> MessageAction {
     let outgoing = m.direction == Direction::Outgoing;
-    const PAD: f32 = 10.;
-    let maximum = ui.available_width().clamp(45., 355.);
-    let (galley, icons) = bubble_text(
-        ui,
-        t,
-        (maximum - 2. * PAD - if outgoing { 15. } else { 0. }).max(20.),
-    );
-    let quote_height = if to.is_some() { 20. } else { 0. };
-    let quote_width = if let Some(id) = to {
+    let layout = TextBubbleLayout::new(ui.available_width(), outgoing);
+    let (galley, icons) = bubble_text(ui, t, layout.text_width());
+    let quoted = to.map(|id| format!("Reply · {}", quote(history, id)));
+    let quote_height = if quoted.is_some() { 20. } else { 0. };
+    let quote_width = quoted.as_ref().map_or(0., |label| {
         ui.painter()
-            .layout_no_wrap(
-                format!("Reply · {}", quote(history, id)),
-                FontId::proportional(10.),
-                weak(ui),
-            )
+            .layout_no_wrap(label.clone(), FontId::proportional(10.), weak(ui))
             .size()
             .x
             + 13.
-    } else {
-        0.
-    };
-    let width = (galley.size().x + PAD * 2. + if outgoing { 15. } else { 0. })
-        .max(quote_width + PAD * 2.)
-        .min(maximum)
-        .max(34.);
-    let height = galley.size().y + PAD * 2. + quote_height;
+    });
+    let width = layout.width(galley.size().x, quote_width);
+    let height = galley.size().y + 2. * layout.pad + quote_height + layout.delivery_footer;
     let (r, b) = row(ui, width, height, outgoing);
     let mut action = MessageAction {
         rect: Some(r),
@@ -397,20 +500,11 @@ pub(super) fn draw_text(
     }
     action.reply = reply_menu(ui, b, &m.id);
     let p = ui.painter().with_clip_rect(r);
-    let fill = if outgoing {
-        ui.visuals().selection.bg_fill.gamma_multiply(0.65)
-    } else {
-        ui.visuals().widgets.noninteractive.bg_fill
-    };
-    let edge = if highlight {
-        Stroke::new(1.7_f32, ui.visuals().selection.stroke.color)
-    } else {
-        stroke(ui)
-    };
-    p.rect(b, CornerRadius::same(6), fill, edge, StrokeKind::Inside);
-    let mut pos = b.min + Vec2::splat(PAD);
+    let (fill, edge, radius) = bubble_paint(ui.visuals(), outgoing, highlight);
+    p.rect(b, radius, fill, edge, StrokeKind::Inside);
+    let mut pos = b.min + Vec2::splat(layout.pad);
     if let Some(id) = to {
-        let q = Rect::from_min_size(pos, Vec2::new(b.width() - 2. * PAD, 17.));
+        let q = Rect::from_min_size(pos, Vec2::new((b.width() - 2. * layout.pad).max(1.), 17.));
         p.rect_filled(q, 3., ui.visuals().extreme_bg_color.gamma_multiply(0.6));
         p.rect_filled(
             Rect::from_min_size(q.min, Vec2::new(2., q.height())),
@@ -421,7 +515,7 @@ pub(super) fn draw_text(
             &p,
             q.shrink2(Vec2::new(5., 0.)),
             Align2::LEFT_CENTER,
-            &format!("Reply · {}", quote(history, id)),
+            quoted.as_deref().unwrap_or(""),
             10.,
             weak(ui),
         );
@@ -446,8 +540,15 @@ pub(super) fn draw_text(
         }
         pos.y += quote_height;
     }
-    draw_bubble_text(&p, pos, galley, &icons, color(ui));
-    if outgoing {
+    let content = Rect::from_min_size(
+        pos,
+        Vec2::new(
+            (b.width() - 2. * layout.pad - layout.delivery_width).max(1.),
+            galley.size().y,
+        ),
+    );
+    draw_bubble_text(&p.with_clip_rect(content), pos, galley, &icons, color(ui));
+    if outgoing && b.width() >= 20. {
         delivery(
             ui,
             Rect::from_min_size(b.right_bottom() - Vec2::new(17., 17.), Vec2::splat(13.)),
@@ -1062,6 +1163,111 @@ mod tests {
         assert!(card_height(true, true) <= 142.);
         assert!(card_height(false, false) < 80.);
     }
+    #[test]
+    fn text_bubble_metrics_keep_a_gutter_and_never_overflow() {
+        for available in [12., 40., 80., 160., 280., 440., 1200.] {
+            for outgoing in [false, true] {
+                let layout = TextBubbleLayout::new(available, outgoing);
+                assert!(layout.maximum <= available);
+                assert!(layout.text_width() > 0.);
+                let short = layout.width(15., 0.);
+                let long = layout.width(2000., 2000.);
+                assert!(short <= long && long <= available);
+                if available >= 80. {
+                    assert!(long <= available * 0.82 + 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_paint_is_directional_and_readable_in_light_dark_and_custom_themes() {
+        let mut custom = egui::Visuals::dark();
+        custom.selection.bg_fill = Color32::WHITE;
+        custom.selection.stroke.color = Color32::GOLD;
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light(), custom] {
+            let (incoming, _, left) = bubble_paint(&visuals, false, false);
+            let (outgoing, _, right) = bubble_paint(&visuals, true, false);
+            assert_ne!(incoming, outgoing);
+            assert_eq!((left.sw, left.se), (4, 12));
+            assert_eq!((right.sw, right.se), (12, 4));
+            assert_eq!(incoming.a(), 255);
+            assert_eq!(outgoing.a(), 255);
+            assert!(contrast(incoming, visuals.text_color()) >= 4.5);
+            assert!(contrast(outgoing, visuals.text_color()) >= 4.5);
+            let (_, selected, _) = bubble_paint(&visuals, true, true);
+            assert_eq!(selected.color, visuals.selection.stroke.color);
+            assert!(selected.width > 1.);
+        }
+    }
+
+    #[test]
+    fn rendered_text_and_reply_are_distinct_left_right_bubbles() {
+        let incoming: Message = serde_json::from_value(serde_json::json!({
+            "id":"a".repeat(32), "peer":"b", "direction":"Incoming", "created":1,
+            "payload":{"Text":"A longer received message with emoji 👍 that wraps at a compact width."},
+            "delivered":true
+        })).unwrap();
+        let outgoing: Message = serde_json::from_value(serde_json::json!({
+            "id":"c".repeat(32), "peer":"b", "direction":"Outgoing", "created":2,
+            "payload":{"Reply":{"to":incoming.id, "text":"Thanks for the reply 👍"}},
+            "delivered":false
+        }))
+        .unwrap();
+        for width in [160., 280., 640.] {
+            let ctx = egui::Context::default();
+            let mut rows = Vec::new();
+            let mut fills = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 500.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let history = [incoming.clone(), outgoing.clone()];
+                        for message in &history {
+                            let out = message.direction == Direction::Outgoing;
+                            fills.push(bubble_paint(ui.visuals(), out, false).0);
+                            let (content, to) = match &message.payload {
+                                Payload::Text(t) => (t.as_str(), None),
+                                Payload::Reply { to, text } => (text.as_str(), Some(to.as_str())),
+                                _ => unreachable!(),
+                            };
+                            let action = ui
+                                .push_id(&message.id, |ui| {
+                                    draw_text(ui, message, content, to, &history, false)
+                                })
+                                .inner;
+                            assert!(!action.view && !action.reply && action.jump.is_none());
+                            rows.push(action.rect.unwrap());
+                        }
+                    });
+                },
+            );
+            for (i, fill) in fills.iter().enumerate() {
+                let rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == *fill => Some(r.rect),
+                        _ => None,
+                    })
+                    .expect("visible opaque directional bubble");
+                assert!(rows[i].contains_rect(rect));
+                assert!(rect.width() <= rows[i].width() * 0.82 + 0.1);
+                if i == 0 {
+                    assert!((rect.left() - rows[i].left()).abs() < 0.1);
+                } else {
+                    assert!((rect.right() - rows[i].right()).abs() < 0.1);
+                }
+            }
+            assert!(output.shapes.iter().any(
+                |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().starts_with("Reply"))
+            ));
+        }
+    }
+
     #[test]
     fn quote_shortens_and_emojis_are_fixed() {
         assert_eq!(compact("a".repeat(34).as_str(), 30).chars().count(), 31);

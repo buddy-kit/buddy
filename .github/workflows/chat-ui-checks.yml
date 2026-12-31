@@ -1,0 +1,32 @@
+name: Chat UI checks
+on:
+  pull_request:
+    paths:
+      - 'app/src/chat_cards.rs'
+      - 'app/src/chat_ui.rs'
+      - 'app/src/couch.rs'
+      - 'app/src/theme.rs'
+      - 'app/Cargo.toml'
+      - 'rust/buddy-net/src/chat.rs'
+      - 'Cargo.lock'
+      - '.github/workflows/chat-ui-checks.yml'
+permissions:
+  contents: read
+jobs:
+  chat-ui-windows:
+    name: Chat UI (Windows)
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: chat-ui-windows
+      - name: Message bubbles and game card rendering
+        run: cargo test --locked -p buddy chat_ui::cards
+      - name: Conversation history and replies
+        run: cargo test --locked -p buddy one_friend_history_renders_across_games_without_any_plugins
