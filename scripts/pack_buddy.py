@@ -23,10 +23,15 @@ def package(args):
         require_windows_icon(icon)
     with zipfile.ZipFile(out/f'buddy-{version}-{args.target}.zip','w',zipfile.ZIP_DEFLATED) as z:
         z.write(binary,exe);z.write(ROOT/'README.md','README.md')
+    if 'apple-darwin' not in args.target:
+        shutil.copy2(out/f'buddy-{version}-{args.target}.zip',out/f'buddy-update-{version}-{args.target}.zip')
     if 'windows' in args.target:
         iscc=shutil.which('ISCC') or r'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
         subprocess.run([iscc,f'/DVersion={version}',f'/DBinary={binary}',f'/DIcon={icon}',f'/DOutputDir={out}',str(ROOT/'packaging/host/Buddy.iss')],check=True)
         require_windows_icon(out/f'buddy-setup-{version}-x86_64.exe')
+        with zipfile.ZipFile(out/f'buddy-update-setup-{version}-{args.target}.zip','w',zipfile.ZIP_DEFLATED) as z:
+            z.write(binary,'buddy.exe')
+            z.write(out/f'buddy-setup-{version}-x86_64.exe','setup.exe')
     if 'apple-darwin' in args.target:
         with tempfile.TemporaryDirectory() as work:
             folder=pathlib.Path(work);app=folder/'Buddy.app/Contents';macos=app/'MacOS';macos.mkdir(parents=True);shutil.copy2(binary,macos/'buddy');(macos/'buddy').chmod(0o755)
@@ -43,6 +48,14 @@ def package(args):
             }))
             subprocess.run(['codesign','--force','--sign',os.environ.get('BUDDY_SIGN_IDENTITY','-'),str(app.parent)],check=True)
             subprocess.run(['codesign','--verify','--strict',str(app.parent)],check=True)
+            # Preserve the signed complete app tree and Unix mode bits. No DMG
+            # mount, symlink or installer privileges are needed for self-update.
+            with zipfile.ZipFile(out/f'buddy-update-{version}-{args.target}.zip','w',zipfile.ZIP_DEFLATED) as z:
+                for item in sorted(app.parent.rglob('*')):
+                    if item.is_symlink():
+                        raise RuntimeError(f'Unsupported updater bundle symlink: {item}')
+                    if item.is_file():
+                        z.write(item,item.relative_to(folder).as_posix())
             (folder/'Applications').symlink_to('/Applications');subprocess.run(['hdiutil','create','-volname','Buddy','-srcfolder',str(folder),'-ov','-format','UDZO',str(out/f'buddy-{version}-{args.target}.dmg')],check=True)
     if 'linux' in args.target:
         with tempfile.TemporaryDirectory() as work:

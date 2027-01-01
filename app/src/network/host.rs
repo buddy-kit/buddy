@@ -132,6 +132,8 @@ pub(super) fn run(root: &Path, mode: Mode, stop: mpsc::Receiver<()>) -> anyhow::
     let started = Instant::now();
     let ready = root.join("network.ready");
     while read(root) == Some(mode) {
+        #[cfg(not(target_os="macos"))]
+        if mode==Mode::Standalone && super::update_paused(root){break;}
         if guard.is_none() {
             guard = lock(root)?;
             if guard.is_none()

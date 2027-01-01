@@ -21,6 +21,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
+      BUDDY_OFFICIAL_BUILD: '1'
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
