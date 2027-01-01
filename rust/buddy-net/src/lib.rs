@@ -23,6 +23,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 pub mod assets;
 pub mod chat;
+pub mod collections;
 pub mod device_identity;
 pub mod invites;
 pub mod local;

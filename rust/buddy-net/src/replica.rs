@@ -2,6 +2,9 @@
 //! Each directory is private to one game protocol. Legacy follows and shares remain directional.
 #[path = "replica_catalog.rs"]
 mod catalog;
+#[path = "replica_objects.rs"]
+mod objects;
+pub use objects::Objects;
 #[path = "devices.rs"]
 mod devices;
 #[path = "pairing.rs"]
@@ -43,6 +46,7 @@ pub struct Replica {
     personal: bool,
     library: Library,
     catalog: Option<Catalog>,
+    objects: Option<Objects>,
     retention: Option<Retention>,
     assets: Option<assets::Factory>,
     service: Option<&'static PeerService>,
@@ -128,6 +132,7 @@ impl Replica {
             personal: false,
             library,
             catalog: None,
+            objects: None,
             retention: None,
             assets: None,
             service: None,
@@ -348,6 +353,9 @@ impl Replica {
             *service.active.lock().unwrap() = Some(net.clone());
         }
         let mut jobs = HashMap::<String, tokio::task::JoinHandle<()>>::new();
+        let mut object_snapshot = None;
+        let mut object_jobs = tokio::task::JoinSet::new();
+        let mut revisions = HashMap::new();
         let mut artwork = assets::Worker::default();
         let mut refresh_at = tokio::time::Instant::now();
         let (send, mut updates) = tokio::sync::mpsc::channel(1);
@@ -370,6 +378,13 @@ impl Replica {
                 }
                 msg = incoming.recv() => {
                     let Some(msg) = msg else { break };
+                    if let Some(body) = msg.bytes.strip_prefix(objects::PREFIX) {
+                        let bytes = self.objects.as_ref().zip(object_snapshot.as_ref())
+                            .filter(|_| self.object_allowed(&msg.peer))
+                            .and_then(|(c,s)| c.page(body,s)).unwrap_or_default();
+                        let _ = msg.reply.send(bytes);
+                        continue;
+                    }
                     if let Some(body) = msg.bytes.strip_prefix(retention::PREFIX) {
                         if let Ok(reply) = self.retention_reply(&msg.peer, body) {
                             let _ = msg.reply.send(reply);
@@ -446,6 +461,24 @@ impl Replica {
                     if profile_job.as_ref().is_none_or(|t|t.is_finished()) {
                         let replica=self.clone();let net=net.clone();
                         profile_job=Some(tokio::spawn(async move{if replica.personal { let _=replica.personal_tick(&net).await; } else {let _=replica.profile_tick(&net).await;}}));
+                    }
+                    if let Some(objects) = &self.objects {
+                        while let Some(done) = object_jobs.try_join_next() {
+                            if let Ok((id,Ok(hash))) = done { revisions.insert(id,hash); }
+                        }
+                        let peers = self.settings_editors();
+                        revisions.retain(|id,_| peers.contains(id));
+                        if self.personal && !peers.is_empty() && object_jobs.is_empty() {
+                            object_snapshot = objects.refresh().ok();
+                            for peer in peers {
+                                let (r,net,c)=(self.clone(),net.clone(),objects.clone());
+                                let known = revisions.get(&peer).copied();
+                                object_jobs.spawn(async move {
+                                    let result=c.pull(r,net,peer.clone(),known).await;
+                                    (peer,result)
+                                });
+                            }
+                        }
                     }
                     if let Some(load) = &self.assets {
                         artwork.tick(self, &net, load);
