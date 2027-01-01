@@ -88,6 +88,7 @@ fn background_lifecycle_requires_the_explicit_platform_dota_capability() {
 }
 
 pub struct Preview {
+    pub overlay_session: Option<crate::overlay_settings::Session>,
     pub native: bool,
     /// A supported Dota child advertises its independent, idle-service lifecycle.
     pub background: bool,
@@ -177,6 +178,7 @@ impl Preview {
         }
         let prompts = crate::social_ui::icons::Prompts::new(&mut command);
         command.env("BUDDY_DATA_DIR", root);
+        let overlay_session=if shared_path.is_none() && replay.is_none(){crate::overlay_settings::Session::attach(plugin,root,&mut command)?}else{None};
         if crate::chat_ui::capability(plugin).is_some() {
             command.env(
                 "BUDDY_SHARE_DIR",
@@ -276,6 +278,7 @@ impl Preview {
             let _ = finished.send(());
         });
         Ok(Self {
+            overlay_session,
             native,
             background,
             shared,

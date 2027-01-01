@@ -6,6 +6,7 @@ mod game_watch;
 mod identity;
 mod network;
 mod notifications;
+mod overlay_settings;
 mod pad;
 mod plugins;
 mod social_ui;
@@ -139,6 +140,7 @@ enum CardAction {
 
 struct App {
     updater: updater::State,
+    overlay_settings: overlay_settings::Panel,
     network: network::Settings,
     social: social_ui::Social,
     notices: notifications::Notifications,
@@ -279,6 +281,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         Self {
             updater: updater::State::new(updater::Handoff::default()),
+            overlay_settings: Default::default(),
             network: network::Settings::new(&root),
             social: Default::default(),
             notices: Default::default(),
@@ -599,6 +602,11 @@ impl App {
     }
     fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.spacing_mut().item_spacing.y = 7.;
+        #[cfg(windows)]
+        {
+            let overlay_status=self.preview.as_ref().and_then(|v|v.overlay_session.as_ref().map(|s|s.status()));
+            self.overlay_settings.show(ui,&self.root,&self.installed,self.preview.as_ref().map(|v|v.id.as_str()),overlay_status);
+        }
         ui.horizontal(|ui| {
             ui.heading(
                 egui::RichText::new("Your games")
@@ -1186,6 +1194,8 @@ impl eframe::App for App {
         {
             self.close_pending |= tray::intercept_root_close(input, self.exiting);
         }
+        if !self.manager {self.overlay_settings.cancel();}
+        if cfg!(windows) && self.manager && self.overlay_settings.raw(&self.root,input) { self.pad.poll(ctx,input,true); if self.pad.back {self.overlay_settings.cancel();self.pad.back=false;} input.events.retain(|e|!matches!(e,egui::Event::Key{..}|egui::Event::Text(_))); ctx.request_repaint(); return; }
         self.pad.osk=buddy_widgets::keyboard::is_open(ctx);
         if self.replay.is_some() {
             self.pad.footer = false;
