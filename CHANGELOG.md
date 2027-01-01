@@ -1,16 +1,18 @@
 # Changelog
 
-## 0.4.2-rc2
-
-- Add device-local Windows overlay lifecycle, renderer selection, shortcut capture and shared appearance settings. Opt-in adapters only; old and non-Windows plugins retain their existing behavior.
-- Add verified self-update from GitHub Releases with explicit RC selection; stable installs remain the default.
-- Keep the plugin Preview builds checkbox opt-in; advanced arbitrary hosted widget layout editing remains a follow-up.
-
 ## [Unreleased]
 
 ### Added
 
 - Social and plugins can share a QWERTY keyboard with caret controls, Shift, punctuation and a dedicated middle dot. Review a chat draft before sending it.
+
+- Plugins can register a private collection on their existing authenticated device connection. Offline revisions and deletions merge on reconnect without granting friends library access.
+
+## 0.4.2-rc2
+
+- Add device-local Windows overlay lifecycle, renderer selection, shortcut capture and shared appearance settings. Opt-in adapters only; old and non-Windows plugins retain their existing behavior.
+- Add verified self-update from GitHub Releases with explicit RC selection; stable installs remain the default.
+- Keep the plugin Preview builds checkbox opt-in; advanced arbitrary hosted widget layout editing remains a follow-up.
 
 ## [0.4.1] - 2026-12-30
 
