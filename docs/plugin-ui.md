@@ -344,3 +344,13 @@ Use `--buddy-social-density: compact` or `regular` in the plugin theme to select
 ### Returning from chat replays
 
 Set `chat_replay_v1: true` in `buddy-window.json` only if the plugin supports a separate read-only renderer with `--buddy-plugin-ui --buddy-open-share PATH [--buddy-share-at MS]`. It must accept the same window protocol as its normal view. Buddy keeps the conversation and active plugin alive and provides Back to chat, Escape and controller Back. The host still uses standalone viewers for plugins without this flag.
+
+## Platform overlay settings (local Windows prototype)
+
+The Plugin Manager presents device-local overlay enable, shortcuts and renderer selection above Your games. The host writes overlay-hotkeys-v1.json under its own data directory. Defaults are Alt+D and Alt+I; no existing plugin-specific key preferences are migrated. Physical capture accepts Ctrl/Alt/Shift combinations with letters and digits, or function keys F1–F24. Duplicate chords and operating-system registration conflicts are reported rather than silently changing the input scheme.
+
+An opt-in Windows plugin package includes buddy-overlay-v1.json containing version 1, an array of supported renderer names ("native" and/or "vulkan"), and the default renderer. Auto resolves to that default. The current independently rendered DX12 Ravenswatch bridge declares Native; embedded Windows Dota declares Vulkan only. Choosing a backend does not modify Steam launch parameters automatically or restart a running game. A game adapter may still require an explicit one-time backend setup. Existing packages without this sidecar and non-Windows packages retain their original overlay behavior.
+
+The host passes BUDDY_OVERLAY_SETTINGS_V1 with the absolute preference path. Windows also receives BUDDY_OVERLAY_ACTIONS_V1 (an absolute ephemeral JSON file path) and BUDDY_OVERLAY_SESSION_V1 (unique session string). The action record is {version:1,session,seq,expires_unix_ms,enabled,overlay_toggles,mouse_toggles}. Counts are monotonic: apply odd deltas only once, ignore wrong session, decreasing sequence/counts, expired leases, and invalid records. The native adapters clear mouse interaction on expiry. The host registers shortcuts only while the matching game process is the foreground and rechecks focus at delivery. Heartbeats extend a two-second lease while foreground; closing the plugin drops the registration thread and removes its session directory. Do not register these same shortcuts independently when the host channel is present.
+
+This prototype does not implement a Linux/macOS global hotkey router or migrate existing standalone preferences.
