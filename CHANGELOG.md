@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2-rc2
+
+- Add device-local Windows overlay lifecycle, renderer selection, shortcut capture and shared appearance settings. Opt-in adapters only; old and non-Windows plugins retain their existing behavior.
+- Add verified self-update from GitHub Releases with explicit RC selection; stable installs remain the default.
+- Keep the plugin Preview builds checkbox opt-in; advanced arbitrary hosted widget layout editing remains a follow-up.
+
 ## [Unreleased]
 
 ### Added
