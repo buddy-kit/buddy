@@ -86,6 +86,22 @@ builds use the same pinned integration-fork revision; commit and publish that
 revision before advancing `buddy/ravenswatch-revision.txt` for a release.
 A future plugin must negotiate a supported report schema before sending its own payload.
 
+## On-screen keyboard
+
+Use `buddy_widgets::keyboard::Keyboard` for single-line editing. This is a build-time
+widget and requires no additional host protocol. Start each visit with a fresh
+`Keyboard::default()` and keep it across frames and input changes. Give each field
+a stable UI id scope. Pass the editable draft, hint, character limit and submit
+label to `show`. Validate the draft when it returns true. The caller handles Back,
+the original value and focus on return.
+
+Pass `Some(Pad { .. })` for controller input, including idle frames, and `None`
+for mouse, touch or physical typing. Route D-pad or left-stick steps to the grid,
+the south button to select, west to erase and north to Shift. Consume translated
+navigation keys before drawing so the text field does not also process them.
+The arrow keys on the grid move the caret. Shift exposes punctuation on the
+number row. Keep bumpers and triggers available for navigation.
+
 ## Settings design system
 
 Use `buddy_widgets::settings` for hosted settings: `card`/`card_frame`, `heading`, `property`, `icon_action` and `notice`. Cards have a common neutral warm surface, restrained accent, and consistent spacing. Form labels have a shared reserved column and controls use 24-point rows; trailing icon actions have fixed targets, accessible labels and tooltips. Keep inputs in the same position in loading, disabled and enabled states. Put routine explanations on the relevant control's tooltip; use `notice` for actionable status, warnings and errors. Avoid nested decorative frames, duplicate headings, and empty helper rows. The host owns the General layout, private device pairing and friend invitations; plugins own their game-specific inputs and may still design their unique game views.
@@ -289,7 +305,9 @@ selected message. Suggestions use the last message or quote, the direction
 and age of a share, and the active game after six hours of silence. They
 stay fixed while selected. Review the draft before sending. With a keyboard
 or mouse, the same row becomes a text field. Enter submits a focused draft.
-Changing input methods keeps the draft.
+Changing input methods keeps the draft. Inside the on-screen keyboard the
+west button erases and north toggles Shift. Select Review to check the message
+before Send. Back returns to the conversation with the draft intact.
 
 The card body uses bounded typed metadata and a fixed-height host layout, not executable plugin markup.
 One Hero cell and up to six inventory/talent cells are supported (per-icon and total PNG limits apply).

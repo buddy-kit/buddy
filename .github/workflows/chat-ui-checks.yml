@@ -5,6 +5,7 @@ on:
       - 'app/src/chat_cards.rs'
       - 'app/src/chat_ui.rs'
       - 'app/src/couch.rs'
+      - 'rust/buddy-widgets/src/keyboard.rs'
       - 'app/src/theme.rs'
       - 'app/Cargo.toml'
       - 'rust/buddy-net/src/chat.rs'
@@ -30,3 +31,5 @@ jobs:
         run: cargo test --locked -p buddy chat_ui::cards
       - name: Conversation history and replies
         run: cargo test --locked -p buddy one_friend_history_renders_across_games_without_any_plugins
+      - name: Shared keyboard and controller chat
+        run: cargo test --locked -p buddy -p buddy-widgets keyboard

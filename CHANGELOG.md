@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Social and plugins can share a QWERTY keyboard with caret controls, Shift, punctuation and a dedicated middle dot. Review a chat draft before sending it.
+
 ## [0.4.1] - 2026-12-30
 
 - Synchronize durable user avatars across trusted devices independently of active plugins; never erase a known avatar with an empty presence update.

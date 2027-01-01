@@ -1,5 +1,6 @@
 //! Shared serializable widget tree. Each game owns its block keys, scenes and data.
 pub mod connections;
+pub mod keyboard;
 pub mod settings;
 pub mod shell;
 
