@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 pub const PROTOCOL: u32 = 1;
 pub mod notifications;
+pub use buddy_widgets::keyboard;
 pub mod share;
 pub mod build;
 #[derive(Clone, Debug, Serialize, Deserialize)]

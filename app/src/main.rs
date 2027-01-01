@@ -215,7 +215,7 @@ fn focus_rows(
     initial: Option<egui::Id>,
     entering: bool,
 ) {
-    if rows.is_empty() {
+    if rows.is_empty() || buddy_widgets::keyboard::is_open(ui.ctx()) {
         return;
     }
     let delta = ui.input(|i| {
@@ -567,11 +567,14 @@ impl App {
         }
         ui.group(|ui| {
             ui.label("Catalog source");
-            ui.add(
+            let id=egui::Id::new("catalog-url");
+            let gate=buddy_widgets::keyboard::before_field(ctx,id,&mut self.catalog_draft,false);
+            let field=ui.add(
                 egui::TextEdit::singleline(&mut self.catalog_draft)
-                    .id(egui::Id::new("catalog-url"))
+                    .id(id).char_limit(2048)
                     .desired_width(f32::INFINITY),
             );
+            buddy_widgets::keyboard::after_field(ui,&field,&self.catalog_draft,buddy_widgets::keyboard::Config::text(2048),gate);
             if ui
                 .checkbox(&mut self.prefs.prerelease, "Prefer preview (RC) updates")
                 .changed()
@@ -1130,7 +1133,7 @@ impl App {
     fn open_chat_recording(&mut self, ctx: &egui::Context, open: chat_ui::OpenShared) {
         if let Some(p) = self.installed.iter().find(|p| {
             p.manifest.id == open.card.plugin_id
-                && chat_ui::capability(p).is_some_and(|v| v.format == open.card.format)
+                && chat_ui::capability(p).is_some_and(|v| chat_ui::accepts(&v,&open.card.format))
         }).cloned() {
             match chat_ui::launch_viewer(ctx, &self.root, &p, open) {
                 Ok(view) => { self.replay = view; ctx.request_repaint(); }
@@ -1179,6 +1182,7 @@ impl eframe::App for App {
         {
             self.close_pending |= tray::intercept_root_close(input, self.exiting);
         }
+        self.pad.osk=buddy_widgets::keyboard::is_open(ctx);
         if self.replay.is_some() {
             self.pad.footer = false;
             self.pad.chat = true;
@@ -1186,6 +1190,8 @@ impl eframe::App for App {
             self.pad.roster = false;
             self.pad.row_navigation = true;
             self.pad.poll(ctx, input, true);
+            let captured=buddy_widgets::keyboard::capture_raw(ctx,input,self.pad.keyboard_input());
+            if captured.back {self.pad.back=false;}
             return;
         }
         let popup = egui::Popup::is_any_open(ctx);
@@ -1203,6 +1209,8 @@ impl eframe::App for App {
             input,
             self.manager || popup || self.network.open || offer || footer,
         );
+        let captured=buddy_widgets::keyboard::capture_raw(ctx,input,self.pad.keyboard_input());
+        if captured.back {self.pad.back=false;}
         self.social.device = self.pad.device.filter(|_| !self.pad.keyboard);
         self.social.mouse = self.pad.mouse;
         if self.network.open || offer {
@@ -1233,6 +1241,7 @@ impl eframe::App for App {
             return;
         }
         if menu || self.pad.switch {
+            buddy_widgets::keyboard::cancel(ctx);
             egui::Popup::close_all(ctx);
             ctx.memory_mut(|m| m.stop_text_input());
             if menu {

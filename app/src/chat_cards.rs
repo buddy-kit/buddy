@@ -633,6 +633,8 @@ pub(super) fn draw_card(
     cache: &mut BTreeMap<String, TextureHandle>,
     selected: &mut u32,
     downloading: bool,
+    progress:Option<u8>,
+    failed:bool,
     highlight: bool,
 ) -> MessageAction {
     let outgoing = m.direction == Direction::Outgoing;
@@ -730,10 +732,16 @@ pub(super) fn draw_card(
             Sense::hover()
         },
     );
+    let percent;
     let (label, hint) = if outgoing {
         (if m.delivered { "Sent" } else { "Queued" }, "Shared by you")
+    } else if let Some(n)=progress {
+        percent=if n==0{"Connecting".to_owned()}else{format!("{n}%")};
+        (percent.as_str(),"Downloading recording")
     } else if downloading {
-        ("Please wait", "A download is in progress")
+        ("Busy","Another download is in progress")
+    } else if enabled && failed {
+        ("Retry","Download failed. Try again.")
     } else if enabled {
         ("View replay ›", "Open with the game plugin")
     } else {
@@ -1338,7 +1346,7 @@ fn card_render_has_exact_height_at_narrow_and_wide_sizes() {
                         let mut icons = BTreeMap::new();
                         let before = ui.cursor().min.y;
                         let action =
-                            draw_card(ui, &msg, &card, &[], &mut icons, &mut at, false, false);
+                            draw_card(ui, &msg, &card, &[], &mut icons, &mut at, false, None,false,false);
                         let allocated = action.rect.unwrap();
                         assert!(
                             (allocated.height() - (card_height(true, true) + 27. + 2.)).abs() < 0.1
@@ -1401,7 +1409,7 @@ fn inventory_card_only_draws_items_at_selected_chart_time() {
                         &[],
                         &mut cache,
                         &mut selected,
-                        false,
+                        false,None,false,
                         false,
                     );
                     assert!(

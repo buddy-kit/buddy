@@ -64,6 +64,8 @@ pub struct Pad {
     pub held: bool,
     pub keyboard: bool,
     pub mouse: bool,
+    touch:bool,
+    pub osk:bool,
     pointer: Option<egui::Pos2>,
     pub switch: bool,
     pub footer: bool,
@@ -79,6 +81,17 @@ pub struct Pad {
     pub family: Option<&'static str>,
 }
 impl Pad {
+    pub fn keyboard_input(&self)->buddy_widgets::keyboard::Input {
+        use buddy_widgets::keyboard::{Input,Mode,Hints};
+        let hints=match self.device {
+            Some(Device::PlayStation|Device::DualSense)=>Hints{select:"×",back:"○",erase:"□",shift:"△"},
+            Some(Device::Switch)=>Hints{select:"B",back:"A",erase:"Y",shift:"X"},
+            _=>Hints::default(),
+        };
+        let mode=if !self.keyboard && self.device.is_some(){Mode::Gamepad}
+            else if self.touch {Mode::Touch}else if self.mouse{Mode::Pointer}else{Mode::Keyboard};
+        Input{mode,hints}
+    }
     // egui resets repaint deadlines after raw_input_hook, at the start of each pass.
     pub fn schedule_poll(&self, ctx: &egui::Context) {
         if let Some(delay) = self.next_poll {
@@ -99,6 +112,7 @@ impl Pad {
             return;
         }
         // Observe physical input before injecting navigation keys.
+        let touch_input=raw.events.iter().any(|e|matches!(e,egui::Event::Touch{..}));
         for event in &raw.events {
             match event {
                 egui::Event::PointerMoved(pos) => {
@@ -107,6 +121,7 @@ impl Pad {
                     if anchor.distance(*pos) > 2. {
                         self.keyboard = true;
                         self.mouse = true;
+                        self.touch=false;
                     }
                     if self.mouse {
                         *anchor = *pos;
@@ -117,15 +132,18 @@ impl Pad {
                 | egui::Event::Text(_) => {
                     self.keyboard = true;
                     self.mouse = false;
+                    self.touch=false;
                 }
                 egui::Event::PointerButton { pressed: true, .. }
                 | egui::Event::MouseWheel { .. } => {
                     self.keyboard = true;
                     self.mouse = true;
+                    self.touch=false;
                 }
                 _ => {}
             }
         }
+        if touch_input{self.touch=true;self.keyboard=true;self.mouse=false;}
         if !self.initialized {
             self.controller = Controller::new();
             self.initialized = true;
@@ -156,6 +174,7 @@ impl Pad {
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("buddy-code-input")))
             .unwrap_or_default();
         if !self.row_navigation
+            && !self.osk
             && !self.roster
             && !self.chat
             && !code
@@ -200,6 +219,7 @@ impl Pad {
         if active {
             self.keyboard = false;
             self.mouse = false;
+            self.touch=false;
         }
         if !owned {
             self.previous = Some(sample.keys);
@@ -251,7 +271,7 @@ impl Pad {
             if self.footer && matches!(i, 9 | 10) {
                 continue;
             }
-            if (i == 2 || i == 3) && !self.chat && !self.roster && !(i == 2 && self.invite) {
+            if (i == 2 || i == 3) && !self.chat && !self.roster && !self.osk && !(i == 2 && self.invite) {
                 continue;
             }
             if !keys[i] || (old[i] && (i < 9 || self.repeat.is_none_or(|t| t > now))) {

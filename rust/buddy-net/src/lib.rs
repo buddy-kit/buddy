@@ -22,14 +22,14 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 pub mod assets;
+pub mod chat;
 pub mod device_identity;
 pub mod invites;
+pub mod local;
+mod profile;
 pub mod recordings;
 pub mod replica;
-pub mod local;
 pub mod social;
-pub mod chat;
-mod profile;
 pub use profile::{Chain as ProfileChain, ReportClaim, ReportRequest};
 
 /// Outbound-only, ephemeral endpoint for a user-requested health check.
@@ -47,8 +47,14 @@ pub async fn probe_endpoint() -> Result<Endpoint> {
 /// Outbound-only report identity; it carries no party or recording ALPN.
 pub async fn report_endpoint(dir: &Path) -> Result<Endpoint> {
     fs::create_dir_all(dir)?;
-    let endpoint = Endpoint::builder(presets::N0).secret_key(identity(dir)?).bind().await?;
-    if let Ok(mdns) = MdnsAddressLookup::builder().service_name("dk2b-party").build(endpoint.id()) {
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(identity(dir)?)
+        .bind()
+        .await?;
+    if let Ok(mdns) = MdnsAddressLookup::builder()
+        .service_name("dk2b-party")
+        .build(endpoint.id())
+    {
         endpoint.address_lookup()?.add(mdns);
     }
     Ok(endpoint)
@@ -66,6 +72,7 @@ pub async fn request_json<Q: serde::Serialize, R: serde::de::DeserializeOwned>(
 }
 
 const ALPN: &[u8] = b"dk2b/party/1";
+const RANGE_REPLY: usize = 2 * chat::WIDE_BYTES + 32 * 1024;
 const MAX_BYTES: usize = 32 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -219,6 +226,9 @@ impl Transport {
     }
 
     pub async fn request(&self, peer: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        self.request_bounded(peer, bytes, MAX_BYTES).await
+    }
+    async fn request_bounded(&self, peer: &str, bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
         ensure!(bytes.len() <= MAX_BYTES, "Party message too large");
         let peer: EndpointId = peer.parse().context("Invalid iroh Endpoint ID")?;
         ensure!(
@@ -236,7 +246,7 @@ impl Transport {
             let (mut send, mut recv) = connection.open_bi().await?;
             send.write_all(&bytes).await?;
             send.finish()?;
-            Ok::<_, anyhow::Error>(recv.read_to_end(MAX_BYTES).await?)
+            Ok::<_, anyhow::Error>(recv.read_to_end(limit).await?)
         })
         .await
         .context("Party request timed out")
@@ -370,7 +380,7 @@ impl Sessions {
             })
             .map_err(|_| anyhow::anyhow!("Party request queue is busy"))?;
         let bytes = answered.await?;
-        ensure!(bytes.len() <= MAX_BYTES, "Party response too large");
+        ensure!(bytes.len() <= RANGE_REPLY, "Party response too large");
         send.write_all(&bytes).await?;
         send.finish()?;
         Ok(())

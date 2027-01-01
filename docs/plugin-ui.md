@@ -88,19 +88,37 @@ A future plugin must negotiate a supported report schema before sending its own 
 
 ## On-screen keyboard
 
-Use `buddy_widgets::keyboard::Keyboard` for single-line editing. This is a build-time
-widget and requires no additional host protocol. Start each visit with a fresh
-`Keyboard::default()` and keep it across frames and input changes. Give each field
-a stable UI id scope. Pass the editable draft, hint, character limit and submit
-label to `show`. Validate the draft when it returns true. The caller handles Back,
-the original value and focus on return.
+For a floating, controller-first keyboard, use `buddy_plugin_api::keyboard`
+(or `buddy_widgets::keyboard`) with your existing normalized input modality.
+The host uses this same adapter for Social chat, profile and device names, network
+name settings and catalog URLs. The numeric pairing keypad remains separate.
+No device-polling or new host protocol is required. Plugin-owned text fields opt
+in at build time; older packages and the plugin runtime ABI are unchanged.
 
-Pass `Some(Pad { .. })` for controller input, including idle frames, and `None`
-for mouse, touch or physical typing. Route D-pad or left-stick steps to the grid,
-the south button to select, west to erase and north to Shift. Consume translated
-navigation keys before drawing so the text field does not also process them.
-The arrow keys on the grid move the caret. Shift exposes punctuation on the
-number row. Keep bumpers and triggers available for navigation.
+Call `capture_raw(ctx, raw, Input { mode, hints })` once from the existing input
+router before egui processes the frame. Use a stable `Id` on each text field:
+call `before_field(ctx, id, &mut value, explicit_entry)`, render the usual
+`TextEdit` with that ID, then call `after_field(ui, &response, &value, config,
+gate)`. `explicit_entry` means a controller-confirmed editing action, not focus
+alone. The overlay anchors to the field and clamps within the viewport without
+changing the form layout. Mouse and physical keyboard input keep native editing;
+touch and controller can open the overlay. The normalized input adapter handles
+keyboard navigation, cancellation and draft restoration; do not duplicate it.
+
+Choose `Config::name(limit)` for staged nonblank edits whose Back cancels the
+new value, or `Config::text(limit)` for drafts whose Back retains edits.
+`with_submit("Review")` customizes the final action; Done commits only to the
+field, not a save or send. Keep those actions explicit. Physical typing resumes
+native editing without losing the draft. The field receives focus when closed.
+Keep Tab and device/navigation shortcuts in the existing platform controls.
+
+For integrations that already manage their own inline editing layout, the
+lower-level `Keyboard::show` API remains supported. Start each visit with a fresh
+`Keyboard::default()` and keep its state across frames. Pass `Some(Pad { .. })`
+for normalized controller input including idle frames, `None` for mouse, touch
+or physical typing. The caller manages Back, validation and field focus in this
+lower-level API. The grid supports caret arrows, Shift punctuation, Space, Erase,
+Clear and the middle dot. Both APIs share the same renderer and editing core.
 
 ## Settings design system
 

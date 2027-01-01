@@ -349,6 +349,8 @@ impl Settings {
                             let name = self.device_name.get_or_insert_with(|| device.name());
                             ui.horizontal(|ui| {
                                 ui.label("Device name");
+                                let id=egui::Id::new("network-device-name");
+                                let gate=buddy_widgets::keyboard::before_field(ui.ctx(),id,name,false);
                                 let edit = ui.add_sized(
                                     [
                                         (ui.available_width()
@@ -357,17 +359,18 @@ impl Settings {
                                             .max(72.),
                                         42.,
                                     ],
-                                    egui::TextEdit::singleline(name)
+                                    egui::TextEdit::singleline(name).id(id)
                                         .vertical_align(egui::Align::Center)
                                         .char_limit(64),
                                 );
+                                let keyboard=buddy_widgets::keyboard::after_field(ui,&edit,name,buddy_widgets::keyboard::Config::name(64),gate);
                                 let save = ui.add_sized(
                                     action_size,
                                     egui::Button::new("Save").corner_radius(6),
                                 );
-                                let clicked = save.clicked()
-                                    || (edit.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                let clicked = !keyboard.active && (save.clicked()
+                                    || (keyboard.outcome.is_none() && edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))));
                                 rows.push(vec![edit, save]);
                                 if clicked {
                                     self.warning = device

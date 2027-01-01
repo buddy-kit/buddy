@@ -133,6 +133,9 @@ pub struct ChatUi {
     staged: Option<mpsc::Receiver<StageResult>>,
     status: String,
     downloading: bool,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    active_ref: String,
+    failed_ref: String,
     at: BTreeMap<String, u32>,
     download_at: Option<u32>,
     icons: BTreeMap<String, egui::TextureHandle>,
@@ -177,6 +180,9 @@ impl Default for ChatUi {
             staged: None,
             status: String::new(),
             downloading: false,
+            progress: Default::default(),
+            active_ref: String::new(),
+            failed_ref: String::new(),
             at: BTreeMap::new(),
             download_at: None,
             icons: BTreeMap::new(),
@@ -284,6 +290,13 @@ impl ChatUi {
             let reading = self.focused() && self.peer.as_ref().is_some_and(|p| &p.0 == id);
             let read = self.read_local.entry(id.clone()).or_default();
             read.retain(|v| incoming.contains(v));
+            // Import old on-device markers once without discarding remote reads;
+            // subsequent polls merge and observe the account-private state.
+            let Ok(shared)=c.chat_read_ids(id) else {continue;};
+            if !read.is_subset(&shared) {
+                let _=c.mark_chat_read(id,read);
+            }
+            read.extend(shared.intersection(&incoming).cloned());
             if let Some(previous) = self.known_local.get(id) {
                 let fresh = incoming
                     .difference(previous)
@@ -300,7 +313,7 @@ impl ChatUi {
         }
         self.scan_cursor = (self.scan_cursor + count) % peers.len();
     }
-    fn mark_local_read(&mut self, peer: &str) {
+    fn mark_local_read(&mut self, peer: &str, c: &Controller) {
         let incoming: BTreeSet<_> = self
             .history
             .iter()
@@ -308,10 +321,9 @@ impl ChatUi {
             .map(|m| m.id.clone())
             .collect();
         if self.read_local.get(peer) != Some(&incoming) {
-            self.read_local.insert(peer.to_owned(), incoming);
-            if let Some(path) = &self.read_path {
-                let _ = crate::atomic_json(path, &self.read_local);
-            }
+            let read=self.read_local.entry(peer.to_owned()).or_default();
+            read.extend(incoming);
+            let _=c.mark_chat_read(peer,read);
         }
         self.unread.insert(peer.to_owned(), 0);
     }
@@ -384,6 +396,12 @@ impl ChatUi {
             }
         }
     }
+    fn download_failed(&mut self) {
+        self.downloading = false;
+        self.failed_ref = self.active_ref.clone();
+        self.download_at = None;
+        self.status = "Connection lost. Retry the download.".into();
+    }
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -394,7 +412,18 @@ impl ChatUi {
     ) -> Option<OpenShared> {
         self.focused = false;
         self.scan(root, installed);
-        let Some(c) = controller else { return None };
+        let Some(c) = controller else {
+            if self.downloading {
+                self.download_failed();
+            }
+            return None;
+        };
+        if self.downloading {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if !c.download_worker_alive() {
+                self.download_failed();
+            }
+        }
         if let Some(rx) = &self.staged {
             if let Ok((peer, marker, result)) = rx.try_recv() {
                 self.staged = None;
@@ -424,6 +453,9 @@ impl ChatUi {
                 }
             }
         }
+        // The worker retains a progress handle until the terminal result is enqueued.
+        // Check before polling to avoid a race with shutdown or controller replacement.
+        let abandoned = self.downloading && std::sync::Arc::strong_count(&self.progress) == 1;
         if let Some(result) = c.take_downloaded_share() {
             self.downloading = false;
             match result {
@@ -461,8 +493,13 @@ impl ChatUi {
                         self.status = "Install the matching plugin to view this recording.".into();
                     }
                 }
-                Err(e) => self.status = e,
+                Err(e) => {
+                    self.download_failed();
+                    self.status = e;
+                }
             }
+        } else if abandoned {
+            self.download_failed();
         }
         if let Some(preview) = &mut self.preview {
             if preview.show(
@@ -478,7 +515,9 @@ impl ChatUi {
                     && let Some(source) = preview.source.take()
                     && let Some((peer, _)) = &self.peer
                 {
-                    match c.download_share(peer.clone(), source) {
+                    self.progress = Default::default();
+                    self.active_ref = source.recording_ref.clone();
+                    match c.download_tracked(peer.clone(), source, self.progress.clone()) {
                         Ok(()) => {
                             self.downloading = true;
                             self.download_at = None;
@@ -532,7 +571,7 @@ impl ChatUi {
         if self.inline {
             self.focused = ctx.input(|i| i.focused);
             if self.focused {
-                self.mark_local_read(&peer);
+                self.mark_local_read(&peer,c);
             }
             self.conversation(ctx, c, &peer, &name, theme, installed);
             return None;
@@ -548,7 +587,7 @@ impl ChatUi {
             |ctx, class| {
                 self.focused = ctx.input(|i| i.focused);
                 if self.focused {
-                    self.mark_local_read(&peer);
+                    self.mark_local_read(&peer,c);
                 }
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new(&title)
@@ -700,6 +739,12 @@ impl ChatUi {
                     &mut self.icons,
                     selected,
                     self.downloading,
+                    (self.downloading && card.recording_ref == self.active_ref).then(|| {
+                        self.progress
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .min(99)
+                    }),
+                    card.recording_ref == self.failed_ref,
                     highlight,
                 )
             }
@@ -848,7 +893,14 @@ impl ChatUi {
                                     continue;
                                 }
                             }
-                            match c.download_share(peer.to_owned(), card.clone()) {
+                            self.progress = Default::default();
+                            self.active_ref = card.recording_ref.clone();
+                            self.failed_ref.clear();
+                            match c.download_tracked(
+                                peer.to_owned(),
+                                card.clone(),
+                                self.progress.clone(),
+                            ) {
                                 Ok(()) => {
                                     self.downloading = true;
                                     self.download_at = self.at.get(&m.id).copied();
@@ -931,20 +983,19 @@ impl ChatUi {
                         });
                     });
                 let width = ui.available_width() - ACTION_WIDTH - ui.spacing().item_spacing.x;
+                let id=egui::Id::new(("floating-message",peer));
+                let gate=buddy_widgets::keyboard::before_field(ui.ctx(),id,&mut self.text,false);
                 let text = message_field(
-                    ui,
-                    egui::Id::new(("floating-message", peer)),
-                    &mut self.text,
-                    width,
-                    true,
+                    ui,id,&mut self.text,width,true,
                 );
+                let keyboard=buddy_widgets::keyboard::after_field(ui,&text,&self.text,buddy_widgets::keyboard::Config::text(1000),gate);
                 if std::mem::take(&mut self.reply_focus) {
                     text.request_focus();
                 }
-                let enter = text.has_focus()
+                let enter = !keyboard.active && keyboard.outcome.is_none() && text.has_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 let can_send = !self.text.trim().is_empty();
-                if chat_action_icon(ui, "send", can_send)
+                if chat_action_icon(ui, "send", can_send && !keyboard.active)
                     .on_hover_text("Send message")
                     .clicked()
                     && can_send
@@ -975,6 +1026,10 @@ impl ChatUi {
         if self.downloading {
             ui.add(egui::Spinner::new().size(12.))
                 .on_hover_text("Downloading recording");
+            if ui.small_button("Cancel").on_hover_text("Cancel recording download").clicked() {
+                let _ = c.cancel_download();
+                self.status="Cancelling recording.".into();
+            }
         } else if !self.status.is_empty() {
             ui.label(
                 egui::RichText::new("!")
@@ -1116,10 +1171,23 @@ fn can_view(
         }
 }
 
+pub fn accepts(cap: &Capability, format: &str) -> bool {
+    cap.format == format || (cap.format == "dota-match-v2" && format == "dota-match-v1")
+}
+#[test]
+fn disconnected_download_restores_retry() {
+    let mut ui = ChatUi::default();
+    ui.active_ref = "example".into();
+    ui.downloading = true;
+    ui.download_at = Some(300);
+    ui.download_failed();
+    assert!(!ui.downloading && ui.download_at.is_none());
+    assert_eq!(ui.failed_ref, "example");
+}
 fn compatible(installed: &[Installed], card: &ShareCard) -> bool {
     installed.iter().any(|p| {
         p.manifest.id == card.plugin_id
-            && capability(p).is_some_and(|cap| cap.format == card.format)
+            && capability(p).is_some_and(|cap| accepts(&cap, &card.format))
     })
 }
 fn decode_icon(hex: &str) -> Option<egui::ColorImage> {
@@ -1159,7 +1227,7 @@ pub fn launch_viewer(
 ) -> anyhow::Result<Option<crate::embedded::ChatReplay>> {
     anyhow::ensure!(
         plugin.manifest.id == open.card.plugin_id
-            && capability(plugin).is_some_and(|c| c.format == open.card.format),
+            && capability(plugin).is_some_and(|c| accepts(&c, &open.card.format)),
         "Missing compatible viewer"
     );
     let path = open.path.canonicalize()?;
