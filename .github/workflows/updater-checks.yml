@@ -1,0 +1,87 @@
+name: Platform self-update checks
+on:
+  pull_request:
+    paths:
+      - 'app/src/updater.rs'
+      - 'app/src/updater/**'
+      - 'app/src/main.rs'
+      - 'app/src/network.rs'
+      - 'app/src/network/**'
+      - 'app/Cargo.toml'
+      - 'scripts/pack_buddy.py'
+      - 'packaging/host/**'
+      - '.github/workflows/updater-checks.yml'
+      - '.github/workflows/release-buddy.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Updater ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: "Windows x64", runner: windows-2022, target: x86_64-pc-windows-msvc}
+          - {label: "Linux x64", runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {label: "macOS ARM64", runner: macos-15, target: aarch64-apple-darwin}
+          - {label: "macOS Intel", runner: macos-15-intel, target: x86_64-apple-darwin}
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      BUDDY_OFFICIAL_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with: {targets: '${{ matrix.target }}'}
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> target"
+          shared-key: platform-${{ matrix.target }}
+          cache-on-failure: true
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxinerama-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev libgtk-3-dev libayatana-appindicator3-dev pkg-config
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -and !(Get-Command ISCC -ErrorAction SilentlyContinue)) { choco install innosetup --yes --no-progress }
+      - name: Catalog URL
+        shell: bash
+        run: echo "BUDDY_CATALOG_URL=https://$(printf %s "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]').github.io/index.json" >> "$GITHUB_ENV"
+      - name: Verify offline Steam artwork
+        run: python -m unittest discover -s scripts -p test_buddy_artwork.py
+      - name: Test release
+        run: cargo test --locked --target "$TARGET" -p buddy updater::tests
+        shell: bash
+      - name: Build binary
+        shell: bash
+        run: |
+          cargo build --locked --release -p buddy --target "$TARGET"
+      - name: Package
+        shell: bash
+        run: |
+          bin="target/$TARGET/release/buddy"
+          if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
+          python scripts/pack_buddy.py --target "$TARGET" --binary "$bin" --out dist
+      - name: Validate official executable probe
+        shell: bash
+        run: |
+          bin="target/$TARGET/release/buddy"
+          if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
+          "$bin" --buddy-update-probe
+      - name: Validate per-user setup registration and unattended setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:BUDDY_CI_SETUP_FIXTURE=(Get-ChildItem dist -Filter 'buddy-setup-*.exe' | Select-Object -First 1).FullName
+          if (!$env:BUDDY_CI_SETUP_FIXTURE) { throw 'Missing CI installer' }
+          cargo test --locked -p buddy --target "$env:TARGET" updater::tests::ci_setup_registration_and_unattended_upgrade -- --nocapture

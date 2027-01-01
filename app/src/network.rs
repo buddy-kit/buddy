@@ -119,6 +119,35 @@ fn update_agent(root: &Path, resume: bool) -> Result<()> {
     }
 }
 
+
+/// A transient, advisory updater lock stops only the current profile's Buddy
+/// network host. It never changes the user's selected networking mode. If the
+/// helper crashes, its OS file lock is released.
+#[cfg(not(target_os="macos"))]
+pub(crate) fn pause_for_update(root: &Path) -> Result<Option<std::fs::File>> {
+    if read(root) != Some(Mode::Standalone) { return Ok(None); }
+    let path = root.join("platform-update-pause.lock");
+    ensure!(!path.is_symlink(), "Linked network update pause file");
+    let guard = std::fs::File::options().create(true).truncate(false).write(true).open(path)?;
+    guard.try_lock()?;
+    let start=Instant::now();
+    loop {
+        if host::lock(root)?.is_some() { return Ok(Some(guard)); }
+        ensure!(start.elapsed()<Duration::from_secs(15),"Buddy network service did not pause");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+#[cfg(not(target_os="macos"))]
+pub(super) fn update_paused(root:&Path)->bool {
+    let path=root.join("platform-update-pause.lock");
+    if path.is_symlink(){return false;}
+    std::fs::File::options().write(true).open(path).is_ok_and(|f|matches!(f.try_lock(),Err(std::fs::TryLockError::WouldBlock)))
+}
+#[cfg(not(target_os="macos"))]
+pub(crate) fn resume_after_update(root:&Path,exe:&Path)->Result<()> {
+    if read(root)==Some(Mode::Standalone) {service::resume(exe)?;}
+    Ok(())
+}
 pub fn command(root: &Path) -> Result<bool> {
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {

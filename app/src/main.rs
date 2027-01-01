@@ -15,6 +15,7 @@ mod tray;
 #[cfg(windows)]
 mod taskbar;
 mod theme;
+mod updater;
 
 use eframe::egui;
 use std::{
@@ -137,6 +138,7 @@ enum CardAction {
 }
 
 struct App {
+    updater: updater::State,
     network: network::Settings,
     social: social_ui::Social,
     notices: notifications::Notifications,
@@ -276,6 +278,7 @@ impl App {
         let installed = plugins::installed(&root.join("plugins"));
         let (tx, rx) = mpsc::channel();
         Self {
+            updater: updater::State::new(updater::Handoff::default()),
             network: network::Settings::new(&root),
             social: Default::default(),
             notices: Default::default(),
@@ -626,6 +629,7 @@ impl App {
                 self.save();
             }
         });
+        self.updater.ui(ui, ctx);
         let releases = plugins::select_releases(self.available.clone(), self.prefs.prerelease)
             .unwrap_or_default();
         let installed = self.installed.clone();
@@ -1305,6 +1309,15 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(any(windows, target_os = "linux"))]
         if self.tray_events(ctx) || self.exiting { return; }
+        if self.updater.tick(ctx) {
+            self.replay = None;
+            if let Some(view) = self.preview.take() { view.shutdown(); }
+            if let Some(view) = self.retained_dota.take() { view.shutdown(); }
+            #[cfg(any(windows, target_os = "linux"))]
+            { self.exiting = true; }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.pad.schedule_poll(ctx);
         self.social.update(ctx, &self.root, self.network.mode(), &self.installed);
         if let Some(peer) = self.notices.take_activation() {
@@ -1717,6 +1730,10 @@ fn returning_to_a_running_plugin_identifies_outdated_views() {
 }
 
 fn main() -> eframe::Result<()> {
+    if let Some(result) = updater::early_command() {
+        if let Err(e) = result { eprintln!("Buddy update: {e:#}"); std::process::exit(1); }
+        return Ok(());
+    }
     let root = std::env::var_os("BUDDY_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -1745,6 +1762,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let mut app = App::new(root);
+    let handoff = app.updater.handoff.clone();
     let included = bundled.unwrap_or_else(|e| {
         app.message = format!("Could not install included game: {e:#}");
         None
@@ -1784,7 +1802,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size(window.as_ref().map_or([520., 360.], |w| w.minimum)),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Buddy",
         options,
         Box::new(move |_cc| {
@@ -1798,7 +1816,17 @@ fn main() -> eframe::Result<()> {
             app.initial = initial;
             Ok(Box::new(app))
         }),
-    )
+    );
+    if result.is_ok() {
+        if let Err(e) = handoff.launch() {
+            eprintln!("Buddy update: {e:#}");
+            if let Ok(exe)=std::env::current_exe() {
+                let _=std::process::Command::new(exe).args(std::env::args_os().skip(1))
+                    .env("BUDDY_UPDATE_ERROR",format!("{e:#}")).spawn();
+            }
+        }
+    }
+    result
 }
 
 fn choose<'a, T>(games: &'a [T], last: Option<&str>, id: impl Fn(&T) -> &str) -> Option<&'a T> {

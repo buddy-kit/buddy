@@ -91,6 +91,12 @@ mod platform {
             system(&["daemon-reload"])
         }
     }
+    pub fn resume(exe:&std::path::Path)->Result<()> {
+        let path=unit()?;
+        ensure!(std::fs::read_to_string(&path)?==definition(exe.to_str().ok_or_else(||anyhow::anyhow!("Invalid service executable path"))?)?,"Existing custom Buddy service requires manual restart");
+        ensure!(exe.is_file(),"Missing updated Buddy executable");
+        system(&["start",UNIT])
+    }
     #[test]
     fn unit_escapes_paths() {
         let text = definition("/a b/%h/$HOME").unwrap();
@@ -105,6 +111,9 @@ mod platform {
     use std::os::windows::process::CommandExt;
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const NAME: &str = "BuddyNetwork";
+    pub fn resume(exe:&std::path::Path)->Result<()> {
+        Command::new(exe).arg("--network").creation_flags(0x08000000).spawn()?;Ok(())
+    }
     pub fn available() -> Result<()> {
         invoke(
             "reg.exe",
