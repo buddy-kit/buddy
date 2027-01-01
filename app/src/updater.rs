@@ -1101,6 +1101,10 @@ impl State {
 mod tests {
     use super::*;
     const TRIPLE: &str = "x86_64-pc-windows-msvc";
+    #[test]
+    fn official_https_client_constructs() {
+        client().unwrap();
+    }
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
     }

@@ -1,7 +1,11 @@
 //! OS-specific primitives: Windows Inno/ReplaceFileW, Unix atomic rename,
 //! macOS complete directory exchange, and parent process synchronization.
-use anyhow::{Context, Result, ensure};
-use std::{fs, path::Path};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
+#[cfg(unix)]
+use std::fs;
+use std::path::Path;
 #[cfg(windows)]
 pub(super) fn registered_install(exe: &std::path::Path) -> bool {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr};
