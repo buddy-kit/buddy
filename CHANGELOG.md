@@ -2,13 +2,17 @@
 
 ## [Unreleased]
 
+## [0.4.2-rc3] - 2027-01-02
+
+This preview adds private plugin library sync and a FreeBSD server for reviewing your own recordings. Existing stable installations stay on the stable channel.
+
 ### Added
 
-- Buddy Server for FreeBSD 15 provides private pairing, recording imports and a browser-based Ravenswatch review using desktop egui.
+- **Desktop** — Plugins can sync private collections across confirmed personal devices. Concurrent edits retain both copies. Friends do not gain library access. [#54](https://github.com/buddy-kit/buddy/pull/54)
+- **CLI** — Pair a FreeBSD 15 server, import recordings and review Ravenswatch runs in the browser. The authenticated viewer listens on loopback. Keep the archive and device identity private. [#55](https://github.com/buddy-kit/buddy/pull/55)
+- **Installer** — [FreeBSD instructions](https://buddy-kit.github.io/freebsd/) cover signed amd64 and arm64 preview repositories, service setup and upgrades. Back up the archive before changing versions.
 
-- Social and plugins can share a QWERTY keyboard with caret controls, Shift, punctuation and a dedicated middle dot. Review a chat draft before sending it.
-
-- Plugins can register a private collection on their existing authenticated device connection. Offline revisions and deletions merge on reconnect without granting friends library access.
+[Full comparison](https://github.com/buddy-kit/buddy/compare/v0.4.2-rc2...v0.4.2-rc3)
 
 ## 0.4.2-rc2
 
