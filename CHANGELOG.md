@@ -4,6 +4,8 @@
 
 ### Added
 
+- Buddy Server for FreeBSD 15 provides private pairing, recording imports and a browser-based Ravenswatch review using desktop egui.
+
 - Social and plugins can share a QWERTY keyboard with caret controls, Shift, punctuation and a dedicated middle dot. Review a chat draft before sending it.
 
 - Plugins can register a private collection on their existing authenticated device connection. Offline revisions and deletions merge on reconnect without granting friends library access.

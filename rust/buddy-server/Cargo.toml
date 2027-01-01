@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "buddy-server"
+version = "0.4.2-rc3"
+edition = "2024"
+publish = false
+
+[dependencies]
+buddy-net = {path="../buddy-net"}
+ravenswatch-buddy = {path="../../../mod-ravenswatch",features=["report-index"]}
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.4"
+serde_json = "1"
+tempfile = "3"
+tiny_http = "0.12"
+tokio = {version="1",features=["rt-multi-thread","time"]}

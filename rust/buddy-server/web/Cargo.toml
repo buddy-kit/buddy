@@ -1,0 +1,21 @@
+[workspace]
+[package]
+name = "buddy-library-web"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+ravenswatch-buddy = {path="../../../../mod-ravenswatch",features=["desktop"]}
+eframe = { version = "0.33", default-features = false, features = ["glow","default_fonts"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+web-sys = {version="0.3",features=["HtmlCanvasElement","Response","Window","Location"]}
+[profile.release]
+opt-level = 2
+strip = true
