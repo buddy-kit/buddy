@@ -223,6 +223,8 @@ pub struct Session {
 pub struct Session;
 impl Session{
     pub fn attach(p:&crate::plugins::Installed,root:&Path,cmd:&mut std::process::Command)->anyhow::Result<Option<Self>>{
+        // Opt-in is Windows-only until another platform implements the foreground router.
+        if !cfg!(windows){return Ok(None);}
         let Some(cap)=capability(p) else{return Ok(None);};
         // An adapter with an explicit sidecar consumes preferences on every platform.
         if !file(root).exists(){crate::atomic_json(&file(root),&Settings::default())?;}
