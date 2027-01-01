@@ -157,6 +157,10 @@ pub fn controls(ctx: &Context, state: &Social, theme: &Theme) {
                             }
                             if state.picker.is_some() {
                                 row(Button(Browse), "Browse plugins");
+                            } else if state.chat_typing() && state.device.is_some() {
+                                row(Button(Browse), "Move between keys");
+                                row(Button(Options), "Erase");
+                                row(Button(Quick), "Shift");
                             } else if state.chat_modal() {
                                 row(Button(Browse), "Messages and responses");
                                 row(Tabs, "Friend details");

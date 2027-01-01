@@ -566,6 +566,9 @@ impl Social {
             self.synced_portraits.insert(id, digest);
         }
     }
+    pub fn chat_typing(&self) -> bool {
+        self.chat.typing()
+    }
     pub fn chat_modal(&self) -> bool {
         self.chat.modal()
     }

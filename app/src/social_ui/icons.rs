@@ -400,6 +400,15 @@ impl Social {
                 (Open, "Pair"),
                 (Back, "Back"),
             ]
+        } else if self.chat_typing() && self.device.is_some() {
+            &[
+                (Options, "Erase"),
+                (Quick, "Shift"),
+                (Open, "Type"),
+                (Back, "Back"),
+            ]
+        } else if self.chat_typing() {
+            &[(Open, "Review"), (Back, "Back")]
         } else if self.chat_modal() && self.device.is_none() {
             &[(Open, "Send"), (Back, "Back")]
         } else if self.chat_modal() {

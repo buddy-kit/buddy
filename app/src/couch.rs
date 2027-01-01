@@ -1,10 +1,12 @@
 //! Single-window conversations use the existing cards, chat queue and verified downloads.
 use super::*;
+use buddy_widgets::keyboard::{Keyboard, Pad};
 use egui::Key;
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) selected: Option<String>,
     mode: Mode,
+    keyboard: Keyboard,
     cursor: usize,
     pub(super) open_card: bool,
     just_opened: bool,
@@ -47,10 +49,6 @@ pub(super) fn phrases(card: bool, reply: bool) -> &'static [&'static str] {
         ]
     }
 }
-const KEYS: &[char] = &[
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z', '.', ',', '?', '!', ' ', '⌫',
-];
 fn navigate(at: usize, cols: usize, len: usize, dx: isize, dy: isize) -> usize {
     at.saturating_add_signed(dx + dy * cols as isize)
         .min(len.saturating_sub(1))
@@ -96,6 +94,9 @@ fn suggestions(message: Option<&Message>, game: &str, now: u64, quoted: bool) ->
 }
 
 impl ChatUi {
+    pub(crate) fn typing(&self) -> bool {
+        self.modal() && self.panel.mode == Mode::Type
+    }
     pub(super) fn reserve(&self) -> f32 {
         if !self.inline {
             return COMPOSER_HEIGHT
@@ -124,6 +125,9 @@ impl ChatUi {
     fn mode(&mut self, mode: Mode) {
         self.panel.just_opened = true;
         self.panel.chip = None;
+        if mode == Mode::Type {
+            self.panel.keyboard = Keyboard::default();
+        }
         self.panel.mode = mode;
         self.panel.cursor = 0;
     }
@@ -207,10 +211,6 @@ impl ChatUi {
         installed: &[Installed],
     ) {
         if !self.gamepad {
-            if self.panel.mode != Mode::History {
-                self.mode(Mode::History);
-                self.reply_focus = true;
-            }
             self.panel.chip = None;
         }
         let editing =
@@ -218,10 +218,22 @@ impl ChatUi {
         let press = |key| ctx.input(|i| i.key_pressed(key));
         let dy = press(Key::ArrowDown) as isize - press(Key::ArrowUp) as isize;
         let dx = press(Key::ArrowRight) as isize - press(Key::ArrowLeft) as isize;
-        let accept = press(Key::Enter);
+        let accept = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
         let mut close = false;
         // The pad cursor owns actions. Native button focus must not also send on Enter.
-        if !editing {
+        if !editing && self.panel.mode != Mode::Type {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -237,7 +249,10 @@ impl ChatUi {
                 Mode::History if self.reply_target.is_some() => self.reply_target = None,
                 Mode::History => close = true,
                 Mode::Confirm => self.discard_draft(),
-                _ => self.mode(Mode::History),
+                Mode::Type => {
+                    ctx.memory_mut(|m| m.stop_text_input());
+                    self.mode(Mode::History);
+                }
             }
         } else if let Some(at) = self.panel.chip {
             if dy < 0 {
@@ -346,45 +361,40 @@ impl ChatUi {
                         }
                     }
                     Mode::Type => {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.text)
-                                .hint_text("Message")
-                                .char_limit(1000)
-                                .desired_width(f32::INFINITY),
-                        );
-                        self.panel.cursor = navigate(self.panel.cursor, 8, KEYS.len() + 1, dx, dy);
-                        let width = (ui.available_width() - 7. * ui.spacing().item_spacing.x) / 8.;
-                        for row in 0..4 {
-                            ui.horizontal(|ui| {
-                                for i in row * 8..row * 8 + 8 {
-                                    let ch = KEYS[i];
-                                    let label = match ch {
-                                        ' ' => "_".into(),
-                                        '⌫' => "<".into(),
-                                        _ => ch.to_string(),
-                                    };
-                                    if tapped(ui, i, &label, width, self.panel.cursor)
-                                        || enter && i == self.panel.cursor
-                                    {
-                                        if ch == '⌫' {
-                                            self.text.pop();
-                                        } else if self.text.chars().count() < 1000 {
-                                            self.text.push(ch);
-                                        }
-                                    }
+                        // The host maps pad navigation to egui keys. Do not also move the caret.
+                        let pad = self.gamepad.then(|| {
+                            ctx.input_mut(|i| {
+                                for key in [
+                                    Key::ArrowUp,
+                                    Key::ArrowDown,
+                                    Key::ArrowLeft,
+                                    Key::ArrowRight,
+                                    Key::Enter,
+                                ] {
+                                    i.consume_key(egui::Modifiers::NONE, key);
                                 }
                             });
-                        }
-                        if (tapped(
-                            ui,
-                            32,
-                            "Review message",
-                            ui.available_width(),
-                            self.panel.cursor,
-                        ) || enter && self.panel.cursor == 32
-                            || press(Key::F9))
-                            && !self.text.trim().is_empty()
-                        {
+                            Pad {
+                                horizontal: dx as i32,
+                                vertical: dy as i32,
+                                select: enter,
+                                erase: press(Key::F8),
+                                shift: press(Key::F9),
+                            }
+                        });
+                        let review = ui
+                            .push_id(("chat-keyboard", peer), |ui| {
+                                self.panel.keyboard.show(
+                                    ui,
+                                    &mut self.text,
+                                    "Message",
+                                    1000,
+                                    "Review",
+                                    pad,
+                                )
+                            })
+                            .inner;
+                        if review && !self.text.trim().is_empty() {
                             self.mode(Mode::Confirm);
                         }
                     }
@@ -429,10 +439,8 @@ impl ChatUi {
 
 #[test]
 fn keyboard_and_shortcuts_reach_each_action() {
-    for col in 0..8 {
-        assert_eq!(navigate(24 + col, 8, 33, 0, 1), 32);
-    }
-    assert_eq!(navigate(0, 8, 33, -1, 0), 0);
+    assert_eq!(navigate(0, 1, 3, -1, 0), 0);
+    assert_eq!(navigate(2, 1, 3, 1, 0), 2);
     assert_ne!(phrases(true, true), phrases(false, true));
     assert_ne!(phrases(false, false), phrases(false, true));
 }
@@ -566,5 +574,89 @@ fn switching_input_preserves_drafts_and_keyboard_submit_checks_the_recipient() -
     );
     assert_eq!(chat.status, "Not a confirmed friend");
     assert_eq!(chat.text, "Hello!");
+    Ok(())
+}
+
+#[test]
+fn shared_keyboard_edits_before_review_without_sending() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = Controller::start(buddy_net::social::Store::at(tmp.path().join("social")))?;
+    for size in [egui::vec2(1280., 800.), egui::vec2(720., 412.)] {
+        let ctx = egui::Context::default();
+        let mut chat = ChatUi {
+            inline: true,
+            gamepad: true,
+            ..Default::default()
+        };
+        chat.open("fixture".into(), "Example".into());
+        chat.text = "Hi".into();
+        let frame = |chat: &mut ChatUi, key: Option<Key>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            if let Some(key) = key {
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            ctx.run(raw, |ctx| {
+                chat.conversation(ctx, &c, "fixture", "Example", &Theme::default(), &[])
+            })
+        };
+        let _ = frame(&mut chat, None);
+        let _ = frame(&mut chat, Some(Key::Enter));
+        assert!(chat.typing());
+        assert_eq!(chat.text, "Hi");
+        let _ = frame(&mut chat, None);
+        let out = frame(&mut chat, None);
+        for label in ["q", "·", "←", "→", "Review"] {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+                if t.galley.text()==label && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))),
+                "Missing or clipped {label} at {size:?}");
+        }
+        for key in [Key::ArrowRight, Key::F9, Key::Enter] {
+            let _ = frame(&mut chat, Some(key));
+        }
+        assert_eq!(chat.text, "HiW");
+        let _ = frame(&mut chat, Some(Key::F8));
+        assert_eq!(chat.text, "Hi");
+        for key in [
+            Key::ArrowLeft,
+            Key::ArrowUp,
+            Key::ArrowUp,
+            Key::ArrowLeft,
+            Key::Enter,
+        ] {
+            let _ = frame(&mut chat, Some(key));
+        }
+        assert!(chat.panel.mode == Mode::Confirm);
+        assert!(chat.status.is_empty());
+        assert_eq!(chat.text, "Hi");
+        let _ = frame(&mut chat, Some(Key::ArrowRight));
+        let _ = frame(&mut chat, Some(Key::Enter));
+        assert!(chat.typing());
+        let _ = frame(&mut chat, None);
+        let _ = frame(&mut chat, Some(Key::Enter));
+        assert_eq!(chat.text, "Hiq");
+        chat.gamepad = false;
+        let _ = frame(&mut chat, Some(Key::ArrowLeft));
+        assert!(chat.typing());
+        chat.gamepad = true;
+        let _ = frame(&mut chat, Some(Key::Enter));
+        assert_eq!(chat.text, "Hiqq");
+        let _ = frame(&mut chat, Some(Key::F8));
+        let _ = frame(&mut chat, Some(Key::F8));
+        assert_eq!(chat.text, "Hq");
+        let _ = frame(&mut chat, Some(Key::Escape));
+        assert!(chat.panel.in_history());
+        assert_eq!(chat.text, "Hq");
+    }
     Ok(())
 }
