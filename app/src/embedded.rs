@@ -57,28 +57,39 @@ fn notification_support(plugin: &Installed) -> bool {
         .and_then(|bytes| serde_json::from_slice::<Capability>(&bytes).ok())
         .is_some_and(|c| c.version == 1)
 }
-fn dota_background_support(dir: &std::path::Path, id: &str, linux: bool) -> bool {
+fn dota_background_support(dir: &std::path::Path, id: &str, linux: bool, windows: bool) -> bool {
     let marker = dir.join("buddy-background-v1");
-    linux && id == "dota2"
+    (linux || windows) && id == "dota2"
         && marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 64)
-        && std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "dota-vulkan")
+        && std::fs::read_to_string(&marker).is_ok_and(|s| {
+            (linux && s.trim() == "dota-vulkan")
+                || (windows && s.trim() == "dota-vulkan-windows-v1")
+        })
 }
 
 #[test]
-fn background_lifecycle_requires_the_explicit_linux_dota_capability() {
+fn background_lifecycle_requires_the_explicit_platform_dota_capability() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(!dota_background_support(dir.path(), "dota2", true));
-    std::fs::write(dir.path().join("buddy-background-v1"), "dota-vulkan\n").unwrap();
-    assert!(dota_background_support(dir.path(), "dota2", true));
-    assert!(!dota_background_support(dir.path(), "dota2", false));
-    assert!(!dota_background_support(dir.path(), "ravenswatch", true));
-    std::fs::write(dir.path().join("buddy-background-v1"), "unknown").unwrap();
-    assert!(!dota_background_support(dir.path(), "dota2", true));
+    let marker = dir.path().join("buddy-background-v1");
+    assert!(!dota_background_support(dir.path(), "dota2", true, false));
+    assert!(!dota_background_support(dir.path(), "dota2", false, true));
+    std::fs::write(&marker, "dota-vulkan\n").unwrap();
+    assert!(dota_background_support(dir.path(), "dota2", true, false));
+    assert!(!dota_background_support(dir.path(), "dota2", false, true));
+    assert!(!dota_background_support(dir.path(), "ravenswatch", true, false));
+    std::fs::write(&marker, "dota-vulkan-windows-v1\n").unwrap();
+    assert!(dota_background_support(dir.path(), "dota2", false, true));
+    assert!(!dota_background_support(dir.path(), "dota2", true, false));
+    assert!(!dota_background_support(dir.path(), "dota2", false, false));
+    assert!(!dota_background_support(dir.path(), "ravenswatch", false, true));
+    std::fs::write(&marker, "unknown").unwrap();
+    assert!(!dota_background_support(dir.path(), "dota2", true, false));
+    assert!(!dota_background_support(dir.path(), "dota2", false, true));
 }
 
 pub struct Preview {
     pub native: bool,
-    /// A Linux Dota child advertises its independent, idle-service lifecycle.
+    /// A supported Dota child advertises its independent, idle-service lifecycle.
     pub background: bool,
     shared: bool,
     network: bool,
@@ -115,6 +126,10 @@ impl Drop for Preview {
     }
 }
 impl Preview {
+    pub fn wants_keyboard(&self) -> bool {
+        self.frame.as_ref().is_some_and(|frame| frame.wants_keyboard)
+    }
+
     /// Explicit tray exit lets the subprocess persist and release its bridge.
     pub fn shutdown(self) -> bool {
         let _ = self.tx.send(Request::Exit);
@@ -139,7 +154,8 @@ impl Preview {
     ) -> anyhow::Result<Self> {
         let config = window(plugin);
         let native = config.is_some();
-        let background = dota_background_support(&plugin.dir, &plugin.manifest.id, cfg!(target_os = "linux"));
+        let background = shared_path.is_none() && replay.is_none()
+            && dota_background_support(&plugin.dir, &plugin.manifest.id, cfg!(target_os = "linux"), cfg!(windows));
         let shared = config.as_ref().is_some_and(|w| w.shared_settings);
         let network = shared && config.as_ref().is_some_and(|w| w.network_host_v1);
         let notifications = notification_support(plugin);
