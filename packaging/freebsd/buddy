@@ -1,0 +1,26 @@
+#!/bin/sh
+# PROVIDE: buddy
+# REQUIRE: NETWORKING LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+name=buddy
+rcvar=buddy_enable
+load_rc_config "$name"
+: ${buddy_enable:=NO}
+: ${buddy_archive:=/var/db/buddy}
+: ${buddy_port:=8090}
+pidfile=/var/run/buddy.pid
+command=/usr/sbin/daemon
+procname=/usr/local/bin/buddy-server
+command_args="-p $pidfile -u buddy -f $procname serve"
+start_precmd=buddy_prepare
+buddy_prepare()
+{
+    umask 077
+    if [ ! -e "$buddy_archive" ]; then
+        install -d -o buddy -g buddy -m 700 "$buddy_archive" || return 1
+    fi
+    export BUDDY_ARCHIVE="$buddy_archive" BUDDY_PORT="$buddy_port"
+}
+run_rc_command "$1"

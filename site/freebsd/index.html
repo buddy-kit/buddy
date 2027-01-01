@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buddy Server for FreeBSD · Preview</title>
+<link rel="icon" href="../grimoire.png">
+<style>
+:root{color-scheme:dark;background:#101713;color:#edf4e9;font:17px/1.6 system-ui,sans-serif}
+body{max-width:48rem;margin:auto;padding:2rem max(1.1rem,4vw) 5rem}
+a{color:#b4edb9;text-underline-offset:.2em}header a{display:flex;align-items:center;gap:.7rem;font-size:1.55rem;font-weight:800;text-decoration:none}
+img{border-radius:8px}h1{font-size:clamp(2rem,6vw,3rem);line-height:1.08;letter-spacing:-.04em}
+h2{border-top:1px solid #37533f;margin-top:2rem;padding-top:1.4rem;line-height:1.2}
+pre{overflow:auto;background:#18251e;padding:1rem;border:1px solid #37533f;border-radius:.65rem}
+code{font: .9rem/1.6 ui-monospace,monospace;color:#d4ffcc}
+small{font-weight:700;color:#d4ffaf;letter-spacing:.08em;text-transform:uppercase}
+</style></head>
+<body><header><a href="../"><img src="../grimoire.png" alt="" width="44" height="44">buddy.</a></header>
+<main><h1>Buddy Server for FreeBSD</h1>
+<small>Release candidate · FreeBSD 15 · amd64 and arm64</small>
+<p>Keep a private archive of finished Ravenswatch runs. Pair a gaming device or import recordings, then open the desktop Run History and replay timeline in your browser. The browser runs egui using WebAssembly. The server needs no display or game installation.</p>
+<p>This preview is read-only in the browser. Edit builds, restore saves and manage Social in the desktop app. A paired device can supply artwork privately. Packages contain no game artwork.</p>
+<h2>1. Add the signed repository</h2>
+<p>Run the following as root in <code>sh</code> on FreeBSD 15. Check the key fingerprint before installing. The repository tracks release candidates. The newest three complete versions remain in each repository’s <code>All</code> directory.</p>
+<pre><code>(
+set -eu
+test "$(uname -r | cut -d. -f1)" = 15
+arch=$(uname -m)
+case "$arch" in
+  amd64) sha=0b0e7b27f9a905582bf117d5c0153e756c89a7f766e08a107d7de212403ab527 ;;
+  arm64) sha=f49c0bca36d54e73a45a0ca7cdebe4f9451f3a20e1118c6ad54d2685e1cdb99f ;;
+  *) exit 1 ;;
+esac
+base=https://buddy-kit.github.io/freebsd
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+fetch -o "$tmp" "$base/$arch.pub"
+test "$(sha256 -q "$tmp")" = "$sha"
+mkdir -p /usr/local/etc/pkg/repos /usr/local/etc/pkg/keys
+install -m 644 "$tmp" /usr/local/etc/pkg/keys/buddy.pub
+cat &gt; /usr/local/etc/pkg/repos/Buddy.conf &lt;&lt;CONF
+Buddy: {
+  url: "$base/$arch",
+  enabled: yes,
+  signature_type: "pubkey",
+  pubkey: "/usr/local/etc/pkg/keys/buddy.pub"
+}
+CONF
+pkg update -f -r Buddy
+pkg install -r Buddy buddy-server
+)</code></pre>
+<h2>2. Start the private archive</h2>
+<p>The service creates <code>/var/db/buddy</code> for the service account. To use a different location, set <code>buddy_archive</code> with sysrc before starting. Use a private directory owned by buddy with mode 0700. Set <code>BUDDY_ARCHIVE</code> to the same absolute path for CLI commands.</p>
+<pre><code>sysrc buddy_enable=YES
+service buddy start
+su -m buddy -c '/usr/local/bin/buddy-server status'
+su -m buddy -c '/usr/local/bin/buddy-server password'</code></pre>
+<p>Open <a href="http://127.0.0.1:8090/">http://127.0.0.1:8090/</a> on the server or through an SSH local port forward to that address. Sign in as <code>buddy</code> with the printed password. Keep the password private. HTTP listens on loopback only. Keep it behind a secure tunnel.</p>
+<h2>3. Add recordings</h2>
+<pre><code>su -m buddy -c '/usr/local/bin/buddy-server pair'
+su -m buddy -c '/usr/local/bin/buddy-server list'</code></pre>
+<p>Enter the one-time code in Buddy’s device pairing screen, verify the requesting device and type <code>yes</code> in the terminal. Pair only devices you own. To stop sharing, run <code>buddy-server revoke ID</code> as the service account. Previously archived recordings stay on disk.</p>
+<p>To import local recordings, give the service account read access to the files and run <code>buddy-server import /path/to/recordings/run-*.jsonl.zst</code> as that account. The server checks each archive before saving it. The browser refreshes its list every 30 seconds.</p>
+<h2>4. Update</h2>
+<pre><code>service buddy stop
+pkg upgrade -r Buddy buddy-server
+service buddy start</code></pre>
+<p>Keep the archive directory and device identity across upgrades. Back up the entire private directory before changing versions.</p>
+<p><a href="https://github.com/buddy-kit/buddy/releases">Preview downloads</a> · <a href="https://github.com/buddy-kit/mod-ravenswatch/issues/196">Server roadmap</a></p>
+</main></body></html>
