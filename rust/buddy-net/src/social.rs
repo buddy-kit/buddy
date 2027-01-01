@@ -648,7 +648,8 @@ enum Command {
     Rename(String),
     Invisible(bool),
     Chat(String, chat::Payload),
-    Download(String, chat::ShareCard),
+    Download(String, chat::ShareCard, Arc<std::sync::atomic::AtomicU8>),
+    CancelDownload,
     #[cfg(test)]
     Arm(Published),
     #[cfg(test)]
@@ -693,7 +694,8 @@ impl Controller {
                         let (net, incoming) =
                             Transport::open_protocol(&worker_store.0, PROTOCOL, "buddy-social")
                                 .await?;
-                        let avatar_worker = tokio::spawn(host_avatar::run(worker_store.clone()));
+                        let private_service = host_avatar::Service::host(worker_store.clone(),net.clone())?;
+                        let avatar_worker = tokio::spawn(host_avatar::run(private_service.clone()));
                         let result = run(
                             worker_store,
                             net,
@@ -701,6 +703,7 @@ impl Controller {
                             commands,
                             output.clone(),
                             results,
+                            Some(private_service),
                         )
                         .await;
                         avatar_worker.abort();
@@ -757,13 +760,36 @@ impl Controller {
         );
         self.store.chat().history(peer)
     }
+    /// Private, same-account markers. No public receipt or timestamp is sent.
+    pub fn chat_read_ids(&self, peer:&str)->Result<BTreeSet<String>> {
+        let _lock=self.store.lock()?;
+        ensure!(self.store.eligible()? && self.store.roster()?.friends.contains_key(peer),"Not a confirmed friend");
+        self.store.chat().read_markers(peer)
+    }
+    pub fn mark_chat_read(&self,peer:&str,ids:&BTreeSet<String>)->Result<()> {
+        let _lock=self.store.lock()?;
+        ensure!(self.store.eligible()? && self.store.roster()?.friends.contains_key(peer),"Not a confirmed friend");
+        self.store.chat().mark_read(peer,ids)
+    }
     pub fn download_share(&self, peer: String, card: chat::ShareCard) -> Result<()> {
+        self.download_tracked(peer, card, Default::default())
+    }
+    pub fn download_tracked(
+        &self,
+        peer: String,
+        card: chat::ShareCard,
+        progress: Arc<std::sync::atomic::AtomicU8>,
+    ) -> Result<()> {
         ensure!(
             self.store.friends()?.contains_key(&peer),
             "Not a confirmed friend"
         );
         card.validate()?;
-        self.send(Command::Download(peer, card))
+        self.send(Command::Download(peer, card, progress))
+    }
+    pub fn cancel_download(&self)->Result<()> {self.send(Command::CancelDownload)}
+    pub fn download_worker_alive(&self) -> bool {
+        !self.tx.is_closed()
     }
     pub fn take_downloaded_share(&self) -> Option<Downloaded> {
         self.downloaded.lock().unwrap().pop_front()
@@ -810,6 +836,8 @@ enum Call {
     ShareChunk {
         recording_ref: String,
         offset: u64,
+        #[serde(default)]
+        wide: bool,
         proof: profile::Proof,
     },
 }
@@ -1006,6 +1034,7 @@ impl Inbox {
             Call::ShareChunk {
                 recording_ref,
                 offset,
+                wide,
                 proof,
             } => {
                 if !store.friends()?.contains_key(&id) {
@@ -1015,7 +1044,7 @@ impl Inbox {
                 Ok(Reply::ShareChunk(
                     store
                         .chat()
-                        .serve_share_chunk(&id, &recording_ref, offset, true)?,
+                        .serve_range(&id, &recording_ref, offset, true, wide)?,
                     store.proof()?,
                 ))
             }
@@ -1046,7 +1075,7 @@ enum Event {
     Forwarded(Result<()>),
     Renamed(Result<()>),
     Invisible(Result<()>),
-    Downloaded(Downloaded),
+    Downloaded(Downloaded, Arc<std::sync::atomic::AtomicU8>),
     Removed,
 }
 async fn ask(net: &Transport, id: &str, call: &Call) -> Result<Reply> {
@@ -1208,6 +1237,7 @@ async fn download_recording(
     net: Transport,
     id: String,
     card: chat::ShareCard,
+    progress: Arc<std::sync::atomic::AtomicU8>,
 ) -> Result<PathBuf> {
     ensure!(store.friends()?.contains_key(&id), "Not a confirmed friend");
     if let Some(path) = store.chat().cached_share(&id, &card, true)? {
@@ -1218,6 +1248,8 @@ async fn download_recording(
         "Open unavailable recording on controlling device"
     );
     let mut download = store.chat().begin_download(&id, &card, true)?;
+    // Old senders ignore wide. Probe once and infer the negotiated stride from the first reply.
+    let mut stride = chat::WIDE_BYTES;
     while download.offset() < card.size_bytes {
         ensure!(
             store.authoritative()? && store.friends()?.contains_key(&id),
@@ -1225,8 +1257,8 @@ async fn download_recording(
         );
         let route = store.route(&id)?;
         let mut jobs = JoinSet::new();
-        for i in 0..4u64 {
-            let offset = download.offset() + i * chat::SHARE_CHUNK_BYTES as u64;
+        for i in 0..if download.offset() == 0 { 1u64 } else { 4 } {
+            let offset = download.offset() + i * stride as u64;
             if offset >= card.size_bytes {
                 break;
             }
@@ -1235,19 +1267,23 @@ async fn download_recording(
             let proof = store.proof()?;
             let net = net.clone();
             jobs.spawn(async move {
-                let reply = timeout(
-                    Duration::from_secs(45),
-                    ask(
-                        &net,
-                        &route,
-                        &Call::ShareChunk {
-                            recording_ref,
-                            offset,
-                            proof,
-                        },
-                    ),
-                )
-                .await??;
+                let request = serde_json::to_vec(&Call::ShareChunk {
+                    recording_ref,
+                    offset,
+                    proof,
+                    wide: stride == chat::WIDE_BYTES,
+                })?;
+                let fetch = || {
+                    timeout(
+                        Duration::from_secs(10),
+                        net.request_bounded(&route, request.clone(), crate::RANGE_REPLY),
+                    )
+                };
+                let bytes = match fetch().await {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => fetch().await.context("Download timed out. Retry")??,
+                };
+                let reply: Reply = serde_json::from_slice(&bytes)?;
                 let Reply::ShareChunk(chunk, proof) = reply else {
                     bail!("Friend did not provide recording chunk");
                 };
@@ -1267,7 +1303,14 @@ async fn download_recording(
                 "Recording access revoked"
             );
             store.accept_route(&id, proof)?;
-            download.append(chunk)?;
+            if download.offset() == 0 && chunk.bytes_hex.len() == 2 * chat::SHARE_CHUNK_BYTES {
+                stride = chat::SHARE_CHUNK_BYTES;
+            }
+            download.append_with_limit(chunk, stride)?;
+            progress.store(
+                (download.offset() * 100 / card.size_bytes).min(99) as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
     download.finish()
@@ -1312,6 +1355,7 @@ async fn run(
     mut commands: mpsc::Receiver<Command>,
     state: Arc<Mutex<Snapshot>>,
     downloaded: Arc<Mutex<std::collections::VecDeque<Downloaded>>>,
+    private_service:Option<host_avatar::Service>,
 ) -> Result<()> {
     let mut inbox = Inbox::new();
     let mut jobs = JoinSet::<Event>::new();
@@ -1326,12 +1370,13 @@ async fn run(
     let mut attempted = BTreeMap::<String, Instant>::new();
     let mut sending = std::collections::BTreeSet::<String>::new();
     let mut downloading = false;
+    let mut download_cancel=None::<tokio_util::sync::CancellationToken>;
     publish_state(&store, &inbox, busy, &status, &state);
     loop {
         tokio::select! {
             cmd=commands.recv()=>{
                 let Some(cmd)=cmd else{break;};
-                if !store.authoritative()?&&!matches!(&cmd,Command::Chat(..)|Command::Download(..)|Command::Rename(..)|Command::Invisible(..)){if let Command::Submit(_, tx) = cmd { let _ = tx.send(SubmissionProgress::Complete(Err("Use controlling device".into()))); } publish_state(&store,&inbox,false,"Use controlling device",&state);continue;}
+                if !store.authoritative()?&&!matches!(&cmd,Command::Chat(..)|Command::Download(..)|Command::CancelDownload|Command::Rename(..)|Command::Invisible(..)){if let Command::Submit(_, tx) = cmd { let _ = tx.send(SubmissionProgress::Complete(Err("Use controlling device".into()))); } publish_state(&store,&inbox,false,"Use controlling device",&state);continue;}
                 match cmd{
                     #[cfg(test)]
                     Command::Arm(invite)=>inbox.arm(invite),
@@ -1414,14 +1459,42 @@ async fn run(
                         let confirmed=store.friends()?.contains_key(&id);
                         match store.chat().queue(&id,payload,confirmed){Ok(_)=>{status="Message queued".into();refresh_at=Instant::now();},Err(e)=>status=e.to_string()}
                     }
-                    Command::Download(id,card)=>{
+                    Command::Download(id,card,progress)=>{
                         if downloading{status="Recording download already running".into();continue;}
                         downloading=true;status="Downloading recording".into();
                         let store=store.clone();let net=net.clone();
+                        let private=private_service.clone();
+                        let cancel=tokio_util::sync::CancellationToken::new();
+                        download_cancel=Some(cancel.clone());
                         jobs.spawn(async move{
-                            let result=download_recording(store,net,id,card.clone()).await.map(|path|(card,path)).map_err(|e|e.to_string());
-                            Event::Downloaded(result)
+                            let result=match timeout(Duration::from_secs(240),async{
+                                if store.authoritative()? {
+                                    let direct=tokio::select!{
+                                        biased;
+                                        _=cancel.cancelled()=>Err(anyhow::anyhow!("Download cancelled")),
+                                        result=download_recording(store,net,id.clone(),card.clone(),progress.clone())=>result,
+                                    };
+                                    match direct {
+                                        Ok(path)=>Ok(path),
+                                        Err(error) if !cancel.is_cancelled() && private.as_ref().is_some_and(|p|p.has_paired_devices())=>{
+                                            private.unwrap().download_private(id,card.clone(),progress.clone(),cancel).await
+                                                .with_context(||format!("Direct recording failed: {error}"))
+                                        }
+                                        Err(error)=>Err(error),
+                                    }
+                                } else {
+                                    private.context("Own device service unavailable")?
+                                        .download_private(id,card.clone(),progress.clone(),cancel).await
+                                }
+                            }).await{
+                                Ok(r)=>r.map(|path|(card,path)).map_err(|e|e.to_string()),
+                                Err(_)=>Err("Download timed out. Retry".into()),
+                            };
+                            Event::Downloaded(result,progress)
                         });
+                    }
+                    Command::CancelDownload=>{
+                        if let Some(cancel)=&download_cancel {cancel.cancel();status="Cancelling recording".into();}
                     }
                 }
             }
@@ -1451,10 +1524,10 @@ async fn run(
                     Event::Forwarded(result)=>{status=match result{Ok(())=>"Message queued on controlling device".into(),Err(e)=>e.to_string()};}
                     Event::Renamed(result)=>{status=match result{Ok(())=>"Name updated on controlling device".into(),Err(e)=>e.to_string()};}
                     Event::Invisible(result)=>{forwarding_visibility=false;status=match result{Ok(())=>"Visibility updated".into(),Err(e)=>e.to_string()};}
-                    Event::Downloaded(result)=>{
-                        downloading=false;
+                    Event::Downloaded(result,progress)=>{
+                        downloading=false;download_cancel=None;
                         status=if result.is_ok(){"Recording ready".into()}else{"Recording download failed".into()};
-                        let mut out=downloaded.lock().unwrap();if out.len()>=4{out.pop_front();}out.push_back(result);
+                        let mut out=downloaded.lock().unwrap();if out.len()>=4{out.pop_front();}out.push_back(result);drop(progress);
                     }
                     Event::Removed=>{},
                 }
@@ -1929,6 +2002,153 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn range_download_loopback() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let a = Store::at(tmp.path().join("a"));
+        let b = Store::at(tmp.path().join("b"));
+        a.rename("Sender")?;
+        b.rename("Receiver")?;
+        let (aid, bid) = (a.id()?, b.id()?);
+        let routes = MemoryLookup::new();
+        let (at, ar) = crate::loopback::open(crate::identity(&a.0)?, routes.clone()).await?;
+        let (bt, br) = crate::loopback::open(crate::identity(&b.0)?, routes.clone()).await?;
+        let (ac, aj) = start_local(a.clone(), at, ar)?;
+        let (bc, bj) = start_local(b.clone(), bt, br)?;
+        ac.send(Command::Arm(Published {
+            code: "ABCD-1234".into(),
+            expires: invites::now() + 60,
+        }))?;
+        wait(|| ac.snapshot().invite.is_some()).await?;
+        bc.send(Command::SubmitResolved(a.route_id()?, "ABCD-1234".into()))?;
+        wait(|| ac.snapshot().incoming.is_some()).await?;
+        ac.answer(ac.snapshot().incoming.unwrap(), true)?;
+        wait(|| {
+            bc.snapshot().friends.contains_key(&aid) && ac.snapshot().friends.contains_key(&bid)
+        })
+        .await?;
+        // Actual bytes remain lazy until explicit View, then are cached.
+        let export = tmp.path().join("export");
+        fs::create_dir_all(&export)?;
+        let source = export.join("recording.bin");
+        let bytes = if let Some(path) = std::env::var_os("BUDDY_TEST_MATCH") {
+            fs::read(path)?
+        } else {
+            vec![17u8; chat::WIDE_BYTES * 5 + 13]
+        };
+        let start = Instant::now();
+        fs::write(&source, &bytes)?;
+        let card = if let Some(file) = std::env::var_os("BUDDY_TEST_OFFER") {
+            // Exercise the real plugin offer, including its inventory extension.
+            let mut offer: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+            let mut cells = Vec::new();
+            for cell in offer["cells"].as_array_mut().context("missing cells")? {
+                let png: Option<Vec<u8>> = serde_json::from_value(cell["icon_png"].take())?;
+                cells.push(chat::ShareCell {
+                    label: serde_json::from_value(cell["label"].take())?,
+                    value: serde_json::from_value(cell["value"].take())?,
+                    tooltip: cell["tooltip"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    icon_key: None,
+                    icon_png_hex: png
+                        .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect()),
+                });
+            }
+            a.chat().stage_share_with_inventory(
+                &export,
+                &source,
+                "dota2".into(),
+                serde_json::from_value(offer["format"].take())?,
+                serde_json::from_value(offer["title"].take())?,
+                serde_json::from_value(offer["stats"].take())?,
+                cells,
+                serde_json::from_value(offer["accent"].take())?,
+                serde_json::from_value(offer["series"].take())?,
+                serde_json::from_value(offer["inventory"].take())?,
+            )?
+        } else {
+            a.chat().stage_share_with_inventory(
+                &export,
+                &source,
+                "ravenswatch".into(),
+                "native".into(),
+                "Test recording".into(),
+                vec![],
+                vec![],
+                None,
+                vec![chat::ShareSeries {
+                    label: "GPM".into(),
+                    unit: "gold/min".into(),
+                    points: vec![(0, 100), (5000, 200)],
+                }],
+                Some(chat::InventoryTimeline {
+                    items: vec!["Boots".into()],
+                    icons: BTreeMap::new(),
+                    changes: vec![(0, 0, Some(0))],
+                }),
+            )?
+        };
+        eprintln!(
+            "complete card JSON {} bytes",
+            serde_json::to_vec(&card)?.len()
+        );
+        eprintln!("stage {:?} {}", start.elapsed(), bytes.len());
+        let start = Instant::now();
+        ac.send_chat(bid.clone(), chat::Payload::Share(card.clone()))?;
+        wait(|| {
+            bc.chat_history(&aid).is_ok_and(|v| {
+                v.iter()
+                    .any(|m| m.payload == chat::Payload::Share(card.clone()))
+            })
+        })
+        .await?;
+        assert!(b.chat().cached_share(&aid, &card, true)?.is_none());
+        eprintln!("card {:?}", start.elapsed());
+        // A missing grant must terminate the request without poisoning the subsequent View.
+        let mut wrong = card.clone();
+        wrong.recording_ref = "0123456789abcdef0123456789abcdef".into();
+        bc.download_share(aid.clone(), wrong)?;
+        assert!(downloaded(&bc).await.is_err());
+        let progress = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        bc.download_tracked(aid.clone(), card.clone(), progress.clone())?;
+        let start = Instant::now();
+        let (got, path) = downloaded(&bc).await?;
+        eprintln!("download {:?}", start.elapsed());
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 99);
+        assert_eq!(got, card);
+        assert_eq!(fs::read(&path)?, bytes);
+        drop(ac);
+        aj.await??;
+        // Sender is closed; repeated View can only succeed locally.
+        bc.download_share(aid.clone(), card.clone())?;
+        let start = Instant::now();
+        let (_, again) = downloaded(&bc).await?;
+        eprintln!("cache {:?}", start.elapsed());
+        assert_eq!(again, path);
+        // No cache for this ref. The disconnected sender must yield a terminal error.
+        let mut offline = card.clone();
+        offline.recording_ref = "fedcba9876543210fedcba9876543210".into();
+        bc.download_share(aid.clone(), offline)?;
+        let start = Instant::now();
+        timeout(Duration::from_secs(26), async {
+            loop {
+                if let Some(result) = bc.take_downloaded_share() {
+                    assert!(result.is_err());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        eprintln!("offline terminal {:?}", start.elapsed());
+        bc.download_share(aid.clone(), card)?;
+        assert_eq!(downloaded(&bc).await?.1, path);
+        drop(bc);
+        bj.await??;
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn friend_profile_survives_private_handoff_and_chat() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let a = Store::at(tmp.path().join("a"));
@@ -2017,7 +2237,7 @@ mod tests {
         let export = tmp.path().join("export");
         fs::create_dir_all(&export)?;
         let source = export.join("recording.bin");
-        let bytes = vec![17u8; chat::SHARE_CHUNK_BYTES * 5 + 13];
+        let bytes = vec![17u8; chat::WIDE_BYTES * 5 + 13];
         fs::write(&source, &bytes)?;
         let card = a2.chat().stage_share_with_inventory(
             &export,
@@ -2093,6 +2313,7 @@ mod tests {
             commands,
             state.clone(),
             downloaded.clone(),
+            None,
         ));
         Ok((
             Controller {

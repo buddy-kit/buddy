@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "buddy"
-version = "0.4.1"
+version = "0.4.2-rc1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -441,6 +441,7 @@ dependencies = [
 name = "buddy-plugin-api"
 version = "0.2.0-rc1"
 dependencies = [
+ "buddy-widgets",
  "dk2b-overlay-wire",
  "egui",
  "objc2 0.6.5",

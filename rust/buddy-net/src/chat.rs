@@ -20,7 +20,10 @@ const MAX_STORE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WIRE_BYTES: usize = 24 * 1024;
 const MAX_INVENTORY_BYTES: usize = 8 * 1024;
 const MAX_CARD_BYTES: usize = MAX_WIRE_BYTES + MAX_INVENTORY_BYTES;
+#[path = "chat_replica.rs"]
+pub(crate) mod replication;
 pub const MAX_SHARE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const WIDE_BYTES: usize = 48 * SHARE_CHUNK_BYTES;
 pub const SHARE_CHUNK_BYTES: usize = 12 * 1024;
 
 fn printable(s: &str, bytes: usize, chars: usize) -> bool {
@@ -419,9 +422,15 @@ impl Download {
             chunk.recording_ref == self.card.recording_ref && chunk.offset == self.offset,
             "Unexpected recording chunk"
         );
-        let bytes = unhex(&chunk.bytes_hex, SHARE_CHUNK_BYTES)?;
-        let expected =
-            (self.card.size_bytes.saturating_sub(self.offset)).min(SHARE_CHUNK_BYTES as u64);
+        self.append_with_limit(chunk, SHARE_CHUNK_BYTES)
+    }
+    pub(crate) fn append_with_limit(&mut self, chunk: ShareChunk, limit: usize) -> Result<()> {
+        ensure!(
+            chunk.recording_ref == self.card.recording_ref && chunk.offset == self.offset,
+            "Unexpected recording chunk"
+        );
+        let bytes = unhex(&chunk.bytes_hex, limit)?;
+        let expected = (self.card.size_bytes.saturating_sub(self.offset)).min(limit as u64);
         ensure!(
             expected > 0 && bytes.len() as u64 == expected,
             "Invalid recording chunk length"
@@ -918,6 +927,22 @@ impl Store {
         offset: u64,
         is_confirmed_friend: bool,
     ) -> Result<ShareChunk> {
+        self.serve_range(
+            authenticated_peer,
+            recording_ref,
+            offset,
+            is_confirmed_friend,
+            false,
+        )
+    }
+    pub(crate) fn serve_range(
+        &self,
+        authenticated_peer: &str,
+        recording_ref: &str,
+        offset: u64,
+        is_confirmed_friend: bool,
+        wide: bool,
+    ) -> Result<ShareChunk> {
         ensure!(is_confirmed_friend, "Not a confirmed friend");
         let peer = canonical_id(authenticated_peer)?;
         let _guard = self.lock()?;
@@ -938,7 +963,8 @@ impl Store {
         );
         let mut input = fs::File::open(body)?;
         input.seek(SeekFrom::Start(offset))?;
-        let n = (card.size_bytes - offset).min(SHARE_CHUNK_BYTES as u64) as usize;
+        let n = (card.size_bytes - offset)
+            .min(if wide { WIDE_BYTES } else { SHARE_CHUNK_BYTES } as u64) as usize;
         let mut data = vec![0u8; n];
         input.read_exact(&mut data)?;
         Ok(ShareChunk {
@@ -1178,7 +1204,22 @@ impl Store {
                     .iter_mut()
                     .find(|m| m.id == msg.id && m.direction == msg.direction)
                 {
-                    ensure!(old.wire() == msg.wire(), "Conflicting synchronized message");
+                    // The public legacy card and its optional inventory attachment
+                    // are the same message. A smaller/older replica must not roll
+                    // back a verified extension; competing full extensions fail.
+                    ensure!(old.wire().legacy() == msg.wire().legacy(), "Conflicting synchronized message");
+                    if let (Payload::Share(old_card), Payload::Share(new_card)) =
+                        (&mut old.payload, &msg.payload)
+                    {
+                        match (&old_card.inventory, &new_card.inventory) {
+                            (Some(a), Some(b)) => ensure!(a == b, "Conflicting synchronized inventory"),
+                            (None, Some(b)) => {
+                                old_card.inventory = Some(b.clone());
+                                dirty = true;
+                            }
+                            _ => {}
+                        }
+                    }
                     dirty |= !old.delivered && msg.delivered;
                     old.delivered |= msg.delivered;
                 } else {

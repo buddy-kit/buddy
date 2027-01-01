@@ -871,21 +871,24 @@ impl Social {
                 },
             );
             if let Some(value) = &mut self.drawer.rename {
+                let field_id=egui::Id::new(("social-device-rename",&id));
+                let entering=std::mem::take(&mut self.name_focus);
+                let gate=buddy_widgets::keyboard::before_field(ui.ctx(),field_id,value,entering);
                 let edit = ui.add_sized(
                     [ui.available_width(), 40.],
-                    egui::TextEdit::singleline(value)
+                    egui::TextEdit::singleline(value).id(field_id)
                         .hint_text("Device nickname")
                         .char_limit(64)
                         .vertical_align(egui::Align::Center),
                 );
-                if std::mem::take(&mut self.name_focus) {
-                    edit.request_focus();
-                }
+                if entering { edit.request_focus(); }
+                let config=if local {buddy_widgets::keyboard::Config::name(64)}else{buddy_widgets::keyboard::Config::text(64).cancel_on_back()};
+                let keyboard=buddy_widgets::keyboard::after_field(ui,&edit,value,config,gate);
                 let [cancel, save] = actions(ui, ["Cancel", "Save"]);
-                if cancel {
+                if cancel && !keyboard.active {
                     self.drawer.rename = None;
                     self.error.clear();
-                } else if save || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                } else if !keyboard.active && (save || (keyboard.outcome.is_none() && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) {
                     self.error = err(if local {
                         self.local_store
                             .as_ref()
@@ -1058,24 +1061,26 @@ impl Social {
         }
         rows.push(vec![sync]);
         if self.profile_open {
+            let id=egui::Id::new("social-profile-name");
+            let entering=std::mem::take(&mut self.name_focus);
+            let gate=buddy_widgets::keyboard::before_field(ui.ctx(),id,&mut self.friend_name,entering);
             let edit = ui.add_sized(
                 [w, 40.],
-                egui::TextEdit::singleline(&mut self.friend_name)
+                egui::TextEdit::singleline(&mut self.friend_name).id(id)
                     .vertical_align(egui::Align::Center)
                     .char_limit(64),
             );
-            if std::mem::take(&mut self.name_focus) {
-                edit.request_focus();
-            }
+            if entering {edit.request_focus();}
+            let keyboard=buddy_widgets::keyboard::after_field(ui,&edit,&self.friend_name,buddy_widgets::keyboard::Config::name(64),gate);
             rows.push(vec![edit.clone()]);
             ui.horizontal(|ui| {
                 let size = [(w - ui.spacing().item_spacing.x) / 2., 42.];
                 let cancel = ui.add_sized(size, button("Cancel"));
                 let save = ui.add_sized(size, button("Save name"));
-                if cancel.clicked() {
+                if cancel.clicked() && !keyboard.active {
                     self.profile_open = false;
                 }
-                if save.clicked() || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                if !keyboard.active && (save.clicked() || (keyboard.outcome.is_none() && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
                 {
                     self.save_profile_name();
                 }

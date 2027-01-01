@@ -3,7 +3,12 @@
 //! a short-lived discovery locator and every request/reply. No game grant,
 //! friend roster, public profile ID, account identifier or image is in discovery.
 use super::*;
+use crate::chat::replication as private_chat;
 use crate::replica::DeviceStore;
+#[path = "host_chat.rs"]
+mod host_chat;
+#[path = "host_recording.rs"]
+mod host_recording;
 use iroh::{EndpointId, SecretKey, Signature};
 use mainline::{Dht, MutableItem, SigningKey, async_dht::AsyncDht};
 
@@ -96,12 +101,32 @@ enum Body {
     Record(Option<SharedAvatar>),
     Update(SharedAvatar),
     Ack(Option<AvatarVersion>),
+    Chat(private_chat::Call),
+    ChatReply(private_chat::Reply),
+    Recording(host_recording::Call),
+    RecordingReply(host_recording::Reply),
 }
 impl Body {
+    fn limit(&self) -> usize {
+        if matches!(self, Self::RecordingReply(host_recording::Reply::Range(_))) {
+            crate::RANGE_REPLY
+        } else if matches!(
+            self,
+            Self::Chat(_) | Self::ChatReply(_) | Self::Recording(_) | Self::RecordingReply(_)
+        ) {
+            crate::MAX_BYTES
+        } else {
+            LIMIT
+        }
+    }
     fn validate(&self) -> Result<()> {
         match self {
             Self::VersionReply(Some(v)) | Self::Ack(Some(v)) => v.validate(),
             Self::Record(Some(record)) | Self::Update(record) => record.validate(),
+            Self::Chat(call) => call.validate(),
+            Self::ChatReply(reply) => reply.validate(),
+            Self::Recording(call) => call.validate(),
+            Self::RecordingReply(reply) => reply.validate(),
             _ => Ok(()),
         }
     }
@@ -115,6 +140,11 @@ struct Envelope {
     expiry: u64,
     body: Body,
     signature: Vec<u8>,
+    // Optional negotiation hint only; old parsers ignore it and old signed
+    // avatar bodies remain identical. No data are exchanged before the
+    // signed, mutually authenticated Version response succeeds.
+    #[serde(default)]
+    private_chat: bool,
 }
 impl Envelope {
     fn signed_bytes(&self) -> Result<Vec<u8>> {
@@ -138,10 +168,11 @@ impl Envelope {
             expiry: invites::now() + RPC_TTL,
             body,
             signature: vec![],
+            private_chat: true,
         };
         wire.signature = key.sign(&wire.signed_bytes()?).to_bytes().to_vec();
         ensure!(
-            serde_json::to_vec(&wire)?.len() <= LIMIT,
+            serde_json::to_vec(&wire)?.len() <= wire.body.limit(),
             "Avatar message too large"
         );
         Ok(wire)
@@ -167,10 +198,14 @@ impl Envelope {
 }
 
 #[derive(Clone)]
-struct Service {
+pub(super) struct Service {
     store: Store,
     devices: DeviceStore,
     device_dir: PathBuf,
+    chat_cursors: Arc<Mutex<BTreeMap<String, String>>>,
+    public_net: Option<Transport>,
+    connected: Arc<Mutex<Option<(Transport, AsyncDht)>>>,
+    recording_jobs: Arc<Mutex<host_recording::Jobs>>,
 }
 impl Service {
     fn new(store: Store) -> Result<Self> {
@@ -183,6 +218,10 @@ impl Service {
             store,
             devices: DeviceStore::at(device_dir.clone()),
             device_dir,
+            chat_cursors: Default::default(),
+            public_net: None,
+            connected: Default::default(),
+            recording_jobs: Default::default(),
         })
     }
     fn endpoint_dir(&self) -> Result<PathBuf> {
@@ -209,23 +248,30 @@ impl Service {
         local_route: &str,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        ensure!(data.len() <= LIMIT, "Avatar message too large");
+        ensure!(data.len() <= crate::MAX_BYTES, "Private message too large");
         let req: Envelope = serde_json::from_slice(data)?;
+        ensure!(data.len() <= req.body.limit(), "Private message too large");
         let sender = req.from.clone();
         self.devices.with_trusted_avatar_peer(&sender, || {
             ensure!(self.store.eligible()?, "Profile device revoked");
             let key = self.key()?;
             req.verify(&key.public().to_string(), authenticated_route)?;
             let body = match req.body {
-                Body::Version => {
-                    Body::VersionReply(self.store.shared_avatar()?.map(|record| record.version))
-                }
+                Body::Version => Body::VersionReply(
+                    self.store
+                        .shared_avatar()
+                        .ok()
+                        .flatten()
+                        .map(|record| record.version),
+                ),
                 Body::Fetch => Body::Record(self.store.shared_avatar()?),
                 Body::Update(record) => {
                     self.store.merge_shared_avatar(Some(record))?;
                     Body::Ack(self.store.shared_avatar()?.map(|record| record.version))
                 }
-                _ => bail!("Unexpected avatar request"),
+                Body::Chat(call) => Body::ChatReply(self.chat_reply(call)?),
+                Body::Recording(call) => Body::RecordingReply(self.recording_call(&sender, call)?),
+                _ => bail!("Unexpected private request"),
             };
             Ok(serde_json::to_vec(&Envelope::sign(
                 &key,
@@ -237,6 +283,15 @@ impl Service {
         })
     }
     async fn ask(&self, net: &Transport, peer: &str, route: &str, body: Body) -> Result<Body> {
+        Ok(self.ask_with_caps(net, peer, route, body).await?.0)
+    }
+    async fn ask_with_caps(
+        &self,
+        net: &Transport,
+        peer: &str,
+        route: &str,
+        body: Body,
+    ) -> Result<(Body, bool)> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)?;
         // There is no trust or identity change between building this signed
@@ -245,13 +300,23 @@ impl Service {
             ensure!(self.store.eligible()?, "Profile device revoked");
             Envelope::sign(&self.key()?, peer, &net.local_id(), nonce, body)
         })?;
+        let response_limit = if matches!(
+            &request.body,
+            Body::Recording(host_recording::Call::Range { .. })
+        ) {
+            crate::RANGE_REPLY
+        } else {
+            crate::MAX_BYTES
+        };
         let reply = timeout(
             Duration::from_secs(12),
-            net.request(route, serde_json::to_vec(&request)?),
+            net.request_bounded(route, serde_json::to_vec(&request)?, response_limit),
         )
         .await??;
-        ensure!(reply.len() <= LIMIT, "Oversized avatar response");
+        ensure!(reply.len() <= response_limit, "Oversized private response");
+        let size = reply.len();
         let reply: Envelope = serde_json::from_slice(&reply)?;
+        ensure!(size <= reply.body.limit(), "Oversized private response");
         self.devices.with_trusted_avatar_peer(peer, || {
             ensure!(self.store.eligible()?, "Profile device revoked");
             let local = self.key()?.public().to_string();
@@ -260,49 +325,61 @@ impl Service {
                 reply.from == peer && reply.nonce == nonce && request.from == local,
                 "Avatar response identity mismatch"
             );
-            Ok(reply.body)
+            Ok((reply.body, reply.private_chat))
         })
     }
     // First round trip proves the expected private device controls this route
     // and mutually trusts us. Only then send pixels or ask for them.
     async fn sync_route(&self, net: &Transport, peer: &str, route: &str) -> Result<()> {
-        let Body::VersionReply(remote) = self.ask(net, peer, route, Body::Version).await? else {
+        let (Body::VersionReply(remote), chat_supported) =
+            self.ask_with_caps(net, peer, route, Body::Version).await?
+        else {
             bail!("Invalid avatar version reply");
         };
-        let local = self.store.shared_avatar()?;
-        match local
-            .as_ref()
-            .map(|record| &record.version)
-            .cmp(&remote.as_ref())
-        {
-            std::cmp::Ordering::Less => {
-                let Body::Record(Some(record)) = self.ask(net, peer, route, Body::Fetch).await?
-                else {
-                    bail!("Avatar record missing");
-                };
-                ensure!(
-                    remote
-                        .as_ref()
-                        .is_some_and(|version| &record.version >= version),
-                    "Stale avatar record"
-                );
-                self.devices.with_trusted_avatar_peer(peer, || {
-                    self.store.merge_shared_avatar(Some(record))
-                })?;
+        let avatar_result = async {
+            let local = self.store.shared_avatar()?;
+            match local
+                .as_ref()
+                .map(|record| &record.version)
+                .cmp(&remote.as_ref())
+            {
+                std::cmp::Ordering::Less => {
+                    let Body::Record(Some(record)) =
+                        self.ask(net, peer, route, Body::Fetch).await?
+                    else {
+                        bail!("Avatar record missing");
+                    };
+                    ensure!(
+                        remote
+                            .as_ref()
+                            .is_some_and(|version| &record.version >= version),
+                        "Stale avatar record"
+                    );
+                    self.devices.with_trusted_avatar_peer(peer, || {
+                        self.store.merge_shared_avatar(Some(record))
+                    })?;
+                }
+                std::cmp::Ordering::Greater => {
+                    let record = local.context("Missing local avatar")?;
+                    let Body::Ack(Some(version)) = self
+                        .ask(net, peer, route, Body::Update(record.clone()))
+                        .await?
+                    else {
+                        bail!("Invalid avatar acknowledgement");
+                    };
+                    ensure!(version >= record.version, "Stale avatar acknowledgement");
+                }
+                std::cmp::Ordering::Equal => {}
             }
-            std::cmp::Ordering::Greater => {
-                let record = local.context("Missing local avatar")?;
-                let Body::Ack(Some(version)) = self
-                    .ask(net, peer, route, Body::Update(record.clone()))
-                    .await?
-                else {
-                    bail!("Invalid avatar acknowledgement");
-                };
-                ensure!(version >= record.version, "Stale avatar acknowledgement");
-            }
-            std::cmp::Ordering::Equal => {}
+            Ok(())
         }
-        Ok(())
+        .await;
+        if chat_supported {
+            // The chat exchange is independent of portrait delivery.
+            // A changed conversation retries on the next scheduled round.
+            let _ = self.sync_private_chat(net, peer, route).await;
+        }
+        avatar_result
     }
     fn hint(&self, peer: &str) -> Result<PathBuf> {
         Ok(self
@@ -346,6 +423,7 @@ async fn connected(
     net: Transport,
     mut incoming: mpsc::Receiver<crate::IncomingRequest>,
 ) -> Result<()> {
+    *service.connected.lock().unwrap() = Some((net.clone(), dht.clone()));
     let mut jobs = JoinSet::new();
     let mut attempted = BTreeMap::<String, Instant>::new();
     let mut active = BTreeSet::new();
@@ -369,6 +447,7 @@ async fn connected(
             }
             _=ticker.tick()=>{
                 let peers=service.trusted()?;
+                service.reap_recordings(&peers);
                 if peers.is_empty(){break;}
                 attempted.retain(|id,_|peers.contains(id));
                 reachable.retain(|id|peers.contains(id));
@@ -390,15 +469,14 @@ async fn connected(
         }
     }
     jobs.abort_all();
+    *service.connected.lock().unwrap() = None;
+    service.recording_jobs.lock().unwrap().clear();
     net.close().await;
     Ok(())
 }
 /// One task is owned by the host Social worker, not by a game. If networking
 /// is disabled or the worker shuts down, the caller aborts this task.
-pub(super) async fn run(store: Store) {
-    let Ok(service) = Service::new(store) else {
-        return;
-    };
+pub(super) async fn run(service: Service) {
     loop {
         if service.trusted().is_ok_and(|peers| !peers.is_empty()) {
             let dht = timeout(
@@ -476,6 +554,12 @@ mod tests {
             Body::Version,
         )?;
         message.verify(&receiver, &route.to_string())?;
+        // Simulate an older avatar client without the new capability hint.
+        let mut legacy = serde_json::to_value(&message)?;
+        legacy.as_object_mut().unwrap().remove("private_chat");
+        let legacy: Envelope = serde_json::from_value(legacy)?;
+        assert!(!legacy.private_chat);
+        legacy.verify(&receiver, &route.to_string())?;
         assert!(
             message
                 .verify(&wrong.public().to_string(), &route.to_string())
@@ -495,6 +579,349 @@ mod tests {
         assert!(expired.verify(&receiver, &route.to_string()).is_err());
         Ok(())
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn private_chat_reconciles_real_friend_delivery_after_offline_reconnect() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let sender = service(&tmp.path().join("friend"))?;
+        let mut mac = service(&tmp.path().join("mac"))?;
+        let deck = service(&tmp.path().join("deck"))?;
+        let friend = sender.store.id()?;
+        let mid = mac.store.id()?;
+        let md = mac.devices.id()?;
+        let dd = deck.devices.id()?;
+        mac.devices.test_avatar_confirm_device(&dd)?;
+        deck.devices.test_avatar_confirm_device(&md)?;
+        mac.store.test_confirm_friend(&sender.store)?;
+        sender.store.test_confirm_friend(&mac.store)?;
+        // Existing own-device roster synchronization happened before the Deck
+        // went offline. The new sync must not create another friendship.
+        deck.store
+            .merge_directory(&md, mac.store.directory()?, &BTreeSet::from([md.clone()]))?;
+        assert_eq!(deck.store.friends()?.len(), 1);
+        let routes = MemoryLookup::new();
+        let (sn, mut sr) =
+            transport(crate::identity(&sender.store.0)?, routes.clone(), PROTOCOL).await?;
+        let (mr, mut mac_rx) =
+            transport(crate::identity(&mac.store.0)?, routes.clone(), PROTOCOL).await?;
+        mac.public_net = Some(mr.clone());
+        let provider = sender.store.clone();
+        let sending = tokio::spawn(async move {
+            let mut inbox = Inbox::new();
+            while let Some(req) = sr.recv().await {
+                let call: super::super::Call = serde_json::from_slice(&req.bytes)?;
+                let result = inbox.receive(&provider, &req.peer, call)?;
+                let _ = req.reply.send(serde_json::to_vec(&result)?);
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let m = mac.store.clone();
+        let receiving = tokio::spawn(async move {
+            let mut inbox = Inbox::new();
+            while let Some(req) = mac_rx.recv().await {
+                let call: super::super::Call = serde_json::from_slice(&req.bytes)?;
+                let result = inbox.receive(&m, &req.peer, call)?;
+                let bytes = serde_json::to_vec(&result)?;
+                let _ = req.reply.send(bytes);
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        // Real authenticated public chat send and delivery ACK, while Deck is
+        // offline (no own-device transport started yet).
+        let txt =
+            sender
+                .store
+                .chat()
+                .queue(&mid, chat::Payload::Text("Read one device".into()), true)?;
+        send_message(sender.store.clone(), sn.clone(), &mid, txt.clone()).await?;
+        // Oversized legacy private history: prior private_bundle would drop all.
+        for n in 0..18 {
+            let wire = sender.store.chat().queue(
+                &mid,
+                chat::Payload::Text(format!("{n}: {}", "x".repeat(900))),
+                true,
+            )?;
+            send_message(sender.store.clone(), sn.clone(), &mid, wire).await?;
+        }
+        let export = tmp.path().join("export");
+        fs::create_dir(&export)?;
+        let source = export.join("match.bin");
+        let fixture = vec![42u8; 2 * chat::WIDE_BYTES + 13];
+        fs::write(&source, &fixture)?;
+        // Large card: 5 bounded 1 KiB icons plus inventory. Deliberately
+        // requires multiple private chunks, and its metadata stays lazy.
+        let mut icon = vec![0u8; 1024];
+        icon[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        icon[8..12].copy_from_slice(&13u32.to_be_bytes());
+        icon[12..16].copy_from_slice(b"IHDR");
+        icon[16..20].copy_from_slice(&32u32.to_be_bytes());
+        icon[20..24].copy_from_slice(&32u32.to_be_bytes());
+        let hex = icon.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let card = sender.store.chat().stage_share_with_inventory(
+            &export,
+            &source,
+            "dota2".into(),
+            "dota-match-v1".into(),
+            "CHC test".into(),
+            vec![],
+            (0..5)
+                .map(|i| chat::ShareCell {
+                    label: format!("Item {i}"),
+                    value: "Slot".into(),
+                    tooltip: None,
+                    icon_key: None,
+                    icon_png_hex: Some(hex.clone()),
+                })
+                .collect(),
+            None,
+            vec![chat::ShareSeries {
+                label: "Gold".into(),
+                unit: "g".into(),
+                points: vec![(0, 1), (1000, 2)],
+            }],
+            Some(chat::InventoryTimeline {
+                items: vec!["Boots".into(), "Blink".into()],
+                icons: BTreeMap::from([(0, hex.clone()), (1, hex)]),
+                changes: vec![(0, 0, Some(0)), (1000, 0, Some(1))],
+            }),
+        )?;
+        let sw = sender
+            .store
+            .chat()
+            .queue(&mid, chat::Payload::Share(card.clone()), true)?;
+        send_message(sender.store.clone(), sn.clone(), &mid, sw.clone()).await?;
+        assert!(
+            sender
+                .store
+                .chat()
+                .history(&mid)?
+                .iter()
+                .all(|m| m.delivered)
+        );
+        mac.store
+            .chat()
+            .mark_read(&friend, &BTreeSet::from([txt.id.clone()]))?;
+        let incoming = mac.store.chat().history(&friend)?;
+        assert_eq!(incoming.len(), 20);
+        assert!(
+            incoming
+                .iter()
+                .any(|m| m.payload == chat::Payload::Share(card.clone()))
+        );
+        assert!(
+            mac.store
+                .chat()
+                .export_history(&BTreeSet::from([friend.clone()]), 12 * 1024)
+                .is_err()
+        );
+        assert!(
+            mac.store.chat().private_entries(&friend)?[&format!("i{}", sw.id)].size
+                > private_chat::CHUNK_BYTES
+        );
+        assert!(deck.store.chat().history(&friend)?.is_empty());
+        // A replay of the public delivery returns only the same delivery ID;
+        // it cannot tell the sender the Mac already read the message.
+        let ack = super::super::ask(
+            &sn,
+            &mac.store.route_id()?,
+            &super::super::Call::Chat(txt.clone(), sender.store.proof()?),
+        )
+        .await?;
+        assert!(matches!(ack,super::super::Reply::ChatAck(ref id,_) if id==&txt.id));
+        assert!(
+            serde_json::to_value(&ack)?["ChatAck"]
+                .as_array()
+                .is_some_and(|v| v.len() == 2)
+        );
+        assert!(sender.store.chat().read_markers(&mid)?.is_empty());
+
+        // Reconnect Deck over actual authenticated QUIC own-device endpoint,
+        // without any game worker or public inbox on Deck.
+        let (mn, mut mx) =
+            transport(crate::identity(&mac.endpoint_dir()?)?, routes.clone(), ALPN).await?;
+        let (dn, mut dx) = transport(
+            crate::identity(&deck.endpoint_dir()?)?,
+            routes.clone(),
+            ALPN,
+        )
+        .await?;
+        let m = mac.clone();
+        let mn1 = mn.clone();
+        let ms = tokio::spawn(async move {
+            while let Some(req) = mx.recv().await {
+                if let Ok(bytes) = m.receive(&req.peer, &mn1.local_id(), &req.bytes) {
+                    let _ = req.reply.send(bytes);
+                }
+            }
+        });
+        let d = deck.clone();
+        let dn1 = dn.clone();
+        let ds = tokio::spawn(async move {
+            while let Some(req) = dx.recv().await {
+                if let Ok(bytes) = d.receive(&req.peer, &dn1.local_id(), &req.bytes) {
+                    let _ = req.reply.send(bytes);
+                }
+            }
+        });
+        let started = Instant::now();
+        deck.sync_route(&dn, &md, &mn.local_id()).await?;
+        assert_eq!(deck.store.chat().history(&friend)?, incoming);
+        assert_eq!(
+            deck.store.chat().read_markers(&friend)?,
+            BTreeSet::from([txt.id.clone()])
+        );
+        assert!(
+            deck.store
+                .chat()
+                .cached_share(&friend, &card, true)?
+                .is_none()
+        );
+        eprintln!(
+            "private history: {} messages, {:?}, card bytes {}",
+            incoming.len(),
+            started.elapsed(),
+            deck.store.chat().private_entries(&friend)?[&format!("i{}", sw.id)].size
+        );
+
+        // A different device subsequently reads the card. State must merge
+        // in BOTH directions, survive restart and never regress on replay.
+        deck.store
+            .chat()
+            .mark_read(&friend, &BTreeSet::from([sw.id.clone()]))?;
+        let reopened = Store::at(deck.store.0.clone());
+        assert!(reopened.chat().read_markers(&friend)?.contains(&sw.id));
+        mac.sync_route(&mn, &dd, &dn.local_id()).await?;
+        assert_eq!(
+            mac.store.chat().read_markers(&friend)?,
+            BTreeSet::from([txt.id.clone(), sw.id.clone()])
+        );
+        deck.sync_route(&dn, &md, &mn.local_id()).await?;
+        assert_eq!(deck.store.chat().history(&friend)?.len(), 20);
+        assert_eq!(
+            deck.store.chat().read_markers(&friend)?,
+            mac.store.chat().read_markers(&friend)?
+        );
+        assert!(sender.store.chat().read_markers(&mid)?.is_empty());
+
+        // Actual explicit View on Deck with no public sender access: Mac has
+        // not opened/cached the attachment either. Its authenticated private
+        // proxy acquires the exact grant from the sender, then ranges it to Deck.
+        assert!(
+            mac.store
+                .chat()
+                .cached_share(&friend, &card, true)?
+                .is_none()
+        );
+        let testnet = mainline::Testnet::builder(3).build()?;
+        let discovery = dht(&testnet.bootstrap)?;
+        *deck.connected.lock().unwrap() = Some((dn.clone(), discovery));
+        put(&deck.hint(&md)?, &mn.local_id())?;
+        let progress = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let started = Instant::now();
+        let path = deck
+            .download_private(
+                friend.clone(),
+                card.clone(),
+                progress.clone(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(fs::read(path)?, fixture);
+        assert!(
+            mac.store
+                .chat()
+                .cached_share(&friend, &card, true)?
+                .is_some()
+        );
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 99);
+        assert!(mac.recording_jobs.lock().unwrap().is_empty());
+        eprintln!(
+            "private lazy recording through controller: {} bytes, {:?}",
+            fixture.len(),
+            started.elapsed()
+        );
+        // Explicit cancellation is bound to the same trusted caller's ID.
+        let token = chat::new_message_id()?;
+        let recording = host_recording::Recording::from_card(friend.clone(), &card);
+        let begin = deck
+            .ask(
+                &dn,
+                &md,
+                &mn.local_id(),
+                Body::Recording(host_recording::Call::Begin {
+                    id: token.clone(),
+                    recording,
+                }),
+            )
+            .await?;
+        assert!(matches!(
+            begin,
+            Body::RecordingReply(host_recording::Reply::Preparing(_))
+        ));
+        let cancel = deck
+            .ask(
+                &dn,
+                &md,
+                &mn.local_id(),
+                Body::Recording(host_recording::Call::Cancel { id: token }),
+            )
+            .await?;
+        assert!(matches!(
+            cancel,
+            Body::RecordingReply(host_recording::Reply::Cancelled)
+        ));
+        assert!(mac.recording_jobs.lock().unwrap().is_empty());
+
+        // Device and friend trust are unrelated: the confirmed external
+        // friend cannot request the private catalog or marker state.
+        let catalog = Body::Chat(private_chat::Call::Catalog { after: None });
+        let outsider_route = SecretKey::generate().public().to_string();
+        let forged = Envelope::sign(
+            &sender.key()?,
+            &md,
+            &outsider_route,
+            [5; 16],
+            catalog.clone(),
+        )?;
+        assert!(
+            mac.receive(
+                &outsider_route,
+                &mn.local_id(),
+                &serde_json::to_vec(&forged)?
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<super::super::Call>(&serde_json::to_vec(&catalog)?).is_err()
+        );
+        let old_request = Envelope::sign(&deck.key()?, &md, &dn.local_id(), [9; 16], catalog)?;
+        assert!(
+            mac.receive(
+                &dn.local_id(),
+                &mn.local_id(),
+                &serde_json::to_vec(&old_request)?
+            )
+            .is_ok()
+        );
+        mac.devices.forget(&dd)?;
+        assert!(
+            mac.receive(
+                &dn.local_id(),
+                &mn.local_id(),
+                &serde_json::to_vec(&old_request)?
+            )
+            .is_err()
+        );
+
+        receiving.abort();
+        sending.abort();
+        ms.abort();
+        ds.abort();
+        for n in [sn, mr, mn, dn] {
+            n.close().await;
+        }
+        Ok(())
+    }
+
     #[test]
     fn revoked_avatar_device_stays_denied_even_with_stale_legacy_grant() -> Result<()> {
         let tmp = tempfile::tempdir()?;
