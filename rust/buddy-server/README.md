@@ -53,7 +53,7 @@ from online personal devices. Saves and builds are outside the archive API.
 
 ## Building the preview
 
-Use a sibling mod-ravenswatch checkout at 1fd4fae35552cc5ac6c6ba4e7b210cf46c16335e
+Use a sibling mod-ravenswatch checkout at 8b2b1ace087600f4173b1d7362c38970fc96cb62
 for the adapter and web viewer. The core builds independently. From Buddy,
 with wasm32-unknown-unknown and wasm-bindgen-cli 0.2.129 installed:
 
@@ -73,5 +73,13 @@ sh "$source/packaging/freebsd/package.sh" "$binary" "$adapter" "$web" "$key" rep
 ```
 
 Verify both packages and the signed catalog with an isolated pkg database.
-Keep the signing key, database and recordings out of the bundle. Publishing
-requires a repository importer that supports split catalogs.
+Keep the signing key, database and recordings out of the bundle. Attach
+both signed archives (buddy-freebsd-15-amd64.tar.gz and
+buddy-freebsd-15-arm64.tar.gz) to the matching Buddy release. The core
+version must match its tag. Use stable plugin versions on stable releases.
+Bump the plugin version when its contents or dependencies change.
+
+The organization Pages workflow imports the newest complete signed pair.
+Only its catalog drives pkg. Pages retains up to three stable downloads and
+one newer candidate per package and architecture. Older releases stay on
+GitHub. Signing stays on the native builders.

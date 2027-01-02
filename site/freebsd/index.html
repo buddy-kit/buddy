@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Buddy Server for FreeBSD · Preview</title>
+<title>Buddy Server for FreeBSD</title>
 <link rel="icon" href="../grimoire.png">
 <style>
 :root{color-scheme:dark;background:#101713;color:#edf4e9;font:17px/1.6 system-ui,sans-serif}
@@ -16,11 +16,11 @@ small{font-weight:700;color:#d4ffaf;letter-spacing:.08em;text-transform:uppercas
 </style></head>
 <body><header><a href="../"><img src="../grimoire.png" alt="" width="44" height="44">buddy.</a></header>
 <main><h1>Buddy Server for FreeBSD</h1>
-<small>Release candidate · FreeBSD 15 · amd64 and arm64</small>
+<small>FreeBSD 15 · amd64 and arm64</small>
 <p>Keep a private archive of finished Ravenswatch runs. Pair a gaming device or import recordings, then open the desktop Run History and replay timeline in your browser. The browser runs egui using WebAssembly. The server needs no display or game installation.</p>
 <p>This preview is read-only in the browser. Edit builds, restore saves and manage Social in the desktop app. A paired device can supply artwork privately. Packages contain no game artwork.</p>
 <h2>1. Add the signed repository</h2>
-<p>Run the following as root in <code>sh</code> on FreeBSD 15. Check the key fingerprint before installing. The repository tracks release candidates. The newest three complete versions remain in each repository’s <code>All</code> directory.</p>
+<p>Run the following as root in <code>sh</code> on FreeBSD 15. Check the key fingerprint before installing. The signed catalog tracks the newest complete release or newer release candidate (RC). This channel can install previews. Pages keeps up to three stable versions and one newer RC per package. A complete stable release retires its previews.</p>
 <pre><code>(
 set -eu
 test "$(uname -r | cut -d. -f1)" = 15
@@ -37,21 +37,31 @@ fetch -o "$tmp" "$base/$arch.pub"
 test "$(sha256 -q "$tmp")" = "$sha"
 mkdir -p /usr/local/etc/pkg/repos /usr/local/etc/pkg/keys
 install -m 644 "$tmp" /usr/local/etc/pkg/keys/buddy.pub
-cat &gt; /usr/local/etc/pkg/repos/Buddy.conf &lt;&lt;CONF
-Buddy: {
+repos=/usr/local/etc/pkg/repos
+if [ -f "$repos/Buddy.conf" ]; then
+  test ! -e "$repos/Buddy.conf.disabled"
+  mv "$repos/Buddy.conf" "$repos/Buddy.conf.disabled"
+fi
+cat &gt; "$repos/buddy.conf" &lt;&lt;CONF
+buddy: {
   url: "$base/$arch",
   enabled: yes,
   signature_type: "pubkey",
   pubkey: "/usr/local/etc/pkg/keys/buddy.pub"
 }
 CONF
-pkg update -f -r Buddy
-pkg install -r Buddy buddy-server
+pkg update -f -r buddy
+pkg install -r buddy buddy-server
+if pkg rquery -r buddy '%n' buddy-server-ravenswatch | grep -qx buddy-server-ravenswatch; then
+  pkg install -r buddy buddy-server-ravenswatch
+fi
 )</code></pre>
+<p><code>buddy-server</code> supplies the service and CLI. The script also installs <code>buddy-server-ravenswatch</code> for recording sync and web history when listed. The original preview includes the viewer in the core package. If status reports “No game plugin installed”, check the catalog before pairing.</p>
 <h2>2. Start the private archive</h2>
-<p>The service creates <code>/var/db/buddy</code> for the service account. To use a different location, set <code>buddy_archive</code> with sysrc before starting. Use a private directory owned by buddy with mode 0700. Set <code>BUDDY_ARCHIVE</code> to the same absolute path for CLI commands.</p>
+<p>The service creates <code>/var/db/buddy</code> for the service account. To use a different location, set <code>buddy_archive</code> with sysrc before starting. Use a private directory owned by buddy with mode 0700. The commands below read that same path. Run them in the same shell.</p>
 <pre><code>sysrc buddy_enable=YES
 service buddy start
+export BUDDY_ARCHIVE=$(sysrc -n buddy_archive 2&gt;/dev/null || echo /var/db/buddy)
 su -m buddy -c '/usr/local/bin/buddy-server status'
 su -m buddy -c '/usr/local/bin/buddy-server password'</code></pre>
 <p>Open <a href="http://127.0.0.1:8090/">http://127.0.0.1:8090/</a> on the server or through an SSH local port forward to that address. Sign in as <code>buddy</code> with the printed password. Keep the password private. HTTP listens on loopback only. Keep it behind a secure tunnel.</p>
@@ -61,9 +71,14 @@ su -m buddy -c '/usr/local/bin/buddy-server list'</code></pre>
 <p>Enter the one-time code in Buddy’s device pairing screen, verify the requesting device and type <code>yes</code> in the terminal. Pair only devices you own. To stop sharing, run <code>buddy-server revoke ID</code> as the service account. Previously archived recordings stay on disk.</p>
 <p>To import local recordings, give the service account read access to the files and run <code>buddy-server import /path/to/recordings/run-*.jsonl.zst</code> as that account. The server checks each archive before saving it. The browser refreshes its list every 30 seconds.</p>
 <h2>4. Update</h2>
+<p>Back up the entire private archive first. If you have the original <code>Buddy.conf</code>, stop the service and repeat step 1 to migrate the repository before restarting.</p>
 <pre><code>service buddy stop
-pkg upgrade -r Buddy buddy-server
+pkg update -f -r buddy
+pkg upgrade -r buddy buddy-server
+if pkg rquery -r buddy '%n' buddy-server-ravenswatch | grep -qx buddy-server-ravenswatch; then
+  pkg install -r buddy buddy-server-ravenswatch
+fi
 service buddy start</code></pre>
-<p>Keep the archive directory and device identity across upgrades. Back up the entire private directory before changing versions.</p>
-<p><a href="https://github.com/buddy-kit/buddy/releases">Preview downloads</a> · <a href="https://github.com/buddy-kit/mod-ravenswatch/issues/196">Server roadmap</a></p>
+<p>Keep the archive directory and device identity across upgrades.</p>
+<p><a href="https://github.com/buddy-kit/buddy/releases">Release downloads</a> · <a href="https://github.com/buddy-kit/mod-ravenswatch/issues/196">Server roadmap</a></p>
 </main></body></html>
