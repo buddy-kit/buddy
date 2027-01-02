@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "buddy-server-ravenswatch"
+version = "0.8.1-rc2"
+edition = "2024"
+publish = false
+
+[dependencies]
+ravenswatch-buddy = {path="../../../../mod-ravenswatch",features=["report-index"]}
+anyhow = "1"
+base64 = "0.22"
+serde_json = "1"

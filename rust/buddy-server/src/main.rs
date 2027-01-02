@@ -2,11 +2,12 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use buddy_net::{
+    device_identity::default_name,
     local::{self, Client},
     recordings::Library,
     replica::{Catalog, DeviceStore, PeerService, Replica},
 };
-use ravenswatch_buddy::plugin::{self, ArchiveIndex};
+mod plugin;
 use std::{
     env, fs,
     io::{self, Write},
@@ -16,24 +17,37 @@ use std::{
 use tiny_http::{Header, Method, Response, Server};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SERVER_KIND: &str = if cfg!(target_os = "freebsd") {
+    "freebsd_server"
+} else {
+    "server"
+};
 static VIEWER: PeerService = PeerService::new(|_, body| match body {
     b"\"Read\"" => Ok(br#""Viewer""#.to_vec()),
-    b"viewer-device-v1" => Ok(br#""Server""#.to_vec()),
+    b"viewer-device-v1" => Ok(serde_json::to_vec(SERVER_KIND)?),
     _ => bail!("Archive is read-only"),
 });
+fn device_summary() -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "name": default_name(),
+        "saves": [],
+    }))?)
+}
+
 fn archive(root: &Path) -> Result<Replica> {
     let library = Library {
-        protocol: b"buddy/ravenswatch/recordings/1",
+        protocol: plugin::protocol(),
         originals: root.join("outbox"),
         cache: root.join("paired"),
         accept: plugin::archive_name,
-        validate: |file| plugin::verify_archive(file).map_err(|e| anyhow!("{e}")),
+        validate: plugin::verify_archive,
         live: None,
     };
     let art = root.join("artwork");
     Ok(Replica::new(root.join("network"), library)
         .with_devices(DeviceStore::at(root.join("devices")))?
         .with_personal_devices()
+        .with_device_kind(SERVER_KIND)
         .with_assets(move || {
             let mut assets = buddy_net::assets::Assets::new(
                 art.clone(),
@@ -41,14 +55,14 @@ fn archive(root: &Path) -> Result<Replica> {
                 plugin::valid_artwork,
             )?;
             for name in plugin::archive_artwork() {
-                assets.register(&name, None)?;
+                assets.register(name, None)?;
             }
             Ok(assets)
         })
         .with_service(&VIEWER)
-        .with_device_name(|| "Buddy Server".into())
+        .with_device_name(default_name)
         .with_catalog(Catalog {
-            export: |_| Ok(br#"{"name":"Buddy Server","saves":[]}"#.to_vec()),
+            export: |_| device_summary(),
             validate: |data| {
                 let v: serde_json::Value = serde_json::from_slice(data)?;
                 ensure!(
@@ -64,7 +78,7 @@ fn import(root: &Path, path: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| plugin::archive_name(n))
-        .context("Expected run-YYYYMMDD-HHMMSS-ssssss.jsonl.zst")?;
+        .context("Invalid recording name")?;
     let folder = root.join("library/recordings");
     fs::create_dir_all(&folder)?;
     let mut tmp = tempfile::NamedTempFile::new_in(&folder)?;
@@ -75,7 +89,7 @@ fn import(root: &Path, path: &Path) -> Result<()> {
     );
     io::copy(&mut input, &mut tmp)?;
     tmp.as_file().sync_all()?;
-    plugin::verify_archive(&mut fs::File::open(tmp.path())?).map_err(|e| anyhow!("{e}"))?;
+    plugin::verify_archive(&mut fs::File::open(tmp.path())?)?;
     let dest = folder.join(name);
     if dest.try_exists()? {
         ensure!(
@@ -104,7 +118,7 @@ fn password(root: &Path) -> Result<String> {
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).unwrap()
 }
-fn web(server: Server, root: &Path, auth: &str) -> Result<()> {
+fn web(server: Server, root: &Path, auth: &str, enabled: bool) -> Result<()> {
     let web = env::var_os("BUDDY_WEB")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/usr/local/share/buddy/web"));
@@ -113,11 +127,15 @@ fn web(server: Server, root: &Path, auth: &str) -> Result<()> {
         ("reports.js", "text/javascript"),
         ("reports_bg.wasm", "application/wasm"),
     ];
-    let allowed = plugin::archive_artwork()
-        .into_iter()
-        .map(|n| buddy_net::assets::Assets::cache_name(&n))
-        .collect::<std::collections::HashSet<_>>();
-    let mut index = ArchiveIndex::default();
+    let allowed = if enabled {
+        plugin::archive_artwork()
+    } else {
+        &[]
+    }
+    .iter()
+    .map(|n| buddy_net::assets::Assets::cache_name(n))
+    .collect::<std::collections::HashSet<_>>();
+
     for req in server.incoming_requests() {
         let path = req.url().split('?').next().unwrap_or("");
         let valid = req
@@ -130,6 +148,9 @@ fn web(server: Server, root: &Path, auth: &str) -> Result<()> {
                 .with_header(header("WWW-Authenticate", r#"Basic realm="Buddy""#))
         } else if req.method() != &Method::Get {
             Response::from_data(vec![]).with_status_code(405)
+        } else if !enabled {
+            Response::from_data(b"Install a Buddy server plugin to browse recordings.".to_vec())
+                .with_header(header("Content-Type", "text/plain"))
         } else if let Some((name, mime)) = assets.iter().find(|(name, _)| {
             path.strip_prefix('/') == Some(*name) || path == "/" && *name == "index.html"
         }) {
@@ -153,9 +174,9 @@ fn web(server: Server, root: &Path, auth: &str) -> Result<()> {
                 }
                 Ok(serde_json::Value::Object(icons))
             } else if path == "/api/runs" {
-                index.list(root)
+                plugin::list()
             } else {
-                index.review(path.strip_prefix("/api/runs/").unwrap_or(""))
+                plugin::review(path.strip_prefix("/api/runs/").unwrap_or(""))
             };
             match result {
                 Ok(value) => Response::from_data(serde_json::to_vec(&value)?)
@@ -203,6 +224,12 @@ fn main() -> Result<()> {
         println!("{}", password(&root)?);
         return Ok(());
     }
+    let enabled = plugin::start(&root)?;
+    if !enabled && op == "status" {
+        println!("No game plugin installed");
+        return Ok(());
+    }
+    ensure!(enabled || op == "serve", "Install a game plugin first");
     if op == "import" {
         ensure!(args.len() > 1, "Supply at least one recording");
         for file in &args[1..] {
@@ -225,11 +252,20 @@ fn main() -> Result<()> {
             let port = env::var("BUDDY_PORT")
                 .unwrap_or_else(|_| "8090".into())
                 .parse::<u16>()?;
-            let server =
-                Server::http((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|e| anyhow!("{e}"))?;
+            let bind = env::var("BUDDY_BIND")
+                .unwrap_or_else(|_| "127.0.0.1".into())
+                .parse::<std::net::IpAddr>()?;
+            ensure!(
+                bind.is_loopback() || matches!(bind,std::net::IpAddr::V4(ip) if ip.is_private()),
+                "Use loopback or a private IPv4 interface"
+            );
+            let server = Server::http((bind, port)).map_err(|e| anyhow!("{e}"))?;
+            if !enabled {
+                return web(server, &root, &auth, false);
+            }
             let peer = archive(&root)?;
             let worker = rt.spawn(async move { local::serve(peer, &control).await });
-            let browser = rt.spawn_blocking(move || web(server, &root, &auth));
+            let browser = rt.spawn_blocking(move || web(server, &root, &auth, true));
             rt.block_on(async {
                 tokio::select! {r=worker=>r?,r=browser=>r?}
             })?;
@@ -287,5 +323,13 @@ fn main() -> Result<()> {
         }
         _ => bail!("Unknown command. See --help"),
     }
+    Ok(())
+}
+
+#[test]
+fn catalog_advertises_the_device_hostname() -> Result<()> {
+    let summary: serde_json::Value = serde_json::from_slice(&device_summary()?)?;
+    assert_eq!(summary["name"], default_name());
+    assert_eq!(summary["saves"], serde_json::json!([]));
     Ok(())
 }

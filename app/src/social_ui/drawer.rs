@@ -1359,6 +1359,9 @@ fn device_card(ui: &mut Ui, name: &str, info: DeviceHint) {
         Device::MacLaptop => "macOS · Laptop",
         Device::WindowsDesktop => "Windows · Desktop",
         Device::WindowsLaptop => "Windows · Laptop",
+        Device::FreeBsdDesktop => "FreeBSD · Desktop",
+        Device::Server => "Server",
+        Device::FreeBsdServer => "FreeBSD · Server",
         Device::Unknown => info.status(),
     };
     let area = r.shrink(10.);
@@ -1697,6 +1700,27 @@ fn action_pages_remeasure_after_short_lists_and_keep_device_code_focus() {
         for label in ["Presence", "Networking"] {
             assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains_rect(egui::Rect::from_min_size(t.pos,t.galley.size())))), "Clipped {label}");
         }
+    }
+}
+
+#[test]
+fn server_labels_fit_the_compact_device_card() {
+    use buddy_widgets::connections::Device;
+    let ctx = Context::default();
+    for (kind, label) in [
+        (Device::Server, "Server"),
+        (Device::FreeBsdServer, "FreeBSD · Server"),
+        (Device::FreeBsdDesktop, "FreeBSD · Desktop"),
+    ] {
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(288.);
+                device_card(ui, "Host", DeviceHint { kind, online: Some(true) });
+            });
+        });
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == label && s.clip_rect.contains_rect(
+                Rect::from_min_size(t.pos, t.galley.size())))), "Clipped {label}");
     }
 }
 

@@ -2083,7 +2083,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ravenswatch-buddy"
-version = "0.8.1-rc1"
+version = "0.8.1-rc2"
 dependencies = [
  "bcdec_rs",
  "blake3",

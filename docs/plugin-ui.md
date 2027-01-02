@@ -200,6 +200,11 @@ through `DeviceStore::observe_device`. Paired means no observation yet.
 After 24 seconds without contact the row shows Offline and keeps the last
 known icon. An online indicator does not establish that data has synced.
 
+Buddy Server advertises `freebsd_server` on FreeBSD and `server` elsewhere.
+Social uses a rack for servers and overlays the same FreeBSD badge used on
+`freebsd_desktop`. Older clients show the generic device icon for unknown
+kinds. Device kinds are display hints and grant no permissions.
+
 #### Optional Social prompts
 
 The host passes a per-viewer temporary directory in `BUDDY_PROMPTS_V1`.

@@ -7,24 +7,71 @@ The service only serves three static application files and authenticated,
 read-only APIs. Paired recordings never enter the exported outbox. Pairing is
 a personal device grant, independent of Social friends.
 
-Use a sibling mod-ravenswatch checkout at 36686527eb9a323bf2398d8f343384f61a699ac5.
-The separate lockfiles keep the optional server out of desktop and plugin builds.
-From Buddy, with wasm32-unknown-unknown and wasm-bindgen-cli 0.2.129 installed:
+The server advertises its short hostname to paired devices. A local alias
+in Social takes precedence on that client.
+
+## Split packages
+
+The core package `buddy-server` owns the rc service, CLI, account, device
+identity, networking, authentication and private storage. The optional
+`buddy-server-ravenswatch` package depends on the core and supplies the
+recording validator, index, artwork allowlist and full egui Run History
+viewer. Install both from a matching signed split catalog. The older combined
+preview catalog does not contain a separate plugin.
+
+```sh
+pkg install -r buddy buddy-server buddy-server-ravenswatch
+sysrc buddy_enable=YES
+service buddy start
+```
+
+For upgrades, back up the archive, stop the service and upgrade the core
+before installing the adapter. Keep the existing account and data directory.
+Restart the service after plugin changes. With no adapter, the service only
+exposes an authenticated installation message. This preview supports one
+adapter per instance. The adapter runs as the service account and only
+receives local requests. Install trusted executables in
+`/usr/local/libexec/buddy` and keep this directory root-owned.
+
+Set `buddy_archive` (default `/var/db/buddy`) to a private directory owned by
+`buddy` with mode 0700. Optionally set `buddy_dataset` to enforce the ZFS mount
+at startup. The HTTP listener defaults to `127.0.0.1:8090`. Use `buddy_bind`
+and `buddy_port` to configure the listener. Only expose it on a trusted
+network behind a TLS proxy. Web access uses the username `buddy`.
+
+```sh
+# Use the same archive path as the service.
+archive=/var/db/buddy
+sudo -u buddy env BUDDY_ARCHIVE="$archive" buddy-server password
+sudo -u buddy env BUDDY_ARCHIVE="$archive" buddy-server pair
+sudo -u buddy env BUDDY_ARCHIVE="$archive" buddy-server status
+```
+
+Enter the single-use code in Social → Devices → Add device. Confirm the
+expected device at the CLI. The viewer shows completed recordings synced
+from online personal devices. Saves and builds are outside the archive API.
+
+## Building the preview
+
+Use a sibling mod-ravenswatch checkout at 1fd4fae35552cc5ac6c6ba4e7b210cf46c16335e
+for the adapter and web viewer. The core builds independently. From Buddy,
+with wasm32-unknown-unknown and wasm-bindgen-cli 0.2.129 installed:
 
 ```sh
 python3 rust/buddy-server/web/build.py target/private-web
 cargo build --manifest-path rust/buddy-server/Cargo.toml --release --locked
+cargo build --manifest-path rust/buddy-server/ravenswatch/Cargo.toml --release --locked
 ```
 
-Build the native binary on both FreeBSD 15 architectures. Use the same web
+Build both binaries for each FreeBSD 15 architecture. Use the same web
 bundle for both. Supply each architecture’s private RSA key outside the checkout.
 Run the package step in a clean staging directory, passing absolute inputs:
 
 ```sh
-sh "$source/packaging/freebsd/package.sh" "$binary" "$web" "$key" repo
+sh "$source/packaging/freebsd/check-split.sh" "$binary" "$adapter"
+sh "$source/packaging/freebsd/package.sh" "$binary" "$adapter" "$web" "$key" repo
 ```
 
-Verify the signed catalog and package with an isolated pkg database. Attach
-both buddy-freebsd-15-ARCH.tar.gz files to the matching Buddy prerelease.
-Organization Pages publishes only complete pairs. Only public keys belong in
-the site tree. Never include a key, database or recording in a release bundle.
+Verify both packages and the signed catalog with an isolated pkg database.
+Keep the signing key, database and recordings out of the bundle. Publishing
+requires a repository importer that supports split catalogs.

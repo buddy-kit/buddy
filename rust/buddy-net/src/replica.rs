@@ -51,6 +51,7 @@ pub struct Replica {
     assets: Option<assets::Factory>,
     service: Option<&'static PeerService>,
     local_name: Option<fn() -> String>,
+    local_kind: Option<&'static str>,
 }
 
 const SERVICE: &[u8] = b"peer-settings-v1:";
@@ -137,6 +138,7 @@ impl Replica {
             assets: None,
             service: None,
             local_name: None,
+            local_kind: None,
         }
     }
     /// Personal groups allow every confirmed device. Legacy replicas require an explicit grant.
