@@ -24,6 +24,10 @@ use anyhow::{Result, ensure};
 pub use catalog::Catalog;
 pub use devices::DeviceStore;
 pub use pairing::PairRequest;
+#[path = "device_pairing.rs"]
+mod device_pairing;
+pub use device_pairing::DevicePairing;
+pub(crate) use device_pairing::{PAIRING_ALPN, LEGACY_PAIRING_ALPN};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -51,6 +55,7 @@ pub struct Replica {
     assets: Option<assets::Factory>,
     service: Option<&'static PeerService>,
     local_name: Option<fn() -> String>,
+    local_kind: Option<&'static str>,
 }
 
 const SERVICE: &[u8] = b"peer-settings-v1:";
@@ -137,6 +142,7 @@ impl Replica {
             assets: None,
             service: None,
             local_name: None,
+            local_kind: None,
         }
     }
     /// Personal groups allow every confirmed device. Legacy replicas require an explicit grant.

@@ -1329,7 +1329,7 @@ impl eframe::App for App {
             return;
         }
         self.pad.schedule_poll(ctx);
-        self.social.update(ctx, &self.root, self.network.mode(), &self.installed);
+        self.social.update(ctx, &self.root, self.network.mode());
         if let Some(peer) = self.notices.take_activation() {
             if self.social.activate_chat(&peer, self.replay.is_none() && !self.network.open) {
                 #[cfg(any(windows, target_os = "linux"))]

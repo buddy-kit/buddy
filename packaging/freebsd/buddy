@@ -9,6 +9,7 @@ rcvar=buddy_enable
 load_rc_config "$name"
 : ${buddy_enable:=NO}
 : ${buddy_archive:=/var/db/buddy}
+: ${buddy_bind:=127.0.0.1}
 : ${buddy_port:=8090}
 pidfile=/var/run/buddy.pid
 command=/usr/sbin/daemon
@@ -18,9 +19,13 @@ start_precmd=buddy_prepare
 buddy_prepare()
 {
     umask 077
+    if [ -n "$buddy_dataset" ] && [ "$(zfs list -H -o mounted,mountpoint "$buddy_dataset")" != "$(printf 'yes\t%s' "$buddy_archive")" ]; then
+        warn "Buddy archive dataset is not mounted at the configured path"
+        return 1
+    fi
     if [ ! -e "$buddy_archive" ]; then
         install -d -o buddy -g buddy -m 700 "$buddy_archive" || return 1
     fi
-    export BUDDY_ARCHIVE="$buddy_archive" BUDDY_PORT="$buddy_port"
+    export BUDDY_BIND="$buddy_bind" BUDDY_ARCHIVE="$buddy_archive" BUDDY_PORT="$buddy_port"
 }
 run_rc_command "$1"

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Desktop** — Social shows a rack for paired servers and a FreeBSD badge on FreeBSD servers and desktops.
+
+### Changed
+
+- **CLI** — Paired devices now see the server’s short hostname by default. Local aliases still take precedence.
+- **CLI** — FreeBSD now packages the archive service and Ravenswatch viewer separately. Install both `buddy-server` and `buddy-server-ravenswatch` to continue browsing runs. Keep your existing private archive when upgrading.
+- **Installer** — The server can bind to a private IPv4 address behind a TLS proxy and check its configured ZFS mount before starting. Loopback remains the default.
+
+### Fixed
+
+- **Desktop** — Add device works without an installed game or a responsive game worker. You can enter the other device’s code while Buddy generates your own. Game sync pauses while the pairing endpoint uses the device identity and resumes afterward.
+
 ## [0.4.2-rc3] - 2027-01-02
 
 This preview adds private plugin library sync and a FreeBSD server for reviewing your own recordings. Existing stable installations stay on the stable channel.

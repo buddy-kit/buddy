@@ -13,6 +13,12 @@ pub enum Device {
     MacDesktop,
     WindowsLaptop,
     LinuxLaptop,
+    #[serde(rename = "freebsd_desktop")]
+    FreeBsdDesktop,
+    #[serde(alias = "Server")]
+    Server,
+    #[serde(rename = "freebsd_server")]
+    FreeBsdServer,
     #[default]
     #[serde(other)]
     Unknown,
@@ -35,18 +41,22 @@ pub enum Icon {
 }
 impl Icon {
     pub fn paint(self, p: &Painter, r: Rect, c: Color32) {
-        paint(9 + self as usize, p, r, c)
+        paint(DEVICE_COUNT + self as usize, p, r, c)
     }
 }
+const DEVICE_COUNT: usize = Device::Unknown as usize + 1;
+const ICON_COUNT: usize = DEVICE_COUNT + Icon::Forget as usize + 1;
+const ATLAS_WIDTH: usize = 96 * ICON_COUNT;
+
 fn paint(cell: usize, p: &Painter, r: Rect, c: Color32) {
     let ctx = p.ctx();
-    let key = Id::new("buddy.connections.v1");
+    let key = Id::new("buddy.connections.v2");
     let texture = ctx
         .data(|d| d.get_temp::<TextureHandle>(key))
         .unwrap_or_else(|| {
-            let bytes: &[u8; 96 * 96 * 12] = include_bytes!("../icons/connections.alpha");
+            let bytes: &[u8; 96 * ATLAS_WIDTH] = include_bytes!("../icons/connections.alpha");
             let image = ColorImage::new(
-                [96 * 12, 96],
+                [ATLAS_WIDTH, 96],
                 bytes
                     .iter()
                     .copied()
@@ -58,10 +68,11 @@ fn paint(cell: usize, p: &Painter, r: Rect, c: Color32) {
             texture
         });
     let x = cell as f32 * 96.;
+    let width = ATLAS_WIDTH as f32;
     p.image(
         texture.id(),
         r,
-        Rect::from_min_max(pos2((x + 0.5) / 1152., 0.), pos2((x + 95.5) / 1152., 1.)),
+        Rect::from_min_max(pos2((x + 0.5) / width, 0.), pos2((x + 95.5) / width, 1.)),
         c,
     );
 }
@@ -122,7 +133,16 @@ fn detect() -> Device {
         Device::WindowsDesktop
     }
 }
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "freebsd")]
+fn detect() -> Device {
+    Device::FreeBsdDesktop
+}
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd"
+)))]
 fn detect() -> Device {
     Device::Unknown
 }
@@ -133,14 +153,30 @@ mod tests {
     #[test]
     fn atlas_has_one_visible_mask_per_icon() {
         let atlas = include_bytes!("../icons/connections.alpha");
-        assert_eq!(Device::Unknown as usize + 1, 9);
-        for i in 0..12 {
+        assert_eq!(atlas.len(), ATLAS_WIDTH * 96);
+        for i in 0..ICON_COUNT {
             assert!(
                 atlas
-                    .chunks_exact(1152)
+                    .chunks_exact(ATLAS_WIDTH)
                     .any(|line| line[i * 96..(i + 1) * 96].contains(&255))
             );
         }
+    }
+    #[test]
+    fn server_and_freebsd_hints_are_distinct() {
+        for (hint, device) in [
+            ("server", Device::Server),
+            ("freebsd_server", Device::FreeBsdServer),
+            ("freebsd_desktop", Device::FreeBsdDesktop),
+        ] {
+            let value = serde_json::json!(hint);
+            assert_eq!(serde_json::to_value(device).unwrap(), value);
+            assert_eq!(serde_json::from_value::<Device>(value).unwrap(), device);
+        }
+        assert_eq!(
+            serde_json::from_str::<Device>(r#""Server""#).unwrap(),
+            Device::Server
+        );
     }
     #[test]
     fn shared_os_distinct_hardware() {

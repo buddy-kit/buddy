@@ -1,0 +1,39 @@
+name: Check server packages
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packaging/freebsd/**'
+      - 'rust/buddy-server/**'
+      - 'rust/buddy-net/**'
+      - '.github/workflows/server-checks.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Buddy
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: buddy-kit/mod-ravenswatch
+          ref: 8b2b1ace087600f4173b1d7362c38970fc96cb62
+          path: mod-ravenswatch
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Check core, adapter and web viewer
+        working-directory: Buddy
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/server-target"
+          for file in packaging/freebsd/*; do sh -n "$file"; done
+          cargo test --locked --manifest-path rust/buddy-server/Cargo.toml
+          cargo build --locked --manifest-path rust/buddy-server/Cargo.toml
+          cargo build --locked --manifest-path rust/buddy-server/ravenswatch/Cargo.toml
+          sh packaging/freebsd/check-split.sh "$CARGO_TARGET_DIR/debug/buddy-server" "$CARGO_TARGET_DIR/debug/buddy-server-ravenswatch"
+          cargo check --locked --manifest-path rust/buddy-server/web/Cargo.toml --target wasm32-unknown-unknown

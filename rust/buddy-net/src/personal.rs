@@ -27,6 +27,12 @@ impl Replica {
         self
     }
 
+    /// Override the desktop worker's display hint for a headless host.
+    pub fn with_device_kind(mut self, kind: &'static str) -> Self {
+        self.local_kind = Some(kind);
+        self
+    }
+
     fn personal_snapshot(&self) -> Result<Vec<u8>> {
         let social = self.shared_profile().context("No shared profile")?;
         let devices = self.devices.as_ref().context("No registry")?;
@@ -35,7 +41,10 @@ impl Replica {
         let mut exchange = Exchange {
             members,
             directory,
-            device_kind: std::env::var("BUDDY_DEVICE_KIND").ok(),
+            device_kind: self
+                .local_kind
+                .map(str::to_owned)
+                .or_else(|| std::env::var("BUDDY_DEVICE_KIND").ok()),
             avatar_sync: true,
             avatar_version: social
                 .shared_avatar()
@@ -223,6 +232,22 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn server_hint_reaches_paired_device() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = device(&dir.path().join("client"))?;
+        let server = device(&dir.path().join("server"))?.with_device_kind("freebsd_server");
+        client.approved_pair(&server.id()?)?;
+        server.approved_pair(&client.id()?)?;
+        exchange(&client, &server)?;
+        let registry = client.devices.as_ref().unwrap();
+        assert_eq!(
+            registry.observed_device(&server.id()?).unwrap().0,
+            "freebsd_server"
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_mutual_senders_refresh_device_artwork_and_presence() -> Result<()> {
         let dir = tempfile::tempdir()?;

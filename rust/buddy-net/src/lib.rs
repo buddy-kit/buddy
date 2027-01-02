@@ -280,7 +280,14 @@ impl Transport {
         if let Some(conn) = self.sessions.cached(peer).await {
             return Ok(conn);
         }
-        let conn = self.endpoint.connect(peer, self.alpn).await?;
+        let conn = if self.alpn == replica::PAIRING_ALPN {
+            // Earlier peers accept the same pairing messages on the recordings transport.
+            let opts = iroh::endpoint::ConnectOptions::new()
+                .with_additional_alpns(vec![replica::LEGACY_PAIRING_ALPN.to_vec()]);
+            self.endpoint.connect_with_opts(peer, self.alpn, opts).await?.await?
+        } else {
+            self.endpoint.connect(peer, self.alpn).await?
+        };
         self.sessions.register(conn.clone(), None).await;
         Ok(conn)
     }
