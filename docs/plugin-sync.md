@@ -22,7 +22,7 @@ A game opts into the NetworkWindow request and headless lifecycle with
 `"shared_settings": true, "network_host_v1": true` in buddy-window.json.
 The host supplies BUDDY_NETWORK_HOST=1 to the UI. Do not start a second listener.
 Use buddy_net::local::Client with the game’s private control directory for
-pairing and settings. The headless entry point `--buddy-network-v1` runs
+game settings. The headless entry point `--buddy-network-v1` runs
 `buddy_net::local::adapter` using the existing Replica and the same directory.
 It reserves stdin for owner lifetime and stdout for health checks. Loss of
 the pipe stops the adapter. Keep UI, gameplay hooks and rendering out of it.
@@ -76,6 +76,19 @@ Call `Replica::request_cleanup()` on the recording device after a limit change o
 The SDK stores per-owner star counters and cleanup receipts under `.retention-v1` alongside the recordings directory. Keep this state with the library. Existing stars are imported once per owner. Only an explicit cleanup receipt from the original recording device can remove the corresponding cached archive, and the filename and content hash must both match. A local star added after that scan protects the cached copy but cannot restore an already removed original. Missing files, manual deletions, save backups, friends and unrelated libraries are outside this protocol.
 
 ## Personal groups
+
+Social uses the SDK’s `DevicePairing` with the shared `DeviceStore` even when
+no game is installed. It can submit a valid remote code while local code
+publication is pending. The host checks for explicit confirmation before
+recording trust. Pairing alone creates no per-game recording grant.
+
+The on-demand listener uses `buddy/devices/1` and also understands the original
+Ravenswatch pairing request for earlier archive servers. It accepts only
+pairing messages. The network supervisor yields the shared device identity
+while this listener holds the pairing lock. The SDK waits for the worker lock
+before opening the endpoint. When pairing ends the supervisor restarts the
+game workers. Personal group clients then exchange their rosters, verify
+mutual trust and establish their own game grants.
 
 A managed plugin using the shared device registry can call `with_personal_devices()` when Buddy sets `BUDDY_PERSONAL_GROUP=1`. The plugin must use the same policy for its UI and its worker. Older hosts and nonparticipating plugins retain their original per-game policy.
 

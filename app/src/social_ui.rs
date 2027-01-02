@@ -1,10 +1,9 @@
 //! Host-owned social UI. Plugins supply theme tokens and game endpoint mappings,
 //! never their own friend/device management layout.
-use crate::{embedded, plugins, theme::Theme};
+use crate::{plugins, theme::Theme};
 use buddy_net::{
     invites::{self, Published, Scope},
-    local::Client,
-    replica::{DeviceStore, PairRequest},
+    replica::{DevicePairing, DeviceStore, PairRequest},
     social::{Controller, Store, SubmissionProgress},
 };
 use buddy_plugin_api::NetworkMode;
@@ -51,8 +50,14 @@ struct Devices {
     invite: Option<Published>,
     pending: Option<PairRequest>,
     message: String,
-    ready: bool,
+    publishing: bool,
+    visible: bool,
     busy: bool,
+}
+impl Devices {
+    fn can_pair(&self, code: &str) -> bool {
+        !self.busy && self.pending.is_none() && invites::normalize(code).is_ok()
+    }
 }
 enum DeviceCommand {
     Invite,
@@ -66,22 +71,16 @@ enum DeviceEvent {
 }
 struct DeviceController {
     registry: DeviceStore,
-    plugin: String,
     tx: mpsc::Sender<DeviceCommand>,
     state: Arc<Mutex<Devices>>,
 }
 impl DeviceController {
-    fn start(root: &Path, plugin: &str) -> anyhow::Result<Self> {
-        let control = root.join("network-control").join(plugin);
+    fn start(root: &Path) -> anyhow::Result<Self> {
         let store_root = root.join("devices");
         let store = DeviceStore::at(store_root.clone());
         let registry = store.clone();
-        let client = Client::new(&control);
         let (tx, mut commands) = mpsc::channel(16);
-        let state = Arc::new(Mutex::new(Devices {
-            message: "Waiting for the shared device service…".into(),
-            ..Default::default()
-        }));
+        let state = Arc::new(Mutex::new(Devices::default()));
         let output = state.clone();
         std::thread::Builder::new().name("buddy-device-ui".into()).spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
@@ -89,13 +88,14 @@ impl DeviceController {
                 Err(e) => { output.lock().unwrap().message = e.to_string(); return; }
             };
             rt.block_on(async move {
-                let (events, mut updates) = mpsc::channel(16);
+                let mut jobs = tokio::task::JoinSet::new();
+                let mut session = DevicePairing::new(store.clone());
+                let mut grace = None::<Instant>;
                 let mut tick = tokio::time::interval(Duration::from_millis(450));
                 loop {
                     tokio::select! {
                         _ = tick.tick() => {
-                            let available = client.ping().await.is_ok();
-                            let pending = if available {client.pending().await.ok().flatten()} else {None};
+                            let pending = session.pending();
                             let mut hints=BTreeMap::new();
                             let peers = store.trusted_devices().unwrap_or_default().into_iter()
                                 .map(|id| {
@@ -107,51 +107,86 @@ impl DeviceController {
                                     (id,label)
                                 }).collect();
                             let mut state = output.lock().unwrap();
-                            state.ready = available;
                             state.name = store.name();
                             state.peers = peers;
                             state.hints = hints;
                             state.pending = pending;
-                            if state.invite.as_ref().is_some_and(|v| !v.valid()) {state.invite = None;}
-                            if available && state.message == "Waiting for the shared device service…" {state.message.clear();}
+                            let expired = state.invite.as_ref().is_some_and(|v| !v.valid());
+                            if !state.busy && state.pending.is_none() &&
+                                (expired || (!state.visible && (state.publishing || state.invite.is_some()))) {
+                                jobs = tokio::task::JoinSet::new();
+                                state.publishing = false;
+                                state.invite = None;
+                                session = DevicePairing::new(store.clone());
+                            }
+                            if grace.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) && state.invite.is_none()
+                                && !state.publishing && !state.busy {
+                                grace = None;
+                                session = DevicePairing::new(store.clone());
+                            }
                         }
                         cmd = commands.recv() => {
                             let Some(cmd) = cmd else {break};
-                            let c = client.clone();
-                            let events = events.clone();
+                            let c = session.clone();
                             let store = store.clone();
-                            {
-                                let mut state = output.lock().unwrap();
-                                state.busy = true;
-                                state.message = "Working…".into();
-                            }
-                            tokio::spawn(async move {
-                                let result = match cmd {
-                                    DeviceCommand::Invite => DeviceEvent::Invite(c.invite().await),
-                                    DeviceCommand::Pair(code) => {
+                            let mut state = output.lock().unwrap();
+                            if state.busy { continue; }
+                            match cmd {
+                                DeviceCommand::Invite => {
+                                    if state.publishing || state.pending.is_some() { continue; }
+                                    state.visible = true;
+                                    state.publishing = true;
+                                    state.message.clear();
+                                    jobs.spawn(async move { DeviceEvent::Invite(c.invite().await) });
+                                }
+                                DeviceCommand::Pair(code) => {
+                                    if !state.can_pair(&code) { continue; }
+                                    // A remote code is enough. Never wait for our own publication.
+                                    jobs = tokio::task::JoinSet::new();
+                                    state.publishing = false;
+                                    state.busy = true;
+                                    state.invite = None;
+                                    state.message = "Connecting… Confirm on the other device.".into();
+                                    jobs.spawn(async move {
                                         let result = async {
-                                            let code = invites::normalize(&code)?;
                                             let id = invites::resolve(Scope::Device, &code).await?;
-                                            anyhow::ensure!(id != store.id()?, "Cannot pair this device with itself");
                                             Ok(if c.pair(&id, &code, &store.name()).await? {"Device paired".into()} else {"Pair request declined".into()})
                                         }.await;
                                         DeviceEvent::Done(result)
-                                    }
-                                    DeviceCommand::Answer(req, accept) => DeviceEvent::Done(c.answer(&req, accept).await.map(|_| if accept {"Approved; waiting for confirmation".into()} else {"Declined".into()})),
-                                    DeviceCommand::Forget(id) => DeviceEvent::Done(c.forget_device(&id).await.map(|_|"Device access revoked".into())),
-                                };
-                                let _ = events.send(result).await;
-                            });
+                                    });
+                                }
+                                DeviceCommand::Answer(req, accept) => {
+                                    state.message = match c.answer(&req, accept) {
+                                        Ok(()) => if accept {"Approved".into()} else {"Declined".into()},
+                                        Err(e) => e.to_string(),
+                                    };
+                                    state.invite = None;
+                                    grace = Some(Instant::now());
+                                }
+                                DeviceCommand::Forget(id) => {
+                                    state.message = match store.forget(&id) {
+                                        Ok(()) => "Device access revoked".into(),
+                                        Err(e) => e.to_string(),
+                                    };
+                                }
+                            }
                         }
-                        Some(event) = updates.recv() => {
+                        Some(event) = jobs.join_next() => {
                             let mut s = output.lock().unwrap();
                             s.busy = false;
-                            s.message = match event {
-                                DeviceEvent::Invite(Ok(invite)) => {s.invite=Some(invite); "Code ready".into()},
-                                DeviceEvent::Invite(Err(e)) => e.to_string(),
-                                DeviceEvent::Done(Ok(msg)) => msg,
-                                DeviceEvent::Done(Err(e)) => e.to_string(),
-                            };
+                            s.publishing = false;
+                            match event {
+                                Ok(DeviceEvent::Invite(Ok(invite))) => {s.invite=Some(invite); s.message.clear();}
+                                Ok(DeviceEvent::Invite(Err(e))) => s.message = e.to_string(),
+                                result => {
+                                    session = DevicePairing::new(store.clone());
+                                    s.message = match result {
+                                        Ok(DeviceEvent::Done(Ok(msg))) => msg,
+                                        Ok(DeviceEvent::Done(Err(e))) => e.to_string(),
+                                        _ => "Pairing interrupted. Retry.".into(),
+                                    };
+                                }
+                            }
                         }
                     }
                 }
@@ -159,7 +194,6 @@ impl DeviceController {
         })?;
         Ok(Self {
             registry,
-            plugin: plugin.into(),
             tx,
             state,
         })
@@ -324,7 +358,6 @@ impl Social {
         ctx: &egui::Context,
         root: &Path,
         mode: NetworkMode,
-        installed: &[plugins::Installed],
     ) {
         if self.profile_store.is_none() {
             let store = Store::at(root.join("social"));
@@ -474,14 +507,14 @@ impl Social {
                 }
             }
         }
-        // One compatible game worker owns the shared device identity; the UI
-        // controls that worker, not a second competing Iroh identity/session.
-        let chosen = installed
-            .iter()
-            .find(|p| embedded::window(p).is_some_and(|w| w.shared_settings && w.network_host_v1))
-            .map(|p| p.manifest.id.as_str());
-        if self.devices.as_ref().map(|d| d.plugin.as_str()) != chosen {
-            self.devices = chosen.and_then(|id| DeviceController::start(root, id).ok());
+        if self.devices.is_none() {
+            match DeviceController::start(root) {
+                Ok(controller) => self.devices = Some(controller),
+                Err(e) => self.error = e.to_string(),
+            }
+        }
+        if let Some(c) = &self.devices {
+            c.state.lock().unwrap().visible = self.tab == Tab::Devices && self.invite_active();
         }
         let pending = self
             .friends
@@ -757,7 +790,7 @@ impl Social {
             Tab::Devices => {
                 if let Some(c) = &self.devices {
                     let s = c.snapshot();
-                    if self.invite_pending && s.ready && !s.busy {
+                    if self.invite_pending && !s.publishing && !s.busy {
                         self.invite_pending = false;
                         if !s.invite.as_ref().is_some_and(Published::valid) {
                             self.error = err(c.send(DeviceCommand::Invite));
@@ -767,13 +800,17 @@ impl Social {
                         ui,
                         s.invite.as_ref(),
                         self.device_code.is_empty(),
-                        s.busy || !s.ready,
+                        s.busy || s.publishing,
                         || c.send(DeviceCommand::Invite),
                         &mut self.error,
                         &s.message,
                     );
                     ui.separator();
-                    ui.weak("Your devices share friends, runs and game settings.");
+                    if s.message.is_empty() {
+                        ui.weak("Your devices share friends, runs and game settings.");
+                    } else {
+                        ui.label(&s.message);
+                    }
                     ui.weak("Your other device code");
                     ui.horizontal(|ui| {
                         let enter = code_edit(
@@ -781,8 +818,7 @@ impl Social {
                             &mut self.device_code,
                             std::mem::take(&mut self.add_focus),
                         );
-                        let ready =
-                            s.ready && !s.busy && invites::normalize(&self.device_code).is_ok();
+                        let ready = s.can_pair(&self.device_code);
                         if ui
                             .add_enabled_ui(ready, |ui| check_button(ui))
                             .inner
@@ -1236,7 +1272,6 @@ fn devices_menu_counts_the_local_row_but_only_peers_have_remove_actions() {
         auto_open: true,
         devices: Some(DeviceController {
             registry: DeviceStore::at(std::path::PathBuf::new()),
-            plugin: "fixture".into(),
             tx,
             state: Arc::new(Mutex::new(Devices {
                 name: "Laptop".into(),
@@ -1306,7 +1341,7 @@ fn reconnect_waits_for_own_worker_and_keeps_latest_presence_choice() {
     for invisible in [true, false, true] {
         social.requested_invisible = Some(invisible);
         social.next_poll = Instant::now();
-        social.update(&ctx, dir.path(), NetworkMode::Embedded, &[]);
+        social.update(&ctx, dir.path(), NetworkMode::Embedded);
         assert!(social.friends.is_none());
         assert!(social.error.is_empty());
         assert_eq!(social.invisible(), invisible);
@@ -1318,7 +1353,7 @@ fn reconnect_waits_for_own_worker_and_keeps_latest_presence_choice() {
         std::thread::yield_now();
     }
     assert!(social.invisible());
-    social.update(&ctx, dir.path(), NetworkMode::Disabled, &[]);
+    social.update(&ctx, dir.path(), NetworkMode::Disabled);
     assert!(social.requested_invisible.is_none());
 }
 
@@ -1416,4 +1451,51 @@ fn synchronized_portraits_appear_and_change_without_reopening_social() -> anyhow
     social.refresh_portraits(&context);
     assert!(!social.portraits.contains_key(&id));
     Ok(())
+}
+
+#[test]
+fn device_code_submission_is_independent_of_invite_publication() {
+    let mut state = Devices {
+        publishing: true,
+        ..Default::default()
+    };
+    assert!(!state.can_pair("AB7K"));
+    assert!(state.can_pair("AB7K-2M9Q"));
+    state.busy = true;
+    assert!(!state.can_pair("AB7K-2M9Q"));
+}
+
+#[test]
+fn add_device_submits_remote_code_while_my_code_is_loading() {
+    let (tx, mut commands) = mpsc::channel(2);
+    let mut social = Social {
+        tab: Tab::Devices,
+        add_focus: true,
+        devices: Some(DeviceController {
+            registry: DeviceStore::at(std::path::PathBuf::new()),
+            tx,
+            state: Arc::new(Mutex::new(Devices {
+                publishing: true,
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let mut frame = |events| {
+        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| social.add_contents(ui));
+        });
+    };
+    frame(vec![]);
+    frame(vec![egui::Event::Paste("ab7k-2m9q".into())]);
+    frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    assert!(matches!(commands.try_recv(), Ok(DeviceCommand::Pair(code)) if code == "AB7K-2M9Q"));
+    assert!(commands.try_recv().is_err());
 }

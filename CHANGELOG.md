@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Desktop** — Add device works without an installed game or a responsive game worker. You can enter the other device’s code while Buddy generates your own. Game sync pauses while the pairing endpoint uses the device identity and resumes afterward.
+
 ## [0.4.2-rc3] - 2027-01-02
 
 This preview adds private plugin library sync and a FreeBSD server for reviewing your own recordings. Existing stable installations stay on the stable channel.

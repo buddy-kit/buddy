@@ -24,6 +24,10 @@ use anyhow::{Result, ensure};
 pub use catalog::Catalog;
 pub use devices::DeviceStore;
 pub use pairing::PairRequest;
+#[path = "device_pairing.rs"]
+mod device_pairing;
+pub use device_pairing::DevicePairing;
+pub(crate) use device_pairing::{PAIRING_ALPN, LEGACY_PAIRING_ALPN};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,

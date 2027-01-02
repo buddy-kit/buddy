@@ -1629,7 +1629,6 @@ fn action_pages_remeasure_after_short_lists_and_keep_device_code_focus() {
         tab: Tab::Devices,
         devices: Some(DeviceController {
             registry: DeviceStore::at(tmp.path().to_owned()),
-            plugin: "fixture".into(),
             tx,
             state: Arc::new(Mutex::new(Devices::default())),
         }),
