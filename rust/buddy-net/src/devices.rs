@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub struct DeviceStore(PathBuf);
+pub struct DeviceStore(pub(super) PathBuf);
 
 fn put(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("Missing parent")?;
@@ -158,7 +158,6 @@ impl DeviceStore {
         ))
     }
 
-    /// Local requests and directional sharing alone never establish device trust.
     fn avatar_trusted_unlocked(&self) -> Result<BTreeSet<String>> {
         let mut trusted = self.trusted_devices()?;
         let generations = self.generations()?;
@@ -191,6 +190,19 @@ impl DeviceStore {
         self.transition(&id, false)?;
         put(&self.0.join("trusted").join(id), b"")
     }
+    /// Local requests and directional sharing alone never establish device trust.
+    pub(super) fn trust_personal(&self, raw: &str, name: Option<&str>) -> Result<()> {
+        let id = canonical_id(raw)?;
+        ensure!(id != self.id()?, "Cannot pair with yourself");
+        let _lock = self.lock()?;
+        self.transition(&id, false)?;
+        put(&self.0.join("trusted").join(&id), b"")?;
+        if let Some(name) = name {
+            let _ = put(&self.0.join("names").join(&id), normalize(name)?.as_bytes());
+        }
+        Ok(())
+    }
+
     /// Local requests and directional sharing alone never establish device trust.
     pub fn trusted_devices(&self) -> Result<BTreeSet<String>> {
         let dir = self.0.join("trusted");

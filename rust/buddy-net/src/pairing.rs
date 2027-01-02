@@ -30,10 +30,49 @@ impl Inbox {
             seen: 0,
         }
     }
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.invite.as_ref().is_some_and(invites::Published::valid)
     }
+    pub(super) fn arm(&mut self, invite: invites::Published) {
+        self.invite = Some(invite);
+        self.pending = None;
+        self.decision = None;
+    }
+    pub(super) fn pending(&self) -> Option<PairRequest> {
+        if self.valid() && invites::now() < self.seen + 15 && self.decision.is_none() {
+            self.pending.clone()
+        } else {
+            None
+        }
+    }
+    pub(super) fn answer(
+        &mut self,
+        request: &PairRequest,
+        accept: bool,
+        grant: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.valid()
+                && invites::now() < self.seen + 15
+                && self.decision.is_none()
+                && self.pending.as_ref() == Some(request),
+            "Request expired"
+        );
+        if accept {
+            grant()?;
+        }
+        self.decision = Some(accept);
+        Ok(())
+    }
     pub(super) fn receive(&mut self, r: &Replica, peer: &str, body: &[u8]) -> &'static [u8] {
+        self.receive_verified(peer, body, || r.paired().contains(peer))
+    }
+    pub(super) fn receive_verified(
+        &mut self,
+        peer: &str,
+        body: &[u8],
+        trusted: impl FnOnce() -> bool,
+    ) -> &'static [u8] {
         let Some(invite) = self.invite.as_ref().filter(|v| v.valid()) else {
             return b"expired";
         };
@@ -54,7 +93,7 @@ impl Inbox {
         self.seen = invites::now();
         match self.decision {
             None => b"waiting",
-            Some(true) if r.paired().contains(peer) => b"accepted",
+            Some(true) if trusted() => b"accepted",
             _ => b"declined",
         }
     }
@@ -79,34 +118,20 @@ impl Replica {
     }
     fn arm_pairing(&self, invite: invites::Published) -> Result<()> {
         let mut inbox = self.inbox()?;
-        inbox.invite = Some(invite);
-        inbox.pending = None;
-        inbox.decision = None;
+        inbox.arm(invite);
         Ok(())
     }
     pub fn incoming_pair(&self) -> Option<PairRequest> {
         let inbox = self.inbox().ok()?;
-        if inbox.valid() && invites::now() < inbox.seen + 15 && inbox.decision.is_none() {
-            inbox.pending.clone()
-        } else {
-            None
-        }
+        inbox.pending()
     }
     pub fn answer_pair(&self, request: &PairRequest, accept: bool) -> Result<()> {
         let mut inbox = self.inbox()?;
-        ensure!(
-            inbox.valid()
-                && invites::now() < inbox.seen + 15
-                && inbox.decision.is_none()
-                && inbox.pending.as_ref() == Some(request),
-            "Request expired"
-        );
-        if accept {
+        inbox.answer(request, accept, || {
             self.approved_pair(&request.id)?;
             let _ = self.remember(&request.id, &request.name);
-        }
-        inbox.decision = Some(accept);
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Keep the replica listener available while waiting for the other person.
@@ -116,45 +141,59 @@ impl Replica {
     }
 
     pub async fn request_pair(&self, id: &str, code: &str, name: &str) -> Result<bool> {
-        let code = invites::normalize(code)?;
-        let data = [PREFIX, code.as_bytes(), &device_identity::encode(name)?].concat();
         let service = self
             .service
             .ok_or_else(|| anyhow::anyhow!("Pairing unavailable"))?;
-        let local = self.id()?;
-        ensure!(local != id, "Cannot pair with yourself");
-        let mut attempts = 0;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-        loop {
-            ensure!(tokio::time::Instant::now() < deadline, "Pairing timed out.");
-            let net = service.active.lock().unwrap().clone();
-            if let Some(net) = net {
-                ensure!(net.local_id() == local, "Wrong device");
-                if let Ok(Ok(reply)) =
-                    tokio::time::timeout_at(deadline, net.request(id, data.clone())).await
-                {
-                    match reply.as_slice() {
-                        b"waiting" => attempts = 0,
-                        b"accepted" => {
-                            self.approved_pair(id)?;
-                            if !self.personal {
-                                self.join_profile(&net, id).await?;
-                            }
-                            return Ok(true);
-                        }
-                        b"declined" => return Ok(false),
-                        b"busy" => bail!("Code already used. Request a new code."),
-                        _ => bail!("Code expired. Request a new code."),
-                    }
+        let Some(net) = request(&self.id()?, id, code, name, || {
+            service.active.lock().unwrap().clone()
+        })
+        .await?
+        else {
+            return Ok(false);
+        };
+        self.approved_pair(id)?;
+        if !self.personal {
+            self.join_profile(&net, id).await?;
+        }
+        Ok(true)
+    }
+}
+
+pub(super) async fn request(
+    local: &str,
+    id: &str,
+    code: &str,
+    name: &str,
+    active: impl Fn() -> Option<crate::Transport>,
+) -> Result<Option<crate::Transport>> {
+    let code = invites::normalize(code)?;
+    let data = [PREFIX, code.as_bytes(), &device_identity::encode(name)?].concat();
+    ensure!(local != id, "Cannot pair with yourself");
+    let mut attempts = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        ensure!(tokio::time::Instant::now() < deadline, "Pairing timed out.");
+        let net = active();
+        if let Some(net) = net {
+            ensure!(net.local_id() == local, "Wrong device");
+            if let Ok(Ok(reply)) =
+                tokio::time::timeout_at(deadline, net.request(id, data.clone())).await
+            {
+                match reply.as_slice() {
+                    b"waiting" => attempts = 0,
+                    b"accepted" => return Ok(Some(net)),
+                    b"declined" => return Ok(None),
+                    b"busy" => bail!("Code already used. Request a new code."),
+                    _ => bail!("Code expired. Request a new code."),
                 }
             }
-            attempts += 1;
-            ensure!(
-                attempts < 18,
-                "Device unavailable. Keep both viewers open and retry."
-            );
-            tokio::time::sleep(Duration::from_millis(800)).await;
         }
+        attempts += 1;
+        ensure!(
+            attempts < 18,
+            "Device unavailable. Keep both viewers open and retry."
+        );
+        tokio::time::sleep(Duration::from_millis(800)).await;
     }
 }
 

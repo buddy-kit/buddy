@@ -130,6 +130,7 @@ pub(super) fn run(root: &Path, mode: Mode, stop: mpsc::Receiver<()>) -> anyhow::
     let mut retry = BTreeMap::new();
     let mut guard = None;
     let started = Instant::now();
+    let devices = buddy_net::replica::DeviceStore::at(root.join("devices"));
     let ready = root.join("network.ready");
     while read(root) == Some(mode) {
         #[cfg(not(target_os="macos"))]
@@ -142,6 +143,15 @@ pub(super) fn run(root: &Path, mode: Mode, stop: mpsc::Receiver<()>) -> anyhow::
             {
                 return Ok(());
             }
+        }
+        // Old adapters own the same identity. Yield it to the host pairing endpoint.
+        if guard.is_some() && devices.pairing_requested()? {
+            workers.clear();
+            retry.clear();
+            if !matches!(stop.recv_timeout(Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                break;
+            }
+            continue;
         }
         if guard.is_some() {
             let desired: BTreeMap<_, _> = plugins::installed(&root.join("plugins"))
